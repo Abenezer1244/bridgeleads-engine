@@ -219,8 +219,9 @@ def test_the_export_puts_the_bid_in_its_own_column_never_under_balance_owed():
 # column, the TBD note, the link list); _pdf() writes it as a real PDF, bids LAST in the
 # content stream, so the production extractor reads it, not a stand-in.
 
-def _pdf(pages: list[list[tuple[float, float, str]]]) -> bytes:
-    """A minimal text PDF: each (x, y, text) shown at that position, in list order."""
+def _pdf(pages: list[list[tuple[float, float, str]]], cm: str = "") -> bytes:
+    """A minimal text PDF: each (x, y, text) shown at that position, in list order, under
+    the transformation ``cm`` ("a b c d e f") when given."""
     kids = " ".join(f"{4 + 2 * n} 0 R" for n in range(len(pages)))
     objs = ["<< /Type /Catalog /Pages 2 0 R >>",
             f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>",
@@ -232,6 +233,8 @@ def _pdf(pages: list[list[tuple[float, float, str]]]) -> bytes:
 
     for n, page in enumerate(pages):
         ops = "".join(show(x, y, s) for x, y, s in page)
+        if cm:
+            ops = f"q {cm} cm\n{ops}Q\n"
         objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
                     f"/Resources << /Font << /F1 3 0 R >> >> /Contents {5 + 2 * n} 0 R >>")
         objs.append(f"<< /Length {len(ops.encode('latin-1'))} >>\nstream\n{ops}endstream")
@@ -246,30 +249,35 @@ def _pdf(pages: list[list[tuple[float, float, str]]]) -> bytes:
     return out
 
 
-_ROWS = [  # parcel, its id's y, bid y, bid x, bid as printed
-    ("6204902", 465.8, 475.2, 523.7, "4.447.43"), ("WL2408005", 421.4, 428.2, 519.3, "23,044.76"),
-    ("09531", 366.0, 376.9, 525.6, "16,143.51"), ("080980081", 310.5, 321.5, 525.6, "13,371.97"),
-    ("2417301", 255.1, 266.1, 530.2, "4,179.45"), ("WK0412001", 210.7, 221.6, 530.2, "2,195.44"),
-    ("EF2102003", 166.2, 177.2, 530.2, "2,052.01")]
+_ROWS = [  # parcel, property id, its parcel id's y, bid y, bid x, bid as printed
+    ("6204902", "3045710", 465.8, 475.2, 523.7, "4.447.43"),
+    ("WL2408005", "3018024", 421.4, 428.2, 519.3, "23,044.76"),
+    ("09531", "3033148", 366.0, 376.9, 525.6, "16,143.51"),
+    ("080980081", "3031306", 310.5, 321.5, 525.6, "13,371.97"),
+    ("2417301", "3038913", 255.1, 266.1, 530.2, "4,179.45"),
+    ("WK0412001", "3015484", 210.7, 221.6, 530.2, "2,195.44"),
+    ("EF2102003", "5966566", 166.2, 177.2, 530.2, "2,052.01")]
 _PARCELS = [r[0] for r in _ROWS]
+_PROPS = {r[0]: r[1] for r in _ROWS}
 
 
 def _live_items(bids: dict[str, str] | None = None) -> list[list[tuple[float, float, str]]]:
-    printed = {p: b for p, _y, _by, _bx, b in _ROWS} | (bids or {})
+    printed = {p: b for p, _q, _y, _by, _bx, b in _ROWS} | (bids or {})
     table = [(503.5, 500.8, "Minimum Bid"), (52.2, 494.7, "Parcel/Prop ID"),
              (124.2, 500.8, "Record Title Holder"), (349.6, 494.7, "Abbreviated Reference")]
-    table += [(52.2, y, p) for p, y, _by, _bx, _b in _ROWS]
+    table += [(52.2, y, p) for p, _q, y, _by, _bx, _b in _ROWS]
+    table += [(52.2, round(y - 11.0, 1), q) for _p, q, y, _by, _bx, _b in _ROWS]   # property ids
     table += [(489.5, 306.7, "Starting bid TBD"), (374.4, 303.7, "*Sale date TBD"),
               (371.5, 293.0, "this parcel only")]
     links = [(36.0, 105.8, "6204902"), (76.4, 105.8, "https://gis.cowlitzwa.gov/ccportal/apps/x")]
     footer = [(115.2, 737.7, "TREASURER"), (386.7, 753.1, "County Administration Building")]
-    bid_ops = [(bx, by, printed[p]) for p, _y, by, bx, _b in _ROWS]
+    bid_ops = [(bx, by, printed[p]) for p, _q, _y, by, bx, _b in _ROWS]
     page2 = [(36.0, 746.5, "WL2408005"), (89.7, 746.5, "https://gis.cowlitzwa.gov/ccportal/apps/y")]
     return [footer + table + links + bid_ops, page2]
 
 
-def _bids_from(pages) -> dict:
-    return ctd.read_bids(extract_pdf_items(_pdf(pages)), _PARCELS)
+def _bids_from(pages, cm: str = "") -> dict:
+    return ctd.read_bids(extract_pdf_items(_pdf(pages, cm)), _PROPS)
 
 
 def test_bids_are_read_by_position_even_when_the_text_order_scatters_them():
@@ -289,6 +297,23 @@ def test_a_parcel_whose_bid_is_unreadable_is_held_and_counted_not_delivered():
     by = {r.parcel_id: r.enrichment_data for r in records}
     assert by["080980081"]["foreclosure_minimum_bid"] == "13371.97"
     assert by["080980081"]["foreclosure_status"] == "tax_foreclosure_sale_date_pending"
+    # The held parcel is not a lead: the Assessor is not asked for it, nor must it answer.
+    unasked = {p: h for p, h in _HOLDERS.items() if p != "6204902"}
+    records, _ = ctd.build_records(_CYCLE, _listing(bids=bids), date(2026, 11, 15), unasked)
+    assert len(records) == 6
+
+
+def test_a_listing_whose_every_bid_is_unreadable_fails_instead_of_a_quiet_zero():
+    with pytest.raises(RuntimeError, match="every listed minimum bid is unreadable"):
+        ctd.build_records(_CYCLE, _listing(bids=dict.fromkeys(_BIDS)), date(2026, 11, 15), _HOLDERS)
+
+
+def test_positions_follow_the_page_transformation():
+    """Rows read the same when the page draws through a shifted, scaled matrix."""
+    items = extract_pdf_items(_pdf([[(10.0, 20.0, "X")]], cm="2 0 0 2 30 40"))
+    assert [(i.x, i.y, i.text) for i in items] == [(50.0, 80.0, "X")]
+    shifted = [[(x - 30.0, y - 40.0, s) for x, y, s in page] for page in _live_items()]
+    assert _bids_from(shifted, cm="1 0 0 1 30 40") == _bids_from(_live_items())
 
 
 @pytest.mark.parametrize("printed,bid", [
@@ -305,7 +330,10 @@ def test_only_a_well_formed_amount_is_a_bid(printed, bid):
     ((519.3, 140.0, "100.00"), "bid 100.00 belongs to no single row"),
     ((519.3, 400.0, "-5.00"), "unexpected '-5.00' in the Minimum Bid column"),
     ((519.3, 400.0, "SOLD"), "unexpected 'SOLD' in the Minimum Bid column"),
-], ids=["two-bids", "no-row", "negative", "text"])
+    ((505.0, 315.0, "Starting bid TBD"), "unexpected 'Starting bid TBD' in the Minimum Bid column"),
+    ((55.0, 390.0, "09531"), "parcel 09531 is not exactly one row"),
+    ((55.0, 360.0, "3033148"), "parcel 09531 is not exactly one row"),
+], ids=["two-bids", "no-row", "negative", "text", "note-in-column", "decoy-id", "decoy-prop-id"])
 def test_a_bid_column_that_does_not_reconcile_fails_the_run(extra, match):
     pages = _live_items()
     pages[0].append(extra)
@@ -333,6 +361,21 @@ def test_a_link_list_parcel_id_is_never_taken_for_a_table_row():
     pages = _live_items()
     pages[0] = [i for i in pages[0] if not (i[2] == "6204902" and i[0] == 52.2)]
     with pytest.raises(ValueError, match="parcel 6204902 is not exactly one row"):
+        _bids_from(pages)
+
+
+def test_a_row_without_its_property_id_below_it_fails_the_run():
+    pages = _live_items()
+    pages[0] = [i for i in pages[0] if i[2] != "3033148"]
+    with pytest.raises(ValueError, match="parcel 09531 is not exactly one row"):
+        _bids_from(pages)
+
+
+def test_a_table_without_its_link_list_fails_the_run():
+    """Without the link list the table has no end: footer text must not join it (Codex)."""
+    pages = _live_items()
+    pages[0] = [i for i in pages[0] if not i[2].startswith("https://")]
+    with pytest.raises(ValueError, match="no parcel link list after the table"):
         _bids_from(pages)
 
 
