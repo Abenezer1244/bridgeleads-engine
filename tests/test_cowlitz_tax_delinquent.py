@@ -269,15 +269,17 @@ def _live_items(bids: dict[str, str] | None = None) -> list[list[tuple[float, fl
     table += [(52.2, round(y - 11.0, 1), q) for _p, q, y, _by, _bx, _b in _ROWS]   # property ids
     table += [(489.5, 306.7, "Starting bid TBD"), (374.4, 303.7, "*Sale date TBD"),
               (371.5, 293.0, "this parcel only")]
-    links = [(36.0, 105.8, "6204902"), (76.4, 105.8, "https://gis.cowlitzwa.gov/ccportal/apps/x")]
+    links = [(36.0, 105.8, "6204902"), (76.4, 105.8, "https://gis.cowlitzwa.gov/ccportal/apps/x"),
+             (36.0, 96.4, "0%3APARCNO%3D%276204902%27&zoom_to_selection=true")]
     footer = [(115.2, 737.7, "TREASURER"), (386.7, 753.1, "County Administration Building")]
     bid_ops = [(bx, by, printed[p]) for p, _q, _y, by, bx, _b in _ROWS]
-    page2 = [(36.0, 746.5, "WL2408005"), (89.7, 746.5, "https://gis.cowlitzwa.gov/ccportal/apps/y")]
+    page2 = [(36.0, 746.5, "WL2408005"), (89.7, 746.5, "https://gis.cowlitzwa.gov/ccportal/apps/y"),
+             (36.0, 737.1, "0%3APARCNO%3D%27WL2408005%27&zoom_to_selection=true")]
     return [footer + table + links + bid_ops, page2]
 
 
 def _bids_from(pages, cm: str = "") -> dict:
-    return ctd.read_bids(extract_pdf_items(_pdf(pages, cm)), _PROPS)
+    return ctd.read_bids(extract_pdf_items(_pdf(pages, cm)), _PROPS, _CYCLE.excepted)
 
 
 def test_bids_are_read_by_position_even_when_the_text_order_scatters_them():
@@ -327,10 +329,10 @@ def test_only_a_well_formed_amount_is_a_bid(printed, bid):
 
 @pytest.mark.parametrize("extra,match", [
     ((519.3, 431.0, "100.00"), "row WL2408005 has 2 minimum bids"),
-    ((519.3, 140.0, "100.00"), "bid 100.00 belongs to no single row"),
+    ((519.3, 140.0, "100.00"), r"100.00 at \(519.3, 140.0\) is not in any row's bid position"),
     ((519.3, 400.0, "-5.00"), "unexpected '-5.00' in the Minimum Bid column"),
     ((519.3, 400.0, "SOLD"), "unexpected 'SOLD' in the Minimum Bid column"),
-    ((505.0, 315.0, "Starting bid TBD"), "unexpected 'Starting bid TBD' in the Minimum Bid column"),
+    ((489.5, 417.6, "Starting bid TBD"), "note by no parcel the cycle excepts"),
     ((55.0, 390.0, "09531"), "parcel 09531 is not exactly one row"),
     ((55.0, 360.0, "3033148"), "parcel 09531 is not exactly one row"),
 ], ids=["two-bids", "no-row", "negative", "text", "note-in-column", "decoy-id", "decoy-prop-id"])
@@ -339,6 +341,36 @@ def test_a_bid_column_that_does_not_reconcile_fails_the_run(extra, match):
     pages[0].append(extra)
     with pytest.raises(ValueError, match=match):
         _bids_from(pages)
+
+
+def test_a_number_beside_the_bid_position_never_stands_in_for_a_missing_bid():
+    """Codex: with the real bid gone, a number just off its position must not pass as it."""
+    pages = _live_items()
+    pages[0] = [i for i in pages[0] if i[2] != "23,044.76"] + [(505.0, 431.0, "100.00")]
+    with pytest.raises(ValueError, match="is not in any row's bid position"):
+        _bids_from(pages)
+
+
+def test_a_gis_link_inside_the_table_does_not_end_it():
+    pages = _live_items()
+    pages[0].append((100.0, 366.0, "https://gis.cowlitzwa.gov/ccportal/apps/z"))
+    assert _bids_from(pages) == _bids_from(_live_items())
+
+
+def test_the_text_table_ends_only_at_a_link_naming_a_listed_parcel():
+    decoy = _TEXT.replace("Acres: 0.2486", "Acres: 0.2486\n09531: https://gis.cowlitzwa.gov/ccportal/x", 1)
+    assert decoy != _TEXT
+    assert [p.parcel for p in _listing(decoy).parcels] == _PARCELS
+    with pytest.raises(ValueError, match="no parcel link list after the table"):
+        _listing(_TEXT.replace("PARCNO", "PARCEL"))
+
+
+def test_a_parcel_listed_in_two_rows_fails_even_when_the_count_agrees():
+    lines = _TEXT.splitlines()
+    i = lines.index("09531")
+    lines[i:i + 2] = ["WL2408005", "3018024"]
+    with pytest.raises(ValueError, match="listed in two rows"):
+        _listing("\n".join(lines))
 
 
 def test_a_row_without_a_bid_fails_the_run():

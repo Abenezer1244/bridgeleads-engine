@@ -81,14 +81,26 @@ _TITLE_LINK_RE = re.compile(r"(\d+):\s*https://apps\.co\.cowlitz\.wa\.us/Foreclo
 _AMOUNT_RE = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}", re.ASCII)
 # Digits with dots or commas that are not such a bid ("4.447.43"): printed, but unreadable.
 _AMOUNTISH_RE = re.compile(r"[\d.,]*\d[\d.,]*", re.ASCII)
-# Geometry, in PDF points, measured on the live listing: the column's amounts start 16-27
-# right of the "Minimum Bid" header (the "Starting bid TBD" note 14 left of it, outside);
-# a bid sits 6.8-11.0 above its row's parcel id and the property id 11.0 below it; rows
-# are 44+ apart; the link list's ids are 16 left of the Parcel/Prop ID column.
-_BID_COL_WIDTH = 80.0
-_ROW_RISE = 15.0
+_NO_BID_YET = "Starting bid TBD"   # printed beside the parcel excepted from the sale date
+# Geometry, in PDF points, measured on the live listing (2026-11-24): a bid starts 15.8-26.7
+# right of the "Minimum Bid" header and 6.8-11.0 above its row's parcel id (same-length
+# amounts start at different x, so their right edge is not a usable alignment); the
+# property id sits 11.0 below the parcel id; the TBD note sits 14 left of the header and
+# 3.8 below the parcel id; rows are 44+ apart; the link list's ids are 16 left of the
+# Parcel/Prop ID column. Anything in the column's wider reach that is not where a bid or
+# the excepted parcel's note belongs fails the run.
+_BID_DX = (10.0, 35.0)
+_BID_RISE = (5.0, 13.0)
+_COLUMN_REACH = (30.0, 80.0)
+_NOTE_REACH = 15.0
+_PROP_DROP = 15.0
 _ID_COL_TOLERANCE = 8.0
-_GIS_LINK_PREFIX = "https://gis.cowlitzwa.gov/"
+_GIS_LINK_RE = re.compile(r"^(\w+):\s*https://gis\.cowlitzwa\.gov/")
+
+
+def _parcno(parcel: str) -> str:
+    """How the GIS map link names its parcel (on the line after the link starts)."""
+    return f"PARCNO%3D%27{parcel}%27"
 _STREET_START_RE = re.compile(r"\s(\d+\s+[A-Z0-9])")
 
 
@@ -159,8 +171,15 @@ def parse_listing(text: str, bids: dict[str, Decimal | None]) -> Listing:
     if not (len(starts) == len(links) == stated):
         raise ValueError(f"Cowlitz foreclosure listing states {stated} parcels; "
                          f"{len(starts)} rows and {len(links)} title reports parsed")
-    # The table ends where the link list begins ("<parcel>: https://gis...").
-    tail = next((i for i, ln in enumerate(lines) if re.match(r"^\w+:\s*https://", ln)), len(lines))
+    if len({lines[i] for i in starts}) != len(starts):
+        raise ValueError("Cowlitz foreclosure listing: a parcel is listed in two rows")
+    # The table ends where the link list begins: "<parcel>: https://gis..." for a listed
+    # parcel, the next line naming that same parcel.
+    tail = next((i for i, ln in enumerate(lines[:-1])
+                 if (m := _GIS_LINK_RE.match(ln)) and m.group(1) in links
+                 and _parcno(m.group(1)) in lines[i + 1]), None)
+    if tail is None:
+        raise ValueError("Cowlitz foreclosure listing: no parcel link list after the table")
     parcels = []
     for n, i in enumerate(starts):
         block = lines[i + 2:(starts[n + 1] if n + 1 < len(starts) else tail)]
@@ -189,18 +208,20 @@ def listed_parcels(text: str) -> dict[str, str]:
     return {parcel: prop for parcel, (prop, _url) in _title_links(text)[0].items()}
 
 
-def read_bids(items: list[PdfTextItem], parcels: dict[str, str]) -> dict[str, Decimal | None]:
+def read_bids(items: list[PdfTextItem], parcels: dict[str, str],
+              excepted: set[str]) -> dict[str, Decimal | None]:
     """parcel -> its Minimum Bid, read by position on the listing PDF (``extract_pdf_items``).
-    ``parcels``: parcel -> property id (``listed_parcels``).
+    ``parcels``: parcel -> property id (``listed_parcels``); ``excepted``: the parcels the
+    cycle page excepts from the sale date (the only ones a "Starting bid TBD" may sit by).
 
     A row is the parcel id in the Parcel/Prop ID column with its property id just below
     it, between the header and the link list, on the header's page. Its bid is the one
-    entry in the Minimum Bid column (from the header's left edge) just above the parcel id.
+    entry where a bid sits: just right of the Minimum Bid header, just above the parcel id.
     None: the entry is printed but is not a well-formed amount ("4.447.43"), so the parcel
     is held, not guessed. ValueError when the table does not reconcile: no single header,
-    no link list after the table, a parcel that is not exactly one row, an entry that
-    belongs to no single row, a row with no entry or two, or anything but an amount in
-    the column."""
+    no link list after the table, a parcel that is not exactly one row, a row with no bid
+    or two, a number in the column's reach that is not in a row's bid position, a TBD note
+    by a parcel the cycle does not except, or any other text there."""
     heads = [i for i in items if i.text == "Minimum Bid"]
     id_heads = [i for i in items if i.text == "Parcel/Prop ID"]
     if len(heads) != 1 or len(id_heads) != 1 or heads[0].page != id_heads[0].page:
@@ -210,12 +231,17 @@ def read_bids(items: list[PdfTextItem], parcels: dict[str, str]) -> dict[str, De
     page = [i for i in items if i.page == head.page]
     top = min(head.y, id_head.y)   # the table starts below its header ...
 
-    def beside_a_listed_id(link: PdfTextItem) -> bool:
-        return any(i.text in parcels and abs(i.y - link.y) <= 1 and i.x < link.x for i in page)
+    def starts_the_link_list(link: PdfTextItem) -> bool:
+        """A GIS map link labelled, left of the table's id column, by a listed parcel
+        that the link's next line names."""
+        labels = [i.text for i in page if i.text in parcels and abs(i.y - link.y) <= 1
+                  and i.x < min(link.x, id_head.x - _ID_COL_TOLERANCE)]
+        return any(_parcno(p) in i.text for p in labels for i in page
+                   if link.y - _NOTE_REACH <= i.y < link.y)
 
-    # ... and ends at the link list: a GIS map link beside a listed parcel id.
-    link_rows = [i.y for i in page if i.text.startswith(_GIS_LINK_PREFIX) and i.y < top
-                 and beside_a_listed_id(i)]
+    # ... and ends at the link list.
+    link_rows = [i.y for i in page if i.text.startswith("https://gis.cowlitzwa.gov/")
+                 and i.y < top and starts_the_link_list(i)]
     if not link_rows:
         raise ValueError(f"Cowlitz foreclosure listing: no parcel link list after the table "
                          f"on page {head.page + 1}")
@@ -231,7 +257,7 @@ def read_bids(items: list[PdfTextItem], parcels: dict[str, str]) -> dict[str, De
     for parcel, prop in parcels.items():
         found = [i for i in page if i.text == parcel and in_id_column(i)]
         props = [i for i in page if i.text == prop and in_id_column(i)
-                 and len(found) == 1 and found[0].y - _ROW_RISE <= i.y < found[0].y]
+                 and len(found) == 1 and found[0].y - _PROP_DROP <= i.y < found[0].y]
         if len(found) != 1 or len(props) != 1:
             # A row the page break carried over, or a table laid out anew: never guessed.
             raise ValueError(f"Cowlitz foreclosure listing: parcel {parcel} is not exactly one "
@@ -239,13 +265,22 @@ def read_bids(items: list[PdfTextItem], parcels: dict[str, str]) -> dict[str, De
         anchors[parcel] = found[0].y
     entries: dict[str, list[str]] = {parcel: [] for parcel in parcels}
     for i in page:
-        if not (in_table(i) and head.x <= i.x <= head.x + _BID_COL_WIDTH):
+        dx = i.x - head.x
+        if not (in_table(i) and -_COLUMN_REACH[0] <= dx <= _COLUMN_REACH[1]):
+            continue
+        if i.text == _NO_BID_YET:
+            near = [parcel for parcel, y in anchors.items() if abs(i.y - y) <= _NOTE_REACH]
+            if len(near) != 1 or near[0] not in excepted:
+                raise ValueError("Cowlitz foreclosure listing: a 'Starting bid TBD' note by no "
+                                 "parcel the cycle excepts from the sale date")
             continue
         if not _AMOUNTISH_RE.fullmatch(i.text):
             raise ValueError(f"Cowlitz foreclosure listing: unexpected {i.text!r} in the Minimum Bid column")
-        rows = [parcel for parcel, y in anchors.items() if y < i.y <= y + _ROW_RISE]
+        rows = [parcel for parcel, y in anchors.items()
+                if _BID_DX[0] <= dx <= _BID_DX[1] and _BID_RISE[0] <= i.y - y <= _BID_RISE[1]]
         if len(rows) != 1:
-            raise ValueError(f"Cowlitz foreclosure listing: bid {i.text} belongs to no single row")
+            raise ValueError(f"Cowlitz foreclosure listing: {i.text} at ({i.x}, {i.y}) is not in "
+                             "any row's bid position")
         entries[rows[0]].append(i.text)
     bids: dict[str, Decimal | None] = {}
     for parcel, found in entries.items():
@@ -410,7 +445,8 @@ class CowlitzWATaxDelinquentScraper(BridgeScraper):
         cycle = parse_cycle(self._get(cycle_url).text, year, cycle_url)
         pdf = self._get(cycle.listing_url, max_bytes=_MAX_PDF_BYTES)
         text = extract_pdf_text(pdf.content)
-        listing = parse_listing(text, read_bids(extract_pdf_items(pdf.content), listed_parcels(text)))
+        bids = read_bids(extract_pdf_items(pdf.content), listed_parcels(text), cycle.excepted)
+        listing = parse_listing(text, bids)
         holders = await asyncio.to_thread(
             fetch_deed_holders, [p.parcel for p in listing.parcels if p.minimum_bid is not None])
         records, skipped = build_records(cycle, listing, datetime.now(UTC).date(), holders)
