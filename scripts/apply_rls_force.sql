@@ -64,7 +64,9 @@ DECLARE
         -- Public API keys (192): own keys only; pre-tenant lookup is api_key_for_auth
         'api_keys',
         -- Customer webhooks (196): the app manages its own endpoints (199)
-        'webhook_endpoints', 'webhook_events', 'webhook_deliveries', 'webhook_requests'
+        'webhook_endpoints', 'webhook_events', 'webhook_deliveries', 'webhook_requests',
+        -- Parcel review decisions (173): operator decisions per recording, system-only
+        'parcel_review_decisions'
     ];
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bridgeleads_app')
@@ -144,6 +146,6 @@ $guard$;
 --     'contact_lookup_actions','contact_lookup_action_results',
 --     'contact_lookup_action_events','user_avatars','user_sessions',
 --     'pending_email_changes','nts_recorder_documents','api_keys','webhook_endpoints',
---     'webhook_events','webhook_deliveries','webhook_requests']
+--     'webhook_events','webhook_deliveries','webhook_requests','parcel_review_decisions']
 --   LOOP EXECUTE format('ALTER TABLE IF EXISTS public.%I NO FORCE ROW LEVEL SECURITY', t);
 --   END LOOP; END $$;

@@ -740,3 +740,36 @@ so it sat 30+ h. Owner-approved one-off probe 2026-11-18 -> healthy (6 leads), R
 Owner (2026-11-18): ship as is. Known limit (Codex P2, pre-existing): one health flag per connector,
 so recovering one marked type can relist a connector whose other marked type is still broken
 (that type still pages on its own). Per-type health would need a migration + listing change.
+
+---
+
+# Parcel review CLI (2026-11-24) — branch feat/parcel-review-cli
+
+Why: #675 leaves a handwritten-parcel match as a review candidate (`ambiguous` + `apn_candidates`),
+never attached. Owner chose a review tool over hand edits.
+
+Design (Codex consult 2026-11-24, reconciled): store the operator's decision PER RECORDING, and
+apply it in the scraper BEFORE the run inserts and dedups. Rejected: patching the finished row —
+its weak claim was already released (`release_parcelless_no_address_claims`), and adding a parcel
+changes `dedup_hash`, so it could bill a property already delivered under another key (Codex).
+
+## Phase 1 (≤5 files)
+- [ ] Migration + model `parcel_review_decisions` (state, county, recorder, instrument, parcel,
+      decision approved|rejected, reason code, reviewer_id, reviewed_at, evidence). Unique per
+      (state, county, instrument). RLS on, system role only, no app read (public-record fact,
+      shared by every account).
+- [ ] `src/workers/parcel_review.py`: approve (parcel must be one of the row's candidates and
+      match `\d{15}` for Benton; live PACS/GIS check that the parcel exists and has a situs;
+      refuse a conflicting existing decision), reject (fixed reason codes), lookup.
+- [ ] `scripts/parcel_review.py`: list / show / approve / reject, nts_review operator pattern
+      (DATABASE_URL_MIGRATE + privacy_operator_check, no names in `list`).
+- [ ] Tests (real test DB, no mocks).
+
+## Phase 2
+- [ ] `eagleweb._resolve_index_prefixes`: an approved decision for the row's instrument sets
+      `parcel_id` + outcome `found` (`parcel_source = operator_review`) before save; rejected
+      -> stays `unreadable` with no candidate. Tests.
+- [ ] Davis-type rows outside the rolling window need a custom-date run to pick the decision up.
+
+## Out of scope
+AcclaimWeb / Laserfiche candidates (multi-parcel recordings need a different rule — Codex).
