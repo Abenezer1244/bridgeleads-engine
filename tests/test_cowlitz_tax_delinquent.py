@@ -15,6 +15,7 @@ import pytest
 from src.api.tax_filters import TAX_CAP_EXEMPT_SOURCES
 from src.scrapers import cowlitz_wa_tax_delinquent as ctd
 from src.scrapers.registry import _ALLOWED_SCRAPER_MODULES
+from src.scrapers.sources.nts_pdf import extract_pdf_items
 from src.workers.tasks_helpers.dedup import _TRUSTED_TAX_SOURCES
 
 _TEXT = (Path(__file__).parent / "fixtures" / "cowlitz_tax_foreclosure_2026-11-05.txt").read_text(encoding="utf-8")
@@ -27,10 +28,18 @@ _CYCLE = ctd.parse_cycle(_PAGE, 2026, "https://www.co.cowlitz.wa.us/3324/2026-Fo
 _HOLDERS = {"6204902": "SAMPLE OWNER1", "WL2408005": "SAMPLE OWNER2 ETAL", "09531": "SAMPLE OWNER3",
             "080980081": "SAMPLE OWNER4", "2417301": "LOWER COLUMBIA COMMUNITY ACTION",
             "WK0412001": "SAMPLE OWNER5", "EF2102003": "SAMPLE OWNER6"}
+# The bids as the fixture listing printed them (read_bids reads them by position).
+_BIDS = {"6204902": Decimal("4388.20"), "WL2408005": Decimal("22912.46"), "09531": Decimal("15862.77"),
+         "080980081": Decimal("13305.56"), "2417301": Decimal("4117.49"), "WK0412001": Decimal("2186.16"),
+         "EF2102003": Decimal("2045.79")}
+
+
+def _listing(text: str = _TEXT, bids: dict | None = None) -> ctd.Listing:
+    return ctd.parse_listing(text, _BIDS if bids is None else bids)
 
 
 def test_the_listing_reconciles_with_its_count_and_title_reports():
-    listing = ctd.parse_listing(_TEXT)
+    listing = _listing()
     assert listing.last_update == date(2026, 11, 5) and listing.cause_number == "26-2-00582-08"
     assert [p.parcel for p in listing.parcels] == [
         "6204902", "WL2408005", "09531", "080980081", "2417301", "WK0412001", "EF2102003"]
@@ -48,12 +57,12 @@ def test_the_listing_reconciles_with_its_count_and_title_reports():
 
 def test_a_listing_short_of_its_count_fails():
     with pytest.raises(ValueError, match="states 8 parcels"):
-        ctd.parse_listing(_TEXT.replace("Count = 7", "Count = 8"))
+        _listing(_TEXT.replace("Count = 7", "Count = 8"))
 
 
 def test_a_listing_without_its_header_fails():
     with pytest.raises(ValueError, match="no 'Last Update'"):
-        ctd.parse_listing(_TEXT.replace("Last Update", "Updated"))
+        _listing(_TEXT.replace("Last Update", "Updated"))
 
 
 def test_the_cycle_page_gives_the_sale_and_the_excepted_parcel():
@@ -73,7 +82,7 @@ def test_the_newest_cycle_is_found():
 
 
 def test_before_the_sale_every_listed_parcel_is_a_lead():
-    records, _skipped = ctd.build_records(_CYCLE, ctd.parse_listing(_TEXT), date(2026, 11, 15), _HOLDERS)
+    records, _skipped = ctd.build_records(_CYCLE, _listing(), date(2026, 11, 15), _HOLDERS)
     assert len(records) == 7
     r = {x.parcel_id: x for x in records}
     ed = r["WL2408005"].enrichment_data
@@ -88,11 +97,11 @@ def test_before_the_sale_every_listed_parcel_is_a_lead():
 
 def test_after_a_tentative_sale_date_the_run_fails_instead_of_a_quiet_zero():
     with pytest.raises(RuntimeError, match="has passed but 6 parcels are still listed"):
-        ctd.build_records(_CYCLE, ctd.parse_listing(_TEXT), date(2026, 12, 8), _HOLDERS)
+        ctd.build_records(_CYCLE, _listing(), date(2026, 12, 8), _HOLDERS)
 
 
 def test_a_future_dated_or_other_cycle_listing_is_refused():
-    listing = ctd.parse_listing(_TEXT)
+    listing = _listing()
     with pytest.raises(RuntimeError, match="future-dated"):
         ctd.build_records(_CYCLE, listing, date(2026, 11, 1), _HOLDERS)
     next_cycle = ctd.Cycle(year=2027, sale_date=date(2027, 12, 6), listing_url="x")
@@ -104,7 +113,7 @@ def test_a_holder_the_assessor_does_not_confirm_fails_the_run():
     """A number inside an entity name ("ABC 123 HOLDINGS LLC") must not silently split
     into owner "ABC" and address "123 HOLDINGS LLC" (Codex P1)."""
     text = _TEXT.replace("SAMPLE OWNER3 708 WASHINGTON WAY", "ABC 123 HOLDINGS LLC")
-    listing = ctd.parse_listing(text)
+    listing = _listing(text)
     assert {p.parcel: p.holder for p in listing.parcels}["09531"] == "ABC"   # the bad split
     holders = {**_HOLDERS, "09531": "ABC 123 HOLDINGS LLC"}
     with pytest.raises(RuntimeError, match="not confirmed .* 09531"):
@@ -114,7 +123,7 @@ def test_a_holder_the_assessor_does_not_confirm_fails_the_run():
 def test_a_duplicate_title_report_link_fails():
     dup = "3033148: https://apps.co.cowlitz.wa.us/Foreclosures/2026/3033148_09531.pdf"
     with pytest.raises(ValueError, match="appears twice"):
-        ctd.parse_listing(_TEXT + "\n" + dup.replace("3033148", "3099999", 1).replace("3033148_", "3099999_"))
+        _listing(_TEXT + "\n" + dup.replace("3033148", "3099999", 1).replace("3033148_", "3099999_"))
 
 
 def test_the_rows_pass_the_real_tax_validator_without_a_year():
@@ -123,7 +132,7 @@ def test_the_rows_pass_the_real_tax_validator_without_a_year():
         validate_tax_delinquent_records,
     )
 
-    records, _ = ctd.build_records(_CYCLE, ctd.parse_listing(_TEXT), date(2026, 11, 15), _HOLDERS)
+    records, _ = ctd.build_records(_CYCLE, _listing(), date(2026, 11, 15), _HOLDERS)
     validate_tax_delinquent_records(records, "tax_delinquent")   # no raise: year not published
     records[0].enrichment_data = {**records[0].enrichment_data, "source": "benton_county_tax_foreclosure"}
     with pytest.raises(TaxDelinquentInvariantError, match="bill_year=None"):
@@ -132,7 +141,7 @@ def test_the_rows_pass_the_real_tax_validator_without_a_year():
 
 def test_a_stale_listing_is_never_read_as_current():
     with pytest.raises(RuntimeError, match="too old"):
-        ctd.build_records(_CYCLE, ctd.parse_listing(_TEXT), date(2026, 12, 21), _HOLDERS)   # 46 days
+        ctd.build_records(_CYCLE, _listing(), date(2026, 12, 21), _HOLDERS)   # 46 days
 
 
 def test_the_source_is_trusted_cap_exempt_and_allowlisted():
@@ -171,7 +180,7 @@ def test_a_cowlitz_row_without_a_clean_bid_fails_the_job(bid):
         validate_tax_delinquent_records,
     )
 
-    records, _ = ctd.build_records(_CYCLE, ctd.parse_listing(_TEXT), date(2026, 11, 15), _HOLDERS)
+    records, _ = ctd.build_records(_CYCLE, _listing(), date(2026, 11, 15), _HOLDERS)
     records[0].enrichment_data = {**records[0].enrichment_data, "foreclosure_minimum_bid": bid}
     with pytest.raises(TaxDelinquentInvariantError, match="delinquent_amount=None"):
         validate_tax_delinquent_records(records, "tax_delinquent")
@@ -185,7 +194,7 @@ def test_the_export_puts_the_bid_in_its_own_column_never_under_balance_owed():
         resolve_lead_export_columns,
     )
 
-    records, _ = ctd.build_records(_CYCLE, ctd.parse_listing(_TEXT), date(2026, 11, 15), _HOLDERS)
+    records, _ = ctd.build_records(_CYCLE, _listing(), date(2026, 11, 15), _HOLDERS)
     rec = next(r for r in records if r.parcel_id == "WL2408005")
     row = build_lead_export_row({"record_type": "tax_delinquent", "parcel_id": rec.parcel_id,
                                  "delinquent_amount": None, "enrichment_data": rec.enrichment_data})
@@ -202,14 +211,141 @@ def test_the_export_puts_the_bid_in_its_own_column_never_under_balance_owed():
     assert projected["foreclosure_minimum_bid"] == "5000.00"
 
 
-@pytest.mark.parametrize("line,bid", [
-    ("WL2408005 3033148 SMITH JOHN 123 MAIN ST 0.25 100,000 22,912.46", "22,912.46"),
-    ("WL2408005 3033148 SMITH JOHN 123 MAIN ST 0.25 100,000 -5.00", None),
-    ("WL2408005 3033148 SMITH JOHN 123 MAIN ST 0.25 100,000 x5.00", None),
-], ids=["bid", "negative", "glued"])
-def test_the_bid_is_the_whole_last_token(line, bid):
-    m = ctd._BID_RE.search(line)
-    assert (m.group(1) if m else None) == bid
+# ── the bid is read by position (re-issued listing, live 2026-11-24) ──────────────
+#
+# The Treasurer re-issued the 11/5 listing with accrued amounts. In text order pypdf put
+# the first two rows' bids after the page footer, and row 1's bid is printed "4.447.43".
+# _live_items() is that page's geometry as pypdf read it (parcel ids, headers, the bid
+# column, the TBD note, the link list); _pdf() writes it as a real PDF, bids LAST in the
+# content stream, so the production extractor reads it, not a stand-in.
+
+def _pdf(pages: list[list[tuple[float, float, str]]]) -> bytes:
+    """A minimal text PDF: each (x, y, text) shown at that position, in list order."""
+    kids = " ".join(f"{4 + 2 * n} 0 R" for n in range(len(pages)))
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>",
+            f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+
+    def show(x: float, y: float, s: str) -> str:
+        s = s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        return f"BT /F1 8 Tf 1 0 0 1 {x} {y} Tm ({s}) Tj ET\n"
+
+    for n, page in enumerate(pages):
+        ops = "".join(show(x, y, s) for x, y, s in page)
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                    f"/Resources << /Font << /F1 3 0 R >> >> /Contents {5 + 2 * n} 0 R >>")
+        objs.append(f"<< /Length {len(ops.encode('latin-1'))} >>\nstream\n{ops}endstream")
+    out, offsets = b"%PDF-1.4\n", []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{body}\nendobj\n".encode("latin-1")
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += "".join(f"{o:010d} 00000 n \n" for o in offsets).encode()
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return out
+
+
+_ROWS = [  # parcel, its id's y, bid y, bid x, bid as printed
+    ("6204902", 465.8, 475.2, 523.7, "4.447.43"), ("WL2408005", 421.4, 428.2, 519.3, "23,044.76"),
+    ("09531", 366.0, 376.9, 525.6, "16,143.51"), ("080980081", 310.5, 321.5, 525.6, "13,371.97"),
+    ("2417301", 255.1, 266.1, 530.2, "4,179.45"), ("WK0412001", 210.7, 221.6, 530.2, "2,195.44"),
+    ("EF2102003", 166.2, 177.2, 530.2, "2,052.01")]
+_PARCELS = [r[0] for r in _ROWS]
+
+
+def _live_items(bids: dict[str, str] | None = None) -> list[list[tuple[float, float, str]]]:
+    printed = {p: b for p, _y, _by, _bx, b in _ROWS} | (bids or {})
+    table = [(503.5, 500.8, "Minimum Bid"), (52.2, 494.7, "Parcel/Prop ID"),
+             (124.2, 500.8, "Record Title Holder"), (349.6, 494.7, "Abbreviated Reference")]
+    table += [(52.2, y, p) for p, y, _by, _bx, _b in _ROWS]
+    table += [(489.5, 306.7, "Starting bid TBD"), (374.4, 303.7, "*Sale date TBD"),
+              (371.5, 293.0, "this parcel only")]
+    links = [(36.0, 105.8, "6204902"), (76.4, 105.8, "https://gis.cowlitzwa.gov/ccportal/apps/x")]
+    footer = [(115.2, 737.7, "TREASURER"), (386.7, 753.1, "County Administration Building")]
+    bid_ops = [(bx, by, printed[p]) for p, _y, by, bx, _b in _ROWS]
+    page2 = [(36.0, 746.5, "WL2408005"), (89.7, 746.5, "https://gis.cowlitzwa.gov/ccportal/apps/y")]
+    return [footer + table + links + bid_ops, page2]
+
+
+def _bids_from(pages) -> dict:
+    return ctd.read_bids(extract_pdf_items(_pdf(pages)), _PARCELS)
+
+
+def test_bids_are_read_by_position_even_when_the_text_order_scatters_them():
+    bids = _bids_from(_live_items())
+    assert bids == {"6204902": None,   # printed "4.447.43": held, never read as 4447.43 (Codex)
+                    "WL2408005": Decimal("23044.76"), "09531": Decimal("16143.51"),
+                    "080980081": Decimal("13371.97"),   # beside its "Starting bid TBD" note
+                    "2417301": Decimal("4179.45"), "WK0412001": Decimal("2195.44"),
+                    "EF2102003": Decimal("2052.01")}
+
+
+def test_a_parcel_whose_bid_is_unreadable_is_held_and_counted_not_delivered():
+    bids = _bids_from(_live_items())
+    records, skipped = ctd.build_records(_CYCLE, _listing(bids=bids), date(2026, 11, 15), _HOLDERS)
+    assert [r.parcel_id for r in records] == _PARCELS[1:]
+    assert skipped == {"minimum_bid_unreadable": 1}
+    by = {r.parcel_id: r.enrichment_data for r in records}
+    assert by["080980081"]["foreclosure_minimum_bid"] == "13371.97"
+    assert by["080980081"]["foreclosure_status"] == "tax_foreclosure_sale_date_pending"
+
+
+@pytest.mark.parametrize("printed,bid", [
+    ("4388.20", Decimal("4388.20")), ("22,912.46", Decimal("22912.46")),
+    ("1,234,567.89", Decimal("1234567.89")), ("4.447.43", None), ("1,23.45", None),
+    ("22912.4", None), ("2,295.44.", None),
+], ids=["plain", "grouped", "millions", "dot-groups", "bad-group", "one-decimal", "trailing-dot"])
+def test_only_a_well_formed_amount_is_a_bid(printed, bid):
+    assert _bids_from(_live_items({"WL2408005": printed}))["WL2408005"] == bid
+
+
+@pytest.mark.parametrize("extra,match", [
+    ((519.3, 431.0, "100.00"), "row WL2408005 has 2 minimum bids"),
+    ((519.3, 140.0, "100.00"), "bid 100.00 belongs to no single row"),
+    ((519.3, 400.0, "-5.00"), "unexpected '-5.00' in the Minimum Bid column"),
+    ((519.3, 400.0, "SOLD"), "unexpected 'SOLD' in the Minimum Bid column"),
+], ids=["two-bids", "no-row", "negative", "text"])
+def test_a_bid_column_that_does_not_reconcile_fails_the_run(extra, match):
+    pages = _live_items()
+    pages[0].append(extra)
+    with pytest.raises(ValueError, match=match):
+        _bids_from(pages)
+
+
+def test_a_row_without_a_bid_fails_the_run():
+    pages = _live_items()
+    pages[0] = [i for i in pages[0] if i[2] != "2,195.44"]
+    with pytest.raises(ValueError, match="row WK0412001 has 0 minimum bids"):
+        _bids_from(pages)
+
+
+def test_a_row_carried_onto_another_page_fails_the_run():
+    """A page break never pairs a bid with a parcel by guesswork (Codex)."""
+    pages = _live_items()
+    pages[0] = [i for i in pages[0] if i[2] != "EF2102003"]
+    pages[1].append((52.2, 700.0, "EF2102003"))
+    with pytest.raises(ValueError, match="parcel EF2102003 is not exactly one row of the table on page 1"):
+        _bids_from(pages)
+
+
+def test_a_link_list_parcel_id_is_never_taken_for_a_table_row():
+    pages = _live_items()
+    pages[0] = [i for i in pages[0] if not (i[2] == "6204902" and i[0] == 52.2)]
+    with pytest.raises(ValueError, match="parcel 6204902 is not exactly one row"):
+        _bids_from(pages)
+
+
+def test_a_listing_without_a_minimum_bid_header_fails_the_run():
+    pages = _live_items()
+    pages[0] = [i for i in pages[0] if i[2] != "Minimum Bid"]
+    with pytest.raises(ValueError, match="no single 'Minimum Bid'"):
+        _bids_from(pages)
+
+
+def test_bids_that_do_not_cover_the_listed_parcels_fail_the_listing():
+    with pytest.raises(ValueError, match="do not cover the listed parcels"):
+        _listing(bids={p: b for p, b in _BIDS.items() if p != "09531"})
 
 
 def test_a_reused_amount_is_never_copied_onto_a_bid_only_row():

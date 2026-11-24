@@ -475,3 +475,25 @@ so it sat 30+ h. Owner-approved one-off probe 2026-11-18 -> healthy (6 leads), R
 Owner (2026-11-18): ship as is. Known limit (Codex P2, pre-existing): one health flag per connector,
 so recovering one marked type can relist a connector whose other marked type is still broken
 (that type still pages on its own). Per-type health would need a migration + listing change.
+
+---
+
+## 2026-11-24 — Cowlitz tax: read minimum bids by position (re-issued 11/5 listing)
+
+**Problem:** the Treasurer re-issued the listing PDF without changing its "Last Update 11/5"
+header. Amounts accrued and gained thousands separators, and in text order the first two
+rows' bids now land after the page footer. Row 1's bid is printed `4.447.43`. The text parser
+fails closed ("row 6204902 has no holder or minimum bid"), so the connector cannot go live.
+
+**Fix (one phase, 4 files):**
+- [ ] `src/scrapers/cowlitz_wa_tax_delinquent.py`: read text items with coordinates (pypdf
+      visitor, same page cap and encryption checks). A bid is an amount in the Minimum Bid
+      column (x >= the header's x - margin). It belongs to the row whose parcel-id item, on the
+      same page, is the nearest one below it, within one row's height. Exactly one amount per
+      row, every amount assigned, or the run fails. Text order still gives holder and situs.
+- [ ] Amount format: `1234.56`, `1,234.56`, and `4.447.43` (one consistent separator for
+      thousands groups, two decimals). Anything else fails the run.
+- [ ] `tests/test_cowlitz_tax_delinquent.py` + fixture `cowlitz_tax_listing_items_2026-11-24.json`
+      (positioned items from today's PDF, owner names redacted): bids by row, the dotted bid,
+      a row with two amounts fails, an amount with no row fails, "Starting bid TBD" is ignored.
+- [ ] Local real run, then Codex review, then PR (owner-approved "Build").
