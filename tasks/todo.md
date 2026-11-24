@@ -765,13 +765,12 @@ changes `dedup_hash`, so it could bill a property already delivered under anothe
       up its county GIS site address and refuses if there is none; the write re-checks the
       candidates in the same statement; one write-once decision per recording; reject takes
       fixed reason codes.
-- [ ] Follow-up (Codex round 5, Medium, pre-existing gap shared with migration 158
-      nts_recorder_documents): a FRESH RLS cutover (migrations before roles exist) skips the
-      table's system policies; add both tables to scripts/apply_rls_cutover_policies.sql. Prod
-      already has the roles, so migration 173 installs its policies there.
+- [x] scripts/apply_rls_cutover_policies.sql installs the table's SELECT/INSERT policies for a
+      cutover run after migrations (Codex round 6). Follow-up: migration 158
+      nts_recorder_documents has the same pre-existing gap.
 - [x] `scripts/parcel_review.py`: list / show / approve / reject, nts_review operator pattern
       (DATABASE_URL_MIGRATE + privacy_operator_check, no names in `list`).
-- [x] Tests (real test DB, no mocks): 40 incl. two-transaction race and operator gate.
+- [x] Tests (real test DB, no mocks): 41 incl. two-transaction race and operator gate.
 
 ## Phase 2
 - [ ] `eagleweb._resolve_index_prefixes`: an approved decision for the row's instrument sets

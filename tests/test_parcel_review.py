@@ -332,6 +332,45 @@ def test_the_write_rechecks_the_candidates_a_scraper_changed_after_the_check(db,
     assert _decision(db, ins) is None
 
 
+def test_a_scraper_commit_between_the_check_and_the_write_is_caught():
+    """The production sequence: the reviewer's session reads the candidates, a scraper's
+    session commits a conflicting row, then the reviewer writes. Committed fixtures, deleted
+    afterwards."""
+    ins = "1999-000019"
+    made: list[str] = []
+    try:
+        with Session(sync_engine) as setup:
+            job = _account(setup)
+            made.append(job)
+            _row(setup, job, ins)
+            setup.commit()
+        with Session(sync_engine) as reviewer:
+            rec = pr.recording(reviewer, "WA", "benton", ins)
+            only = pr.check_approvable(reviewer, rec, _PARCEL)
+            with Session(sync_engine) as scraper:
+                job2 = _account(scraper)
+                made.append(job2)
+                _row(scraper, job2, ins, candidates=(_PARCEL, _OTHER), evidence="two parcels on the cover sheet")
+                scraper.commit()
+            with pytest.raises(pr.ReviewError, match="candidates changed"):
+                pr._insert(reviewer, pr._key("WA", "benton", ins), decision="approved", parcel=only,
+                           reason=None, reviewer=_OP, expect=only)
+            reviewer.rollback()
+        with Session(sync_engine) as check:
+            assert pr.existing(check, "WA", "benton", ins) is None
+    finally:
+        with Session(sync_engine) as clean:
+            for job in made:
+                user, cfg = _q(clean, "SELECT user_id::text, scraper_config_id::text FROM jobs WHERE id = :j",
+                               j=job).one()
+                _q(clean, "DELETE FROM results WHERE job_id = :j", j=job)
+                _q(clean, "DELETE FROM jobs WHERE id = :j", j=job)
+                _q(clean, "DELETE FROM scraper_configs WHERE id = :c", c=cfg)
+                _q(clean, "DELETE FROM users WHERE id = :u", u=user)
+            _q(clean, "DELETE FROM parcel_review_decisions WHERE instrument_number = :i", i=ins)
+            clean.commit()
+
+
 def test_main_refuses_an_unknown_operator(db):
     with pytest.raises(SystemExit, match="no account"):
         _main(db, "nobody@example.test", "list")
