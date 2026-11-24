@@ -271,7 +271,9 @@ def read_bids(items: list[PdfTextItem], parcels: dict[str, str],
     entries: dict[str, list[str]] = {parcel: [] for parcel in parcels}
     for i in page:
         dx = i.x - head.x
-        if not (in_table(i) and -_COLUMN_REACH[0] <= dx <= _COLUMN_REACH[1]):
+        # Below the header to the foot of the page, not just to the link list: whatever
+        # is taken for the link list, nothing in the column escapes the checks (Codex).
+        if not (i.y < top and -_COLUMN_REACH[0] <= dx <= _COLUMN_REACH[1]):
             continue
         if i.text == _NO_BID_YET:
             near = [parcel for parcel, y in anchors.items() if abs(i.y - y) <= _NOTE_REACH]

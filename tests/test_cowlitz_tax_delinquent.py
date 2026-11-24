@@ -282,6 +282,76 @@ def _bids_from(pages, cm: str = "") -> dict:
     return ctd.read_bids(extract_pdf_items(_pdf(pages, cm)), _PROPS, _CYCLE.excepted)
 
 
+def _listing_pdf() -> bytes:
+    """The whole redacted listing as one PDF: the fixture's lines in its text order, the
+    table's ids, headers and link list where the live page puts them, and the live bids
+    drawn last (so text order scatters them, as on the re-issued listing)."""
+    def label_items(label: str, url: str, y: float) -> list[tuple[float, float, str]]:
+        # The colon right after the label (Helvetica 8pt widths), as the county's PDF
+        # sets it: a gap would read "6204902 : https://".
+        width = sum(8 * (0.944 if c == "W" else 0.556 if c.isdigit() else 0.667) for c in label)
+        return [(36.0, y, label), (round(36.0 + width, 1), y, ":"), (76.4, y, "https://" + url)]
+
+    anchor = {p: y for p, _q, y, _by, _bx, _b in _ROWS}
+    prop_y = {q: round(y - 11.0, 1) for _p, q, y, _by, _bx, _b in _ROWS}
+    pages: list[list[tuple[float, float, str]]] = [[], []]
+    page, y, link_y = 0, 780.0, 105.8
+    for line in (ln.strip().replace("●", "-") for ln in _TEXT.splitlines()):   # no bullet in Helvetica
+        if not line:
+            continue
+        label, sep, url = line.partition(": https://")
+        if sep and page == 0 and "gis.cowlitzwa.gov" in url:     # the link list starts
+            pages[0] += label_items(label, url, link_y)
+            link_y = round(link_y - 9.4, 1)
+            continue
+        if line.startswith("0%3APARCNO") and page == 0 and link_y < 105.8:
+            pages[0].append((36.0, link_y, line))
+            page, y = 1, 780.0                                     # the rest on page 2
+            continue
+        if line in anchor:
+            pages[0].append((52.2, anchor[line], line))
+            continue
+        if line in prop_y and page == 0:
+            pages[0].append((52.2, prop_y[line], line))
+            continue
+        if line.startswith("Parcel/Prop ID"):
+            pages[0] += [(52.2, 494.7, "Parcel/Prop ID"), (124.2, 494.7, line[len("Parcel/Prop ID "):])]
+            continue
+        if line.endswith("Minimum Bid"):
+            pages[0] += [(214.2, 500.8, line[:-len(" Minimum Bid")]), (503.5, 500.8, "Minimum Bid")]
+            continue
+        y -= 9.0
+        if sep:
+            pages[page] += label_items(label, url, y)
+        else:
+            pages[page].append((124.2, y, line))
+    pages[0].append((489.5, 306.7, "Starting bid TBD"))
+    pages[0] += [(bx, by, b) for _p, _q, _y, by, bx, b in _ROWS]
+    return _pdf(pages)
+
+
+def test_one_listing_pdf_through_both_production_extractors():
+    """Codex: the same bytes feed the text parser and the position reader, as in scrape()."""
+    data = _listing_pdf()
+    text = ctd.extract_pdf_text(data)
+    bids = ctd.read_bids(ctd.extract_pdf_items(data), ctd.listed_parcels(text), _CYCLE.excepted)
+    listing = ctd.parse_listing(text, bids)
+    by = {p.parcel: p for p in listing.parcels}
+    assert list(by) == _PARCELS and by["WL2408005"].holder == "SAMPLE OWNER2 ETAL"
+    assert {p: b.minimum_bid for p, b in by.items()} == _bids_from(_live_items())
+    records, skipped = ctd.build_records(_CYCLE, listing, date(2026, 11, 15), _HOLDERS)
+    assert [r.parcel_id for r in records] == _PARCELS[1:] and skipped == {"minimum_bid_unreadable": 1}
+
+
+def test_a_second_link_list_below_the_rows_cannot_hide_a_stray_amount():
+    pages = _live_items()
+    pages[0] += [(36.0, 145.0, "09531"), (76.4, 145.0, "https://gis.cowlitzwa.gov/ccportal/apps/v"),
+                 (36.0, 135.6, "0%3APARCNO%3D%2709531%27&zoom_to_selection=true"),
+                 (530.2, 125.0, "999.99")]
+    with pytest.raises(ValueError, match=r"999.99 at \(530.2, 125.0\) is not in any row's bid position"):
+        _bids_from(pages)
+
+
 def test_bids_are_read_by_position_even_when_the_text_order_scatters_them():
     bids = _bids_from(_live_items())
     assert bids == {"6204902": None,   # printed "4.447.43": held, never read as 4447.43 (Codex)
