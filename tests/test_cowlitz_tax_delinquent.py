@@ -357,10 +357,28 @@ def test_a_gis_link_inside_the_table_does_not_end_it():
     assert _bids_from(pages) == _bids_from(_live_items())
 
 
-def test_the_text_table_ends_only_at_a_link_naming_a_listed_parcel():
-    decoy = _TEXT.replace("Acres: 0.2486", "Acres: 0.2486\n09531: https://gis.cowlitzwa.gov/ccportal/x", 1)
-    assert decoy != _TEXT
-    assert [p.parcel for p in _listing(decoy).parcels] == _PARCELS
+def test_a_link_list_whose_continuation_is_not_the_next_line_is_no_boundary():
+    pages = _live_items()
+    pages[0].append((36.0, 101.0, "unrelated line"))
+    with pytest.raises(ValueError, match="no parcel link list after the table"):
+        _bids_from(pages)
+
+
+def test_a_complete_link_entry_inside_the_table_fails_closed():
+    """A labelled, continued GIS link above some rows would cut them off: that fails."""
+    pages = _live_items()
+    pages[0] += [(36.0, 340.0, "09531"), (76.4, 340.0, "https://gis.cowlitzwa.gov/ccportal/apps/w"),
+                 (36.0, 330.6, "0%3APARCNO%3D%2709531%27&zoom_to_selection=true")]
+    with pytest.raises(ValueError, match="is not exactly one row"):
+        _bids_from(pages)
+
+
+def test_the_text_table_ends_only_at_a_link_naming_a_listed_parcel_after_every_row():
+    link = "09531: https://gis.cowlitzwa.gov/ccportal/x"
+    for decoy in (link, link + "\n0%3APARCNO%3D%2709531%27&zoom_to_selection=true"):
+        text = _TEXT.replace("Acres: 0.2486", "Acres: 0.2486\n" + decoy, 1)
+        assert text != _TEXT
+        assert [p.parcel for p in _listing(text).parcels] == _PARCELS
     with pytest.raises(ValueError, match="no parcel link list after the table"):
         _listing(_TEXT.replace("PARCNO", "PARCEL"))
 

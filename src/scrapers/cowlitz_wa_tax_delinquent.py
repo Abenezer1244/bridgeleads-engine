@@ -173,11 +173,11 @@ def parse_listing(text: str, bids: dict[str, Decimal | None]) -> Listing:
                          f"{len(starts)} rows and {len(links)} title reports parsed")
     if len({lines[i] for i in starts}) != len(starts):
         raise ValueError("Cowlitz foreclosure listing: a parcel is listed in two rows")
-    # The table ends where the link list begins: "<parcel>: https://gis..." for a listed
-    # parcel, the next line naming that same parcel.
+    # The table ends where the link list begins, after its last row: "<parcel>:
+    # https://gis..." for a listed parcel, the next line naming that same parcel.
     tail = next((i for i, ln in enumerate(lines[:-1])
-                 if (m := _GIS_LINK_RE.match(ln)) and m.group(1) in links
-                 and _parcno(m.group(1)) in lines[i + 1]), None)
+                 if i > starts[-1] and (m := _GIS_LINK_RE.match(ln)) and m.group(1) in links
+                 and _parcno(m.group(1)) in lines[i + 1]), None) if starts else len(lines)
     if tail is None:
         raise ValueError("Cowlitz foreclosure listing: no parcel link list after the table")
     parcels = []
@@ -232,12 +232,17 @@ def read_bids(items: list[PdfTextItem], parcels: dict[str, str],
     top = min(head.y, id_head.y)   # the table starts below its header ...
 
     def starts_the_link_list(link: PdfTextItem) -> bool:
-        """A GIS map link labelled, left of the table's id column, by a listed parcel
-        that the link's next line names."""
-        labels = [i.text for i in page if i.text in parcels and abs(i.y - link.y) <= 1
-                  and i.x < min(link.x, id_head.x - _ID_COL_TOLERANCE)]
-        return any(_parcno(p) in i.text for p in labels for i in page
-                   if link.y - _NOTE_REACH <= i.y < link.y)
+        """A GIS map link labelled, left of the table's id column, by a listed parcel,
+        and continued on the very next line below it (in that label's margin), which
+        names the same parcel."""
+        margin = id_head.x - _ID_COL_TOLERANCE
+        labels = [i for i in page if i.text in parcels and abs(i.y - link.y) <= 1
+                  and i.x < min(link.x, margin)]
+        below = [i.y for i in page if i.y < link.y - 1]
+        if not labels or not below:
+            return False
+        next_line = [i for i in page if abs(i.y - max(below)) <= 1 and i.x < margin]
+        return any(_parcno(label.text) in i.text for label in labels for i in next_line)
 
     # ... and ends at the link list.
     link_rows = [i.y for i in page if i.text.startswith("https://gis.cowlitzwa.gov/")
