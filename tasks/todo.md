@@ -754,22 +754,28 @@ its weak claim was already released (`release_parcelless_no_address_claims`), an
 changes `dedup_hash`, so it could bill a property already delivered under another key (Codex).
 
 ## Phase 1 (≤5 files)
-- [ ] Migration + model `parcel_review_decisions` (state, county, recorder, instrument, parcel,
+- [x] Migration + model `parcel_review_decisions` (state, county, recorder, instrument, parcel,
       decision approved|rejected, reason code, reviewer_id, reviewed_at, evidence). Unique per
       (state, county, instrument). RLS on, system role only, no app read (public-record fact,
       shared by every account).
-- [ ] `src/workers/parcel_review.py`: approve (parcel must be one of the row's candidates and
+- [x] `src/workers/parcel_review.py`: approve (parcel must be one of the row's candidates and
       match `\d{15}` for Benton; live PACS/GIS check that the parcel exists and has a situs;
       refuse a conflicting existing decision), reject (fixed reason codes), lookup.
-- [ ] `scripts/parcel_review.py`: list / show / approve / reject, nts_review operator pattern
+- [x] `scripts/parcel_review.py`: list / show / approve / reject, nts_review operator pattern
       (DATABASE_URL_MIGRATE + privacy_operator_check, no names in `list`).
-- [ ] Tests (real test DB, no mocks).
+- [x] Tests (real test DB, no mocks): 27 incl. two-transaction race and operator gate.
 
 ## Phase 2
 - [ ] `eagleweb._resolve_index_prefixes`: an approved decision for the row's instrument sets
       `parcel_id` + outcome `found` (`parcel_source = operator_review`) before save; rejected
       -> stays `unreadable` with no candidate. Tests.
 - [ ] Davis-type rows outside the rolling window need a custom-date run to pick the decision up.
+- [ ] Codex (Phase 1 review, High): apply an approval ONLY when the run freshly produces the same
+      eligible singleton (prefix evidence, one 15-digit candidate == approved parcel); then set
+      parcel_id and let normal enrichment fetch the situs, exactly like a cover-sheet `found` row,
+      so the dedup key matches the existing parcel path. Keep the pre-review raw_html_hash (source
+      fingerprint) unchanged. A same-job retry whose row was already saved keeps it untouched (the
+      fingerprint conflict skips it); the decision applies on a fresh job. Test both retry paths.
 
 ## Out of scope
 AcclaimWeb / Laserfiche candidates (multi-parcel recordings need a different rule — Codex).

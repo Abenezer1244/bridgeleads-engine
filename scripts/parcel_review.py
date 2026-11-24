@@ -2,23 +2,30 @@
 
 A recorder scraper that cannot read a recording's parcel but finds the one parcel its index
 points to keeps it as a review candidate ("Parcel needs review"); it is never attached on
-its own. An approval here is applied by the scraper on its NEXT run of that county, before
-the row is saved, so the lead goes through the normal claim, enrichment and billing. A
-recording older than a config's rolling window needs a run whose date range covers it.
+its own. This records the operator's decision, once per recording (write-once).
+NOT YET APPLIED: the scraper hook that uses an approval on the next run (before the row is
+saved, so the lead goes through the normal claim, enrichment and billing) is Phase 2. Until
+it ships a decision only takes the recording off the review list.
+
+Covered: Benton EagleWeb rows #675 marked "handwritten parcel; index prefix ..." whose one
+candidate is a 15-digit parcel. Multi-parcel recordings are not decided here.
 
 Run under `railway run --service worker python scripts/parcel_review.py --operator-email <you> <command>`.
-The operator must be an admin with MFA (the privacy operators' check, run as the migration
-role and rolled back); every read and write then goes through the system role.
+The operator must be an admin with MFA enrolled (the privacy operators' check, run as the
+migration role and rolled back); every read and write then goes through the system role.
+Trust boundary (same as scripts/nts_review.py): whoever can run this has production shell
+access and the migration credentials; --operator-email names the accountable admin and is
+recorded as the reviewer.
 
 Commands
   list     recordings with a saved candidate and no decision: state, county, instrument,
-           recorded date, candidate parcels, saved rows (no names).
-  show     --state --county --instrument: the candidates, the parcel layer's current site
-           address for each, and any decision. Compare with the recorded image yourself.
+           recorded date, candidate parcel, saved rows (no names).
+  show     --state --county --instrument: the candidate, the parcel layer's current site
+           address for it (compare with the recorded image yourself), and any decision.
   approve  --state --county --instrument --parcel: the parcel must be the recording's only
            candidate and have a site address on the county parcel layer.
   reject   --state --county --instrument --reason (wrong_parcel | not_determinable).
-One decision per recording; a second one is refused.
+A second decision for a recording is refused.
 """
 from __future__ import annotations
 
@@ -73,11 +80,15 @@ def cmd_list(db, op, args) -> None:
 
 def cmd_show(db, op, args) -> None:
     rec = pr.recording(db, args.state, args.county, args.instrument)
-    decided = pr.existing(db, rec.state, rec.county, rec.instrument)
+    decided = pr.existing(db, args.state, args.county, args.instrument)
     db.rollback()  # no transaction held across the network lookups below
-    print(f"{rec.state} {rec.county} {rec.instrument} recorded {rec.recorded}  rows {rec.rows}")
-    for parcel in rec.candidates:
-        print(f"  candidate {parcel}: site address {lookup_parcel_situs(rec.county, rec.state, parcel) or '(none)'}")
+    if rec is None and decided is None:
+        raise SystemExit("no saved review candidate and no decision for that recording")
+    if rec is not None:
+        print(f"{rec.state} {rec.county} {rec.instrument} recorded {rec.recorded}  rows {rec.rows}")
+        for parcel in rec.candidates:
+            print(f"  candidate {parcel}: site address "
+                  f"{lookup_parcel_situs(rec.county, rec.state, parcel) or '(none)'}")
     if decided is not None:
         print(f"decision: {decided.decision} {decided.parcel_id or decided.reason} at {decided.reviewed_at}")
 
@@ -85,12 +96,14 @@ def cmd_show(db, op, args) -> None:
 def cmd_approve(db, op, args) -> None:
     rec = pr.recording(db, args.state, args.county, args.instrument)
     db.rollback()
+    if rec is None:
+        raise SystemExit("refused: no saved review candidate for that recording")
     situs = lookup_parcel_situs(rec.county, rec.state, args.parcel.strip())  # network, outside the transaction
     pr.approve(db, state=rec.state, county=rec.county, instrument=rec.instrument,
                parcel=args.parcel, reviewer=op, situs=situs)
     db.commit()
-    print(f"approved: {rec.instrument} -> {args.parcel.strip()} (site address {situs}); "
-          f"applied on the next run of {rec.county} that covers the recording")
+    print(f"approved: {rec.instrument} -> {args.parcel.strip()} (recorded; applied to runs once the "
+          f"scraper hook ships)")
 
 
 def cmd_reject(db, op, args) -> None:

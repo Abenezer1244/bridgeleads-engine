@@ -2283,7 +2283,8 @@ class ParcelReviewDecision(Base):
                         name="ck_parcel_review_decisions_decision"),
         CheckConstraint(
             "(decision = 'approved' AND parcel_id IS NOT NULL AND reason IS NULL) OR "
-            "(decision = 'rejected' AND parcel_id IS NULL AND reason IS NOT NULL)",
+            "(decision = 'rejected' AND parcel_id IS NULL "
+            " AND reason IN ('wrong_parcel', 'not_determinable'))",
             name="ck_parcel_review_decisions_shape",
         ),
     )
@@ -2295,7 +2296,7 @@ class ParcelReviewDecision(Base):
     decision = Column(String(16), nullable=False)
     parcel_id = Column(String(32), nullable=True)
     reason = Column(String(32), nullable=True)
-    reviewed_by = Column(String(64), nullable=False)
+    reviewed_by = Column(UUID(as_uuid=False), nullable=False)
     reviewed_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 class PacsTaxStatus(Base):

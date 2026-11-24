@@ -27,24 +27,44 @@ from dataclasses import dataclass
 
 from sqlalchemy import text
 
+# Kept in step with ck_parcel_review_decisions_shape (migration 173).
 REJECT_REASONS = ("wrong_parcel", "not_determinable")
 
-# The recording's instrument number inside a results row's doc_type ("Cert Of Death\n2026-021485"),
-# the same pattern src/scrapers/templates/eagleweb.py (_INSTRUMENT_RE) reads it with.
-_INSTRUMENT_SQL = r"substring(r.doc_type from '(\d{4}-\d{5,})')"
+# The ONLY rows this review covers: those eagleweb._resolve_index_prefixes marked (#675), a
+# handwritten parcel whose index prefix matches exactly one 15-digit parcel on the roll.
+# Other "ambiguous" rows (two parcels on a cover sheet, AcclaimWeb, Laserfiche) are
+# multi-parcel cases this review does not decide (Codex).
+_PREFIX_EVIDENCE = "handwritten parcel; index prefix %"
 
-# One row per (state, county, instrument, candidate) among saved review candidates.
-_CANDIDATES_SQL = f"""
-    SELECT upper(sc.state) AS state, lower(sc.county) AS county, {_INSTRUMENT_SQL} AS instrument,
-           cand.value AS parcel, count(*) AS rows, max(r.date_recorded_parsed) AS recorded
+# The recording's instrument: the year-dashed number that ENDS the index Description cell
+# EagleWeb stores as doc_type ("Cert Of Death" + newline + "2026-021485"), never one inside the label.
+_INSTRUMENT_SQL = r"substring(r.doc_type from '(?:^|\s)(\d{4}-\d{5,})\s*$')"
+
+# One row per eligible saved row: its recording key and its single candidate parcel. The
+# whole candidate array is checked: exactly one string of 15 digits (Benton's Geo ID).
+_ELIGIBLE_SQL = f"""
+    SELECT r.id AS rid, upper(sc.state) AS state, lower(sc.county) AS county,
+           {_INSTRUMENT_SQL} AS instrument,
+           r.enrichment_data -> 'apn_candidates' ->> 0 AS parcel,
+           r.date_recorded_parsed AS recorded
     FROM results r
     JOIN jobs j ON j.id = r.job_id
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id
-    CROSS JOIN LATERAL json_array_elements_text(
-        CASE WHEN json_typeof(r.enrichment_data -> 'apn_candidates') = 'array'
-             THEN r.enrichment_data -> 'apn_candidates' ELSE '[]'::json END) AS cand(value)
     WHERE r.enrichment_data ->> 'recording_apn_lookup' = 'ambiguous'
+      AND r.enrichment_data ->> 'recording_apn_evidence' LIKE '{_PREFIX_EVIDENCE}'
+      AND json_typeof(r.enrichment_data -> 'apn_candidates') = 'array'
+      AND json_array_length(r.enrichment_data -> 'apn_candidates') = 1
+      AND json_typeof(r.enrichment_data -> 'apn_candidates' -> 0) = 'string'
+      AND (r.enrichment_data -> 'apn_candidates' ->> 0) ~ '^[0-9]{{15}}$'
       AND {_INSTRUMENT_SQL} IS NOT NULL
+"""  # noqa: S608 - fixed literals only
+
+# Per recording: its distinct candidates and how many saved rows carry one.
+_RECORDINGS_SQL = f"""
+    SELECT state, county, instrument, array_agg(DISTINCT parcel ORDER BY parcel) AS cands,
+           count(DISTINCT rid) AS n, max(recorded) AS recorded
+    FROM ({_ELIGIBLE_SQL}) e
+    GROUP BY state, county, instrument
 """  # noqa: S608 - fixed literals only
 
 
@@ -69,29 +89,32 @@ def _key(state: str, county: str, instrument: str) -> dict:
 def pending(db) -> list[Recording]:
     """Recordings with saved review candidates and no decision yet, oldest first."""
     rows = db.execute(text(
-        f"SELECT state, county, instrument, array_agg(DISTINCT parcel ORDER BY parcel) AS cands, "  # noqa: S608 - fixed literals; values bound
-        f"       sum(rows) AS n, max(recorded) AS recorded "
-        f"FROM ({_CANDIDATES_SQL} GROUP BY 1, 2, 3, 4) c "
+        f"SELECT * FROM ({_RECORDINGS_SQL}) c "  # noqa: S608 - fixed literals; values bound
         f"WHERE NOT EXISTS (SELECT 1 FROM parcel_review_decisions d WHERE d.state = c.state "
         f"                  AND d.county = c.county AND d.instrument_number = c.instrument) "
-        f"GROUP BY state, county, instrument ORDER BY max(recorded) NULLS LAST, instrument"
+        f"ORDER BY recorded NULLS LAST, instrument"
     )).all()
     return [Recording(r.state, r.county, r.instrument, tuple(r.cands), int(r.n), r.recorded)
             for r in rows]
 
 
-def recording(db, state: str, county: str, instrument: str) -> Recording:
-    """The recording's saved candidates; ReviewError when it has none."""
+def recording(db, state: str, county: str, instrument: str) -> Recording | None:
+    """The recording's saved candidates, or None when no eligible row carries one."""
     k = _key(state, county, instrument)
     row = db.execute(text(
-        f"SELECT array_agg(DISTINCT parcel ORDER BY parcel) AS cands, sum(rows) AS n, "  # noqa: S608 - fixed literals; values bound
-        f"       max(recorded) AS recorded "
-        f"FROM ({_CANDIDATES_SQL} GROUP BY 1, 2, 3, 4) c "
+        f"SELECT * FROM ({_RECORDINGS_SQL}) c "  # noqa: S608 - fixed literals; values bound
         f"WHERE c.state = :st AND c.county = :co AND c.instrument = :ins"
-    ), k).one()
-    if not row.cands:
-        raise ReviewError("no saved review candidate for that recording")
+    ), k).one_or_none()
+    if row is None:
+        return None
     return Recording(k["st"], k["co"], k["ins"], tuple(row.cands), int(row.n), row.recorded)
+
+
+def _candidate_recording(db, k: dict) -> Recording:
+    rec = recording(db, k["st"], k["co"], k["ins"])
+    if rec is None:
+        raise ReviewError("no saved review candidate for that recording")
+    return rec
 
 
 def existing(db, state: str, county: str, instrument: str):
@@ -116,7 +139,7 @@ def _insert(db, k: dict, *, decision: str, parcel: str | None, reason: str | Non
     done = db.execute(text(
         "INSERT INTO parcel_review_decisions "
         "  (id, state, county, instrument_number, decision, parcel_id, reason, reviewed_by) "
-        "VALUES (gen_random_uuid(), :st, :co, :ins, :d, :p, :r, :by) "
+        "VALUES (gen_random_uuid(), :st, :co, :ins, :d, :p, :r, CAST(:by AS uuid)) "
         "ON CONFLICT ON CONSTRAINT uq_parcel_review_decisions_recording DO NOTHING "
         "RETURNING id"
     ), {**k, "d": decision, "p": parcel, "r": reason, "by": reviewer}).scalar()
@@ -129,7 +152,7 @@ def approve(db, *, state: str, county: str, instrument: str, parcel: str, review
     """Approve ``parcel`` for the recording. ``situs`` is the parcel layer's current site
     address for it, looked up by the caller before this transaction. Caller commits."""
     k = _key(state, county, instrument)
-    rec = recording(db, k["st"], k["co"], k["ins"])
+    rec = _candidate_recording(db, k)
     if existing(db, k["st"], k["co"], k["ins"]) is not None:
         raise ReviewError("the recording already has a decision")
     only = _single_candidate(rec)
@@ -146,6 +169,7 @@ def reject(db, *, state: str, county: str, instrument: str, reason: str, reviewe
     if reason not in REJECT_REASONS:
         raise ReviewError(f"reason must be one of {', '.join(REJECT_REASONS)}")
     k = _key(state, county, instrument)
-    rec = recording(db, k["st"], k["co"], k["ins"])
+    rec = _candidate_recording(db, k)
+    _single_candidate(rec)  # a multi-parcel recording is not closed by this review either
     _insert(db, k, decision="rejected", parcel=None, reason=reason, reviewer=reviewer)
     return rec
