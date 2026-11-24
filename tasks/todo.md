@@ -758,12 +758,14 @@ changes `dedup_hash`, so it could bill a property already delivered under anothe
       decision approved|rejected, reason code, reviewed_by uuid, reviewed_at). Unique per
       (state, county, instrument). RLS on, system role SELECT/INSERT only (write-once), no app
       read (public-record fact, shared by every account).
-- [x] `src/workers/parcel_review.py`: approve (parcel must be one of the row's candidates and
-      match `\d{15}` for Benton; live PACS/GIS check that the parcel exists and has a situs;
-      refuse a conflicting existing decision), reject (fixed reason codes), lookup.
+- [x] `src/workers/parcel_review.py`: scope WA/benton; eligible rows are #675 prefix-review rows
+      (exact evidence, one 15-digit candidate equal to the evidence's parcel and under its
+      prefix); EVERY ambiguous row of the recording must be eligible and name the same parcel;
+      approve needs that parcel and a county GIS site address (checked before any request);
+      one write-once decision per recording; reject takes fixed reason codes.
 - [x] `scripts/parcel_review.py`: list / show / approve / reject, nts_review operator pattern
       (DATABASE_URL_MIGRATE + privacy_operator_check, no names in `list`).
-- [x] Tests (real test DB, no mocks): 37 incl. two-transaction race and operator gate.
+- [x] Tests (real test DB, no mocks): 38 incl. two-transaction race and operator gate.
 
 ## Phase 2
 - [ ] `eagleweb._resolve_index_prefixes`: an approved decision for the row's instrument sets

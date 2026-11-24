@@ -96,9 +96,11 @@ def cmd_show(db, op, args) -> None:
 
 def cmd_approve(db, op, args) -> None:
     rec = pr.recording(db, args.state, args.county, args.instrument)
-    db.rollback()
     if rec is None:
+        db.rollback()
         raise SystemExit("refused: no saved review candidate for that recording")
+    pr.check_approvable(db, rec, args.parcel)  # before any GIS request; approve re-checks
+    db.rollback()
     situs = lookup_parcel_situs(rec.county, rec.state, args.parcel.strip())  # network, outside the transaction
     pr.approve(db, state=rec.state, county=rec.county, instrument=rec.instrument,
                parcel=args.parcel, reviewer=op, situs=situs)

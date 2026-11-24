@@ -167,17 +167,25 @@ def _insert(db, k: dict, *, decision: str, parcel: str | None, reason: str | Non
         raise ReviewError("the recording already has a decision")
 
 
+def check_approvable(db, rec: Recording, parcel: str) -> str:
+    """The parcel an approval of ``rec`` would record, or ReviewError. Callers run it before
+    any network lookup (no GIS request for a typo or a blocked recording); approve() runs it
+    again inside its transaction."""
+    if existing(db, rec.state, rec.county, rec.instrument) is not None:
+        raise ReviewError("the recording already has a decision")
+    only = _single_candidate(rec)
+    if parcel.strip() != only:
+        raise ReviewError("that parcel is not the recording's review candidate")
+    return only
+
+
 def approve(db, *, state: str, county: str, instrument: str, parcel: str, reviewer: str,
             situs: str | None) -> Recording:
     """Approve ``parcel`` for the recording. ``situs`` is the parcel layer's current site
     address for it, looked up by the caller before this transaction. Caller commits."""
     k = _key(state, county, instrument)
     rec = _candidate_recording(db, k)
-    if existing(db, k["st"], k["co"], k["ins"]) is not None:
-        raise ReviewError("the recording already has a decision")
-    only = _single_candidate(rec)
-    if parcel.strip() != only:
-        raise ReviewError("that parcel is not the recording's review candidate")
+    only = check_approvable(db, rec, parcel)
     if not (situs or "").strip():
         raise ReviewError("the county parcel layer has no site address for that parcel")
     _insert(db, k, decision="approved", parcel=only, reason=None, reviewer=reviewer)

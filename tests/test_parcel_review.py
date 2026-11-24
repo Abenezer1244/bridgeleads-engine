@@ -306,6 +306,17 @@ def test_main_refuses_an_operator_who_is_not_an_admin_with_mfa(db, admin, mfa):
               "--reason", "not_determinable")
 
 
+def test_approve_refuses_a_wrong_parcel_before_any_gis_request(db, monkeypatch):
+    ins = "1999-000017"
+    _row(db, _account(db), ins)
+    looked_up = []
+    monkeypatch.setattr(cli, "lookup_parcel_situs", lambda *a: looked_up.append(a))
+    with pytest.raises(pr.ReviewError, match="not the recording's review candidate"):
+        cli.cmd_approve(db, _OP, argparse.Namespace(state="WA", county="benton", instrument=ins,
+                                                    parcel=_OTHER))
+    assert looked_up == []
+
+
 def test_main_refuses_an_unknown_operator(db):
     with pytest.raises(SystemExit, match="no account"):
         _main(db, "nobody@example.test", "list")
