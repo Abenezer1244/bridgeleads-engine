@@ -486,14 +486,28 @@ rows' bids now land after the page footer. Row 1's bid is printed `4.447.43`. Th
 fails closed ("row 6204902 has no holder or minimum bid"), so the connector cannot go live.
 
 **Fix (one phase, 4 files):**
-- [ ] `src/scrapers/cowlitz_wa_tax_delinquent.py`: read text items with coordinates (pypdf
+- [x] `src/scrapers/cowlitz_wa_tax_delinquent.py`: read text items with coordinates (pypdf
       visitor, same page cap and encryption checks). A bid is an amount in the Minimum Bid
       column (x >= the header's x - margin). It belongs to the row whose parcel-id item, on the
       same page, is the nearest one below it, within one row's height. Exactly one amount per
       row, every amount assigned, or the run fails. Text order still gives holder and situs.
-- [ ] Amount format: `1234.56`, `1,234.56`, and `4.447.43` (one consistent separator for
+- [x] Amount format (revised after Codex: `4.447.43` is HELD, not read): `1234.56`, `1,234.56`, and `4.447.43` (one consistent separator for
       thousands groups, two decimals). Anything else fails the run.
-- [ ] `tests/test_cowlitz_tax_delinquent.py` + fixture `cowlitz_tax_listing_items_2026-11-24.json`
+- [x] `tests/test_cowlitz_tax_delinquent.py` + fixture `cowlitz_tax_listing_items_2026-11-24.json`
       (positioned items from today's PDF, owner names redacted): bids by row, the dotted bid,
       a row with two amounts fails, an amount with no row fails, "Starting bid TBD" is ignored.
-- [ ] Local real run, then Codex review, then PR (owner-approved "Build").
+- [x] Local real run + Codex review (GO on round 5)
+- [ ] Push + PR + merge (needs owner OK), then Playwright QA, then activation (owner OK)
+
+### Review (2026-11-24)
+- Shipped locally on `fix/cowlitz-tax-postsale-listing` (5 commits, 3 files + this plan):
+  `nts_pdf.extract_pdf_items` (positioned text; `extract_pdf_text` behaviour unchanged),
+  `read_bids` in the Cowlitz scraper, 58 Cowlitz tests (470 across PDF + tax suites).
+- Live run on today's county PDF: 7 listed, 6 leads, 1 held (`6204902`, bid printed
+  `4.447.43`), every bid matching its row; `080980081` keeps "sale date pending".
+- Codex: plan review (4 High folded in), then 5 diff reviews: NO-GO x4 (column bounds,
+  property-id pairing, footer identity, duplicate rows, column to page foot, one-PDF test),
+  GO on round 5. Its last Low (UTC sale-day boundary) fixed; no unit test for it because
+  `scrape()` reads the clock directly and tests here may not mock.
+- Disagreement recorded: Codex asked for right-edge alignment; the live PDF starts
+  same-length amounts at different x (519.3 vs 525.6), so a measured bid box is used instead.
