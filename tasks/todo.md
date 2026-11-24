@@ -761,11 +761,17 @@ changes `dedup_hash`, so it could bill a property already delivered under anothe
 - [x] `src/workers/parcel_review.py`: scope WA/benton; eligible rows are #675 prefix-review rows
       (exact evidence, one 15-digit candidate equal to the evidence's parcel and under its
       prefix); EVERY ambiguous row of the recording must be eligible and name the same parcel;
-      approve needs that parcel and a county GIS site address (checked before any request);
-      one write-once decision per recording; reject takes fixed reason codes.
+      approve first checks the parcel is that candidate (no GIS request otherwise), then looks
+      up its county GIS site address and refuses if there is none; the write re-checks the
+      candidates in the same statement; one write-once decision per recording; reject takes
+      fixed reason codes.
+- [ ] Follow-up (Codex round 5, Medium, pre-existing gap shared with migration 158
+      nts_recorder_documents): a FRESH RLS cutover (migrations before roles exist) skips the
+      table's system policies; add both tables to scripts/apply_rls_cutover_policies.sql. Prod
+      already has the roles, so migration 173 installs its policies there.
 - [x] `scripts/parcel_review.py`: list / show / approve / reject, nts_review operator pattern
       (DATABASE_URL_MIGRATE + privacy_operator_check, no names in `list`).
-- [x] Tests (real test DB, no mocks): 38 incl. two-transaction race and operator gate.
+- [x] Tests (real test DB, no mocks): 40 incl. two-transaction race and operator gate.
 
 ## Phase 2
 - [ ] `eagleweb._resolve_index_prefixes`: an approved decision for the row's instrument sets

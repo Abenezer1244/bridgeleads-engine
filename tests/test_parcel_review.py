@@ -317,6 +317,21 @@ def test_approve_refuses_a_wrong_parcel_before_any_gis_request(db, monkeypatch):
     assert looked_up == []
 
 
+@pytest.mark.parametrize("decision,parcel,reason", [("approved", _PARCEL, None),
+                                                   ("rejected", None, "wrong_parcel")])
+def test_the_write_rechecks_the_candidates_a_scraper_changed_after_the_check(db, decision, parcel, reason):
+    """Between the operator's check and the write, a scraper saved another row naming two
+    parcels: the conditional insert refuses in the same statement."""
+    ins = "1999-000018"
+    _row(db, _account(db), ins)
+    assert pr.recording(db, "WA", "benton", ins).candidates == (_PARCEL,)  # what the check saw
+    _row(db, _account(db), ins, candidates=(_PARCEL, _OTHER), evidence="two parcels on the cover sheet")
+    with pytest.raises(pr.ReviewError, match="candidates changed"):
+        pr._insert(db, pr._key("WA", "benton", ins), decision=decision, parcel=parcel, reason=reason,
+                   reviewer=_OP, expect=_PARCEL)
+    assert _decision(db, ins) is None
+
+
 def test_main_refuses_an_unknown_operator(db):
     with pytest.raises(SystemExit, match="no account"):
         _main(db, "nobody@example.test", "list")

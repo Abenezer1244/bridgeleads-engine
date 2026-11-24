@@ -153,18 +153,25 @@ def _single_candidate(rec: Recording) -> str:
 
 
 def _insert(db, k: dict, *, decision: str, parcel: str | None, reason: str | None,
-            reviewer: str) -> None:
-    # The unique constraint is the lock: a concurrent or earlier decision wins and this
-    # one is refused, never merged.
+            reviewer: str, expect: str) -> None:
+    """Write the decision only if, in this same statement, the recording still has exactly
+    the one eligible candidate ``expect`` the caller checked and no other ambiguous row (a
+    scraper may have saved one since: Codex). The unique constraint settles competing
+    reviewers: an earlier decision wins and this one is refused, never merged."""
     done = db.execute(text(
-        "INSERT INTO parcel_review_decisions "
-        "  (id, state, county, instrument_number, decision, parcel_id, reason, reviewed_by) "
-        "VALUES (gen_random_uuid(), :st, :co, :ins, :d, :p, :r, CAST(:by AS uuid)) "
-        "ON CONFLICT ON CONSTRAINT uq_parcel_review_decisions_recording DO NOTHING "
-        "RETURNING id"
-    ), {**k, "d": decision, "p": parcel, "r": reason, "by": reviewer}).scalar()
+        f"INSERT INTO parcel_review_decisions "  # noqa: S608 - fixed literals; values bound
+        f"  (id, state, county, instrument_number, decision, parcel_id, reason, reviewed_by) "
+        f"SELECT gen_random_uuid(), :st, :co, :ins, :d, :p, :r, CAST(:by AS uuid) "
+        f"WHERE EXISTS (SELECT 1 FROM ({_RECORDINGS_SQL}) c WHERE c.state = :st AND c.county = :co "
+        f"              AND c.instrument = :ins AND NOT c.other_rows "
+        f"              AND c.cands = ARRAY[CAST(:expect AS text)]) "
+        f"ON CONFLICT ON CONSTRAINT uq_parcel_review_decisions_recording DO NOTHING "
+        f"RETURNING id"
+    ), {**k, "d": decision, "p": parcel, "r": reason, "by": reviewer, "expect": expect}).scalar()
     if done is None:
-        raise ReviewError("the recording already has a decision")
+        if existing(db, k["st"], k["co"], k["ins"]) is not None:
+            raise ReviewError("the recording already has a decision")
+        raise ReviewError("the recording's saved candidates changed: run list and show again")
 
 
 def check_approvable(db, rec: Recording, parcel: str) -> str:
@@ -188,7 +195,7 @@ def approve(db, *, state: str, county: str, instrument: str, parcel: str, review
     only = check_approvable(db, rec, parcel)
     if not (situs or "").strip():
         raise ReviewError("the county parcel layer has no site address for that parcel")
-    _insert(db, k, decision="approved", parcel=only, reason=None, reviewer=reviewer)
+    _insert(db, k, decision="approved", parcel=only, reason=None, reviewer=reviewer, expect=only)
     return rec
 
 
@@ -198,6 +205,6 @@ def reject(db, *, state: str, county: str, instrument: str, reason: str, reviewe
         raise ReviewError(f"reason must be one of {', '.join(REJECT_REASONS)}")
     k = _key(state, county, instrument)
     rec = _candidate_recording(db, k)
-    _single_candidate(rec)  # a multi-parcel recording is not closed by this review either
-    _insert(db, k, decision="rejected", parcel=None, reason=reason, reviewer=reviewer)
+    only = _single_candidate(rec)  # a multi-parcel recording is not closed by this review either
+    _insert(db, k, decision="rejected", parcel=None, reason=reason, reviewer=reviewer, expect=only)
     return rec
