@@ -65,11 +65,17 @@ def _account(db, county: str = "benton") -> str:
     return job
 
 
+_RAW = object()  # sentinel: store ``raw`` as apn_candidates verbatim
+
+
 def _row(db, job: str, instrument: str, *, outcome: str = "ambiguous", candidates=(_PARCEL,),
-         evidence: str | None = "prefix", doc_type: str | None = None) -> str:
+         evidence: str | None = "prefix", doc_type: str | None = None, raw=_RAW) -> str:
     rid = str(uuid.uuid4())
     ed: dict = {"recording_apn_lookup": outcome}
-    if candidates is not None:
+    if raw is not _RAW:
+        ed["apn_candidates"] = raw
+        candidates = None
+    elif candidates is not None:
         ed["apn_candidates"] = list(candidates)
     if evidence == "prefix":
         ed["recording_apn_evidence"] = _EVIDENCE.format(p=(candidates or ["?"])[0])
@@ -125,6 +131,13 @@ def test_a_saved_candidate_is_listed_once_across_accounts_until_decided(db):
     {"candidates": ("1310830000",)},                                        # not 15 digits
     {"candidates": ()},
     {"doc_type": "Cert Of Death 1999-000002 corrected"},                    # instrument not at the end
+    {"raw": {"0": _PARCEL}},                                                # object, not array
+    {"raw": _PARCEL},                                                       # scalar
+    {"raw": None},                                                          # JSON null
+    {"evidence": _EVIDENCE.format(p=_OTHER)},                               # evidence names another parcel
+    {"candidates": ("999999999999999",),
+     "evidence": _EVIDENCE.format(p="999999999999999")},                   # parcel not under the prefix
+    {"evidence": _EVIDENCE.format(p=_PARCEL) + " extra"},                   # not the exact form
 ])
 def test_only_a_prefix_review_row_with_one_15_digit_candidate_is_eligible(db, kw):
     ins = "1999-000002"
@@ -171,6 +184,24 @@ def test_accounts_that_saved_different_candidates_block_both_decisions(db):
     assert _decision(db, ins) is None
 
 
+def test_another_ambiguous_row_for_the_recording_blocks_both_decisions(db, capsys):
+    """One account saved the prefix candidate; another saved a cover sheet naming two
+    parcels for the same recording: the recording is multi-parcel, never decided here."""
+    ins = "1999-000015"
+    _row(db, _account(db), ins)
+    _row(db, _account(db), ins, candidates=(_PARCEL, _OTHER),
+         evidence="ASSESSOR'S PARCEL | 1-3108-300-0001-000 | 1-3108-300-0002-000")
+    (rec,) = _mine(pr.pending(db), ins)
+    assert rec.other_rows and rec.rows == 1
+    with pytest.raises(pr.ReviewError, match="not a prefix review candidate"):
+        _approve(db, ins)
+    with pytest.raises(pr.ReviewError, match="not a prefix review candidate"):
+        _reject(db, ins)
+    cli.cmd_list(db, _OP, argparse.Namespace())
+    assert "MULTI-PARCEL" in capsys.readouterr().out
+    assert _decision(db, ins) is None
+
+
 def test_the_same_instrument_in_another_county_is_another_recording(db):
     _row(db, _account(db, county="island"), "1999-000008")
     with pytest.raises(pr.ReviewError, match="no saved review candidate"):
@@ -189,6 +220,7 @@ def test_a_rejection_takes_a_fixed_reason_code(db):
 
 @pytest.mark.parametrize("decision,parcel,reason", [
     ("approved", None, None),                 # approval without its parcel
+    ("rejected", None, None),                 # rejection without its reason
     ("rejected", None, "Smith owns it"),      # free-text reason
     ("rejected", _PARCEL, "wrong_parcel"),    # rejection naming a parcel
     ("maybe", _PARCEL, None),

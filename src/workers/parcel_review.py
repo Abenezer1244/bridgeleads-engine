@@ -4,16 +4,22 @@ A recorder scraper that cannot read a recording's parcel but finds exactly one p
 index points to keeps it as a REVIEW candidate (Benton EagleWeb, #675): the saved row reads
 ``recording_apn_lookup = "ambiguous"`` with ``apn_candidates``, and is never attached on its
 own (owner, 2026-11-24). This module records an operator's decision on such a candidate,
-once per recording. The scraper applies an approval on its next run BEFORE the row is saved
-and dedup'd, so claim, enrichment, billing and delivery stay in the normal pipeline. A
-finished row is never patched (Codex consult): its weak claim may already be released, and a
+once per recording. Phase 1 only RECORDS decisions; Phase 2 (not shipped) makes the scraper
+apply an approval on its next run BEFORE the row is saved and dedup'd, so claim, enrichment,
+billing and delivery stay in the normal pipeline. A finished row is never patched (Codex consult): its weak claim may already be released, and a
 parcel changes its dedup hash, so a property already delivered could be billed twice.
 
+Scope: Benton, WA (the only county whose EagleWeb rows #675 marks this way).
+
 Guards on a decision:
-  - the recording must have a saved row whose candidates are exactly ONE parcel: a
-    recording with two or more distinct candidates is a multi-parcel case this review does
-    not cover (Codex: a candidate count alone never authorizes, the operator decides from
-    the image, and choosing one parcel would drop the others);
+  - the recording must have a saved row #675's prefix review produced: evidence in its exact
+    form, one 15-digit candidate that is the parcel the evidence names and starts with the
+    evidence's index prefix;
+  - EVERY "ambiguous" row saved for the recording, by any account, must be such a row and
+    all must name the same parcel: another row naming other or more parcels makes it a
+    multi-parcel case this review does not decide (Codex: a candidate count alone never
+    authorizes, the operator decides from the image, and choosing one parcel would drop
+    the others);
   - an approval names that candidate, and the county parcel layer must give it a current
     site address (looked up by the caller OUTSIDE the transaction and passed in);
   - one decision per recording: a second one is refused, never overwritten (the first may
@@ -30,41 +36,50 @@ from sqlalchemy import text
 # Kept in step with ck_parcel_review_decisions_shape (migration 173).
 REJECT_REASONS = ("wrong_parcel", "not_determinable")
 
-# The ONLY rows this review covers: those eagleweb._resolve_index_prefixes marked (#675), a
-# handwritten parcel whose index prefix matches exactly one 15-digit parcel on the roll.
-# Other "ambiguous" rows (two parcels on a cover sheet, AcclaimWeb, Laserfiche) are
-# multi-parcel cases this review does not decide (Codex).
-_PREFIX_EVIDENCE = "handwritten parcel; index prefix %"
+# The scope: the county whose EagleWeb rows #675 marks with a prefix review candidate.
+_SCOPE = ("WA", "benton")
+
+# What eagleweb._resolve_index_prefixes writes, in full: the index prefix and the one parcel.
+_EVIDENCE_RE = (r"^handwritten parcel; index prefix ([0-9]{10,14}) -> only parcel ([0-9]{15}) "
+                r"on the assessor roll \(needs review\)$")
 
 # The recording's instrument: the year-dashed number that ENDS the index Description cell
 # EagleWeb stores as doc_type ("Cert Of Death" + newline + "2026-021485"), never one inside the label.
 _INSTRUMENT_SQL = r"substring(r.doc_type from '(?:^|\s)(\d{4}-\d{5,})\s*$')"
 
-# One row per eligible saved row: its recording key and its single candidate parcel. The
-# whole candidate array is checked: exactly one string of 15 digits (Benton's Geo ID).
-_ELIGIBLE_SQL = f"""
-    SELECT r.id AS rid, upper(sc.state) AS state, lower(sc.county) AS county,
-           {_INSTRUMENT_SQL} AS instrument,
-           r.enrichment_data -> 'apn_candidates' ->> 0 AS parcel,
-           r.date_recorded_parsed AS recorded
-    FROM results r
-    JOIN jobs j ON j.id = r.job_id
-    JOIN scraper_configs sc ON sc.id = j.scraper_config_id
-    WHERE r.enrichment_data ->> 'recording_apn_lookup' = 'ambiguous'
-      AND r.enrichment_data ->> 'recording_apn_evidence' LIKE '{_PREFIX_EVIDENCE}'
-      AND json_typeof(r.enrichment_data -> 'apn_candidates') = 'array'
-      AND json_array_length(r.enrichment_data -> 'apn_candidates') = 1
-      AND json_typeof(r.enrichment_data -> 'apn_candidates' -> 0) = 'string'
-      AND (r.enrichment_data -> 'apn_candidates' ->> 0) ~ '^[0-9]{{15}}$'
-      AND {_INSTRUMENT_SQL} IS NOT NULL
+# Every "ambiguous" row saved for an in-scope recording, by any account: its candidate array
+# (NULL unless it is an array, so no JSON function below meets a scalar or object), the
+# evidence's (prefix, parcel), and whether it is an eligible prefix-review row.
+_SAVED_SQL = f"""
+    SELECT s.*, COALESCE(s.arr IS NOT NULL AND json_array_length(s.arr) = 1
+                 AND json_typeof(s.arr -> 0) = 'string' AND s.ev IS NOT NULL
+                 AND s.arr ->> 0 = s.ev[2] AND starts_with(s.ev[2], s.ev[1]), false) AS eligible
+    FROM (
+      SELECT r.id AS rid, upper(sc.state) AS state, lower(sc.county) AS county,
+             {_INSTRUMENT_SQL} AS instrument, r.date_recorded_parsed AS recorded,
+             CASE WHEN json_typeof(r.enrichment_data -> 'apn_candidates') = 'array'
+                  THEN r.enrichment_data -> 'apn_candidates' END AS arr,
+             regexp_match(r.enrichment_data ->> 'recording_apn_evidence', '{_EVIDENCE_RE}') AS ev
+      FROM results r
+      JOIN jobs j ON j.id = r.job_id
+      JOIN scraper_configs sc ON sc.id = j.scraper_config_id
+      WHERE r.enrichment_data ->> 'recording_apn_lookup' = 'ambiguous'
+        AND upper(sc.state) = '{_SCOPE[0]}' AND lower(sc.county) = '{_SCOPE[1]}'
+    ) s
+    WHERE s.instrument IS NOT NULL
 """  # noqa: S608 - fixed literals only
 
-# Per recording: its distinct candidates and how many saved rows carry one.
+# Per recording with at least one eligible row: every parcel any of its ambiguous rows names,
+# the eligible rows, and whether any ambiguous row is not an eligible one.
 _RECORDINGS_SQL = f"""
-    SELECT state, county, instrument, array_agg(DISTINCT parcel ORDER BY parcel) AS cands,
-           count(DISTINCT rid) AS n, max(recorded) AS recorded
-    FROM ({_ELIGIBLE_SQL}) e
-    GROUP BY state, county, instrument
+    SELECT a.state, a.county, a.instrument,
+           array_agg(DISTINCT c.value ORDER BY c.value) FILTER (WHERE c.value IS NOT NULL) AS cands,
+           count(DISTINCT a.rid) FILTER (WHERE a.eligible) AS n,
+           NOT bool_and(a.eligible) AS other_rows, max(a.recorded) AS recorded
+    FROM ({_SAVED_SQL}) a
+    LEFT JOIN LATERAL json_array_elements_text(COALESCE(a.arr, '[]'::json)) AS c(value) ON true
+    GROUP BY a.state, a.county, a.instrument
+    HAVING bool_or(a.eligible)
 """  # noqa: S608 - fixed literals only
 
 
@@ -80,6 +95,7 @@ class Recording:
     candidates: tuple[str, ...]
     rows: int
     recorded: object
+    other_rows: bool = False  # an ambiguous row of the recording is not a prefix-review row
 
 
 def _key(state: str, county: str, instrument: str) -> dict:
@@ -94,8 +110,8 @@ def pending(db) -> list[Recording]:
         f"                  AND d.county = c.county AND d.instrument_number = c.instrument) "
         f"ORDER BY recorded NULLS LAST, instrument"
     )).all()
-    return [Recording(r.state, r.county, r.instrument, tuple(r.cands), int(r.n), r.recorded)
-            for r in rows]
+    return [Recording(r.state, r.county, r.instrument, tuple(r.cands or ()), int(r.n), r.recorded,
+                      bool(r.other_rows)) for r in rows]
 
 
 def recording(db, state: str, county: str, instrument: str) -> Recording | None:
@@ -107,7 +123,8 @@ def recording(db, state: str, county: str, instrument: str) -> Recording | None:
     ), k).one_or_none()
     if row is None:
         return None
-    return Recording(k["st"], k["co"], k["ins"], tuple(row.cands), int(row.n), row.recorded)
+    return Recording(k["st"], k["co"], k["ins"], tuple(row.cands or ()), int(row.n), row.recorded,
+                     bool(row.other_rows))
 
 
 def _candidate_recording(db, k: dict) -> Recording:
@@ -126,6 +143,9 @@ def existing(db, state: str, county: str, instrument: str):
 
 
 def _single_candidate(rec: Recording) -> str:
+    if rec.other_rows:
+        raise ReviewError("another saved row for the recording is not a prefix review "
+                          "candidate: multi-parcel recordings are not decided here")
     if len(rec.candidates) != 1:
         raise ReviewError(f"the recording has {len(rec.candidates)} candidate parcels: "
                           "multi-parcel recordings are not decided here")

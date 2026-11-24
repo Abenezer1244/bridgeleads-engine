@@ -2272,8 +2272,8 @@ class ParcelReviewDecision(Base):
 
     Keyed by the recording (state, county, instrument), shared by every account and
     system-only under RLS like nts_recorder_documents. Written by scripts/parcel_review.py
-    (src/workers/parcel_review.py); read by the recorder scraper, which applies an
-    approval before its run saves the row. Names no person."""
+    (src/workers/parcel_review.py). Phase 2 (not shipped) will have the recorder scraper
+    apply an approval before its run saves the row. Names no person. Write-once."""
 
     __tablename__ = "parcel_review_decisions"
     __table_args__ = (
@@ -2283,7 +2283,7 @@ class ParcelReviewDecision(Base):
                         name="ck_parcel_review_decisions_decision"),
         CheckConstraint(
             "(decision = 'approved' AND parcel_id IS NOT NULL AND reason IS NULL) OR "
-            "(decision = 'rejected' AND parcel_id IS NULL "
+            "(decision = 'rejected' AND parcel_id IS NULL AND reason IS NOT NULL "
             " AND reason IN ('wrong_parcel', 'not_determinable'))",
             name="ck_parcel_review_decisions_shape",
         ),

@@ -73,8 +73,9 @@ def _operator(db, email: str) -> str:
 def cmd_list(db, op, args) -> None:
     recs = pr.pending(db)
     for r in recs:
+        flag = "  MULTI-PARCEL: not decided here" if r.other_rows or len(r.candidates) != 1 else ""
         print(f"{r.state} {r.county:<10} {r.instrument:<14} recorded {r.recorded}  "
-              f"candidates {', '.join(r.candidates)}  rows {r.rows}")
+              f"candidates {', '.join(r.candidates)}  rows {r.rows}{flag}")
     print(f"{len(recs)} recording(s) awaiting a parcel decision")
 
 

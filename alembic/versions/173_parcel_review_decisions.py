@@ -4,9 +4,9 @@ A recorder scraper that cannot read a recording's parcel but finds exactly one p
 the index points to keeps it as a REVIEW candidate (Benton EagleWeb, #675): the row
 reads `ambiguous` with `apn_candidates`, and is never attached on its own (owner
 decision 2026-11-24). An operator compares the candidate with the recorded image and
-decides here, once per recording; the scraper applies an approved decision on the
-next run, BEFORE the run saves and dedups the row, so claim, enrichment, billing and
-delivery all go through the normal pipeline (Codex consult: patching a finished row
+decides here, once per recording. This revision only RECORDS decisions; the scraper
+hook (Phase 2) will apply an approval on the next run, BEFORE the run saves and dedups
+the row, so claim, enrichment, billing and delivery all go through the normal pipeline (Codex consult: patching a finished row
 could bill a property twice under a second dedup key).
 
 One row per recording (state, county, instrument). A decision is a fact about a public
@@ -53,7 +53,7 @@ def upgrade() -> None:
         # text that could name someone) and no parcel. Codes: parcel_review.REJECT_REASONS.
         sa.CheckConstraint(
             "(decision = 'approved' AND parcel_id IS NOT NULL AND reason IS NULL) OR "
-            "(decision = 'rejected' AND parcel_id IS NULL "
+            "(decision = 'rejected' AND parcel_id IS NULL AND reason IS NOT NULL "
             " AND reason IN ('wrong_parcel', 'not_determinable'))",
             name="ck_parcel_review_decisions_shape",
         ),
