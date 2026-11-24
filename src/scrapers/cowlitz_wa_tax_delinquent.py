@@ -43,9 +43,10 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import Decimal
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
 from src.api.middleware.security import add_scrape_domain
 from src.config import settings
@@ -60,6 +61,7 @@ SOURCE = "cowlitz_county_tax_foreclosure"
 _HOST = "www.co.cowlitz.wa.us"
 INDEX_URL = f"https://{_HOST}/1010/Foreclosure"
 _HEADERS = {"User-Agent": "Mozilla/5.0 BridgeLeads/1.0"}
+_COUNTY_TZ = ZoneInfo("America/Los_Angeles")
 _MAX_PDF_BYTES = 5_000_000
 # The listing is re-issued as parcels redeem; one not touched for this long is not
 # evidence of current status.
@@ -456,7 +458,8 @@ class CowlitzWATaxDelinquentScraper(BridgeScraper):
         listing = parse_listing(text, bids)
         holders = await asyncio.to_thread(
             fetch_deed_holders, [p.parcel for p in listing.parcels if p.minimum_bid is not None])
-        records, skipped = build_records(cycle, listing, datetime.now(UTC).date(), holders)
+        # The county's own calendar day: in UTC the sale day ends at 4 p.m. Pacific (Codex).
+        records, skipped = build_records(cycle, listing, datetime.now(_COUNTY_TZ).date(), holders)
         _logger.info("Cowlitz tax foreclosure %d: %d listed (updated %s), %d leads, skipped %s",
                      year, len(listing.parcels), listing.last_update, len(records), skipped)
         if self.on_progress:
