@@ -53,13 +53,13 @@ def _q(db, sql: str, **kw):
     return db.execute(text(sql), kw)
 
 
-def _account(db, county: str = "benton") -> str:
+def _account(db, county: str = "benton", state: str = "WA") -> str:
     """A user with one done job of a probate config in ``county``; returns the job id."""
     owner, cfg, job = (str(uuid.uuid4()) for _ in range(3))
     _q(db, "INSERT INTO users (id, email, password_hash, email_hmac) VALUES (:i, :e, 'x', :h)",
        i=owner, e=f"{owner}@example.test", h=uuid.uuid4().hex)
     _q(db, "INSERT INTO scraper_configs (id, user_id, name, county, state, record_type) "
-           "VALUES (:c, :u, 'parcel review', :co, 'WA', 'probate')", c=cfg, u=owner, co=county)
+           "VALUES (:c, :u, 'parcel review', :co, :st, 'probate')", c=cfg, u=owner, co=county, st=state)
     _q(db, "INSERT INTO jobs (id, user_id, scraper_config_id, status) VALUES (:j, :u, :c, 'done')",
        j=job, u=owner, c=cfg)
     return job
@@ -202,10 +202,29 @@ def test_another_ambiguous_row_for_the_recording_blocks_both_decisions(db, capsy
     assert _decision(db, ins) is None
 
 
-def test_the_same_instrument_in_another_county_is_another_recording(db):
-    _row(db, _account(db, county="island"), "1999-000008")
+@pytest.mark.parametrize("state,county", [("WA", "island"), ("OR", "benton")])
+def test_an_exact_prefix_row_outside_benton_wa_is_out_of_scope(db, state, county):
+    ins = "1999-000008"
+    _row(db, _account(db, county=county, state=state), ins)
+    assert not _mine(pr.pending(db), ins)
     with pytest.raises(pr.ReviewError, match="no saved review candidate"):
-        _approve(db, "1999-000008")
+        pr.approve(db, state=state, county=county, instrument=ins, parcel=_PARCEL, reviewer=_OP, situs=_SITUS)
+    with pytest.raises(pr.ReviewError, match="no saved review candidate"):
+        pr.reject(db, state=state, county=county, instrument=ins, reason="wrong_parcel", reviewer=_OP)
+
+
+def test_a_malformed_row_beside_an_eligible_one_blocks_but_is_never_shown(db, capsys):
+    ins = "1999-000016"
+    _row(db, _account(db), ins)
+    _row(db, _account(db), ins, candidates=("SMITH JOHN",), evidence="unreadable index")
+    (rec,) = _mine(pr.pending(db), ins)
+    assert rec.candidates == (_PARCEL,) and rec.other_rows  # what show would look up
+    assert pr.recording(db, "WA", "benton", ins).candidates == (_PARCEL,)
+    cli.cmd_list(db, _OP, argparse.Namespace())
+    out = capsys.readouterr().out
+    assert "SMITH" not in out and "MULTI-PARCEL" in out
+    with pytest.raises(pr.ReviewError, match="not a prefix review candidate"):
+        _approve(db, ins)
 
 
 def test_a_rejection_takes_a_fixed_reason_code(db):

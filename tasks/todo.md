@@ -754,16 +754,16 @@ its weak claim was already released (`release_parcelless_no_address_claims`), an
 changes `dedup_hash`, so it could bill a property already delivered under another key (Codex).
 
 ## Phase 1 (≤5 files)
-- [x] Migration + model `parcel_review_decisions` (state, county, recorder, instrument, parcel,
-      decision approved|rejected, reason code, reviewer_id, reviewed_at, evidence). Unique per
-      (state, county, instrument). RLS on, system role only, no app read (public-record fact,
-      shared by every account).
+- [x] Migration + model `parcel_review_decisions` (state, county, instrument_number, parcel_id,
+      decision approved|rejected, reason code, reviewed_by uuid, reviewed_at). Unique per
+      (state, county, instrument). RLS on, system role SELECT/INSERT only (write-once), no app
+      read (public-record fact, shared by every account).
 - [x] `src/workers/parcel_review.py`: approve (parcel must be one of the row's candidates and
       match `\d{15}` for Benton; live PACS/GIS check that the parcel exists and has a situs;
       refuse a conflicting existing decision), reject (fixed reason codes), lookup.
 - [x] `scripts/parcel_review.py`: list / show / approve / reject, nts_review operator pattern
       (DATABASE_URL_MIGRATE + privacy_operator_check, no names in `list`).
-- [x] Tests (real test DB, no mocks): 27 incl. two-transaction race and operator gate.
+- [x] Tests (real test DB, no mocks): 37 incl. two-transaction race and operator gate.
 
 ## Phase 2
 - [ ] `eagleweb._resolve_index_prefixes`: an approved decision for the row's instrument sets

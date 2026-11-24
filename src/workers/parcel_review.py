@@ -69,15 +69,15 @@ _SAVED_SQL = f"""
     WHERE s.instrument IS NOT NULL
 """  # noqa: S608 - fixed literals only
 
-# Per recording with at least one eligible row: every parcel any of its ambiguous rows names,
-# the eligible rows, and whether any ambiguous row is not an eligible one.
+# Per recording with at least one eligible row: the parcels its ELIGIBLE rows name (only
+# validated 15-digit values ever reach output or a GIS lookup), the eligible rows, and whether
+# any other ambiguous row exists for it (which blocks every decision).
 _RECORDINGS_SQL = f"""
     SELECT a.state, a.county, a.instrument,
-           array_agg(DISTINCT c.value ORDER BY c.value) FILTER (WHERE c.value IS NOT NULL) AS cands,
+           array_agg(DISTINCT a.arr ->> 0 ORDER BY a.arr ->> 0) FILTER (WHERE a.eligible) AS cands,
            count(DISTINCT a.rid) FILTER (WHERE a.eligible) AS n,
            NOT bool_and(a.eligible) AS other_rows, max(a.recorded) AS recorded
     FROM ({_SAVED_SQL}) a
-    LEFT JOIN LATERAL json_array_elements_text(COALESCE(a.arr, '[]'::json)) AS c(value) ON true
     GROUP BY a.state, a.county, a.instrument
     HAVING bool_or(a.eligible)
 """  # noqa: S608 - fixed literals only
