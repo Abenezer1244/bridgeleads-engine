@@ -402,6 +402,7 @@ def _watchdog_stuck_jobs_impl() -> None:
 
     _alert_done_without_count(now)
     _alert_stuck_batch_runs(now)
+    _alert_deferred_backlog(now)
 
 
 # Past the 90-min force-finalize plus a full 30-min lease plus slack, a 'running'
@@ -445,6 +446,103 @@ def _alert_stuck_batch_runs(now: datetime) -> list[str]:
         f"{listed}",
     )
     return [str(r.id) for r in rows]
+
+
+# A deferred lookup still unresolved after two weeks means its recovery sweep is not
+# reaching it (source down, breaker stuck, sweep unscheduled).
+_DEFERRED_STALE_AFTER = timedelta(days=14)
+_DEFERRED_SCAN_GATE = "bl:watchdog:deferred_backlog_scan"
+def _deferred_backlog_sql() -> str:
+    """One row per (state, county, marker) still waiting on its recovery sweep.
+
+    Owner and property reuse their sweep's own eligibility predicate, so a row the
+    sweep skips by design (duplicate, never delivered, privacy, a settled outcome, a
+    PIN it cannot look up, out of attempts) is never counted as backlog, and a change
+    to a sweep's rules reaches this alert with no second copy to keep in step. The
+    mailing sweeps have no shared predicate: an unfilled, still-flagged row counts.
+    Imported lazily: both modules load the enrichment code, which the watchdog
+    otherwise does not need."""
+    from src.workers.owner_recovery import _ELIGIBLE_ROW as OWNER_ELIGIBLE
+    from src.workers.property_recovery import _ELIGIBLE_ROW as PROPERTY_ELIGIBLE
+
+    return f"""
+    SELECT upper(sc.state) AS state, lower(sc.county) AS county, m.marker, count(*) AS n
+    FROM results r
+    JOIN jobs j ON j.id = r.job_id
+    JOIN scraper_configs sc ON sc.id = j.scraper_config_id
+    CROSS JOIN LATERAL (VALUES
+        ('mailing_lookup_deferred', r.mailing_address IS NULL),
+        ('owner_lookup_deferred', ({OWNER_ELIGIBLE})),
+        ('property_lookup_deferred', ({PROPERTY_ELIGIBLE}))
+    ) AS m(marker, waiting)
+    WHERE j.status = 'done' AND r.created_at < :cutoff AND m.waiting
+      AND coalesce(r.enrichment_data->>m.marker, '') = 'true'
+    GROUP BY 1, 2, 3
+    ORDER BY 4 DESC
+"""  # noqa: S608 -- splices only the sweeps' own SQL constants; every value is bound
+
+
+def _recovery_max_attempts() -> int:
+    from src.workers import owner_recovery, property_recovery
+
+    if owner_recovery._MAX_ATTEMPTS != property_recovery._MAX_ATTEMPTS:
+        raise RuntimeError("owner/property recovery attempt caps diverged; bind them separately")
+    return owner_recovery._MAX_ATTEMPTS
+
+
+def _alert_deferred_backlog(now: datetime) -> list[tuple]:
+    """Ops-alert on deferred mailing/owner/property lookups older than
+    _DEFERRED_STALE_AFTER. A full scan of results, so it runs at most once a day:
+    a Redis gate is taken BEFORE the query, and a failed scan retries after an hour.
+    Returns the (state, county, marker, n) rows found. Never raises."""
+    from sqlalchemy import text
+
+    from src.db.session import system_sync_session
+
+    try:
+        r = _redis(timeout_s=2)
+        try:
+            if not r.set(_DEFERRED_SCAN_GATE, now.isoformat(), nx=True, ex=86400):
+                return []
+        finally:
+            r.close()
+    except Exception:  # noqa: BLE001 — no gate, no scan: never full-scan every tick
+        _logger.warning("deferred-backlog gate unavailable; scan skipped", exc_info=True)
+        return []
+    try:
+        with system_sync_session() as db:
+            db.execute(text("SET LOCAL statement_timeout = '60s'"))
+            rows = db.execute(
+                text(_deferred_backlog_sql()),
+                # Both sweeps cap at the same attempt count; the bind is shared.
+                {"cutoff": now - _DEFERRED_STALE_AFTER, "max_attempts": _recovery_max_attempts()},
+            ).all()
+    except Exception:  # noqa: BLE001 — a monitoring read must not break the watchdog
+        _logger.warning("deferred-backlog check failed; retrying in an hour", exc_info=True)
+        try:
+            r = _redis(timeout_s=2)
+            try:
+                r.set(_DEFERRED_SCAN_GATE, now.isoformat(), ex=3600)
+            finally:
+                r.close()
+        except Exception:  # noqa: BLE001
+            pass  # the day-long gate stands: worst case the next scan is tomorrow
+        return []
+    if not rows:
+        return []
+    from src.workers.ops_alerts import send_ops_alert
+
+    total = sum(row.n for row in rows)
+    listed = "\n".join(f"{row.state} {row.county}  {row.marker}: {row.n}" for row in rows[:30])
+    send_ops_alert(
+        "deferred_backlog_stale", "results",
+        f"{total} deferred lookup(s) unresolved after {_DEFERRED_STALE_AFTER.days} days",
+        f"These leads were delivered with a lookup deferred, and the recovery sweep has "
+        f"not resolved them in {_DEFERRED_STALE_AFTER.days} days (look for the "
+        "mailing/owner/property recovery lines in the worker log):\n\n"
+        f"{listed}",
+    )
+    return [tuple(row) for row in rows]
 
 
 # A week, not a day, so a monitoring outage longer than a day still surfaces the run

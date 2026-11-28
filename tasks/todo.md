@@ -50,8 +50,16 @@ Codex could not read the edited todo.md (sandbox access denied) but verified the
 - Not verified live: LandmarkWeb's recordsTotal/recordsFiltered semantics (no prod access). The full-page rule is safe either way; if counts are absent, a window with exactly 1000 rows raises and chunk_days must shrink.
 - Not committed upstream: local commit only, no push.
 
-## Phase 2 - after Phase 1
-- [ ] Fix 4: deferred-backlog age alert (no behaviour change)
+## Phase 2 - after Phase 1 (owner approved 2026-11-28)
+### Phase 2a (local commit, not pushed)
+- [x] Fix 4: deferred-backlog age alert: watchdog, at most once a day (Redis NX gate before the scan, 60s statement timeout, 1h retry on failure). Counts only rows the owner/property sweeps would still pick up, by reusing their own _ELIGIBLE_ROW; mailing counts unfilled flagged rows. No behaviour change.
+- [x] Codex P2: King tax Socrata outage that outlasts page retries -> TransientScrapeError (worker re-runs the job, bounded: 2 retries); 4xx stays terminal; message reports the real attempt count
+- [x] Codex P2: trustee_sale stale cache with records -> customer job-log warning "Some upcoming trustee sales may be missing from these results..."
+- [x] Tests: tests/test_king_phase2_reliability.py (5); each fix fails against reverted code; mutants on the gate and each spliced predicate fail
+- [x] Codex: rounds 1-4 NO-GO (test touched live gate/alert routes; duplicates; over_quota; King-confirmed absent PIN), round 5 GO
+- Note: tests/test_done_without_count_alert.py is order-sensitive (counts every ops_alert row of the last minute; fails right after test_workers.py, passes alone). Pre-existing, not changed.
+### Phase 2b (needs owner OK: API/FE change)
+- [ ] Codex P2: a failed CV jurisdiction (partial scrape) reaches the batch summary, not only the child job log
 - [ ] Items 5, 6 only on owner decision
 - [ ] Per-type Codex reviews (7) + final adversarial review
 - [ ] Playwright QA on local stack

@@ -42,6 +42,7 @@ from src.api.middleware.security import add_scrape_domain
 from src.api.tax_filters import TAX_CAP_EXEMPT_SOURCES, tax_cap_min_year
 from src.config import settings
 from src.scrapers.base_scraper import BridgeScraper, ScrapedRecord
+from src.scrapers.reliability import TransientScrapeError
 from src.utils.logger import setup_logger
 from src.utils.safe_http import safe_get
 
@@ -490,11 +491,17 @@ class KingWATaxDelinquentScraper(BridgeScraper):
                     str(exc)[:120], wait,
                 )
                 time.sleep(wait)
-        raise RuntimeError(
+        msg = (
             f"King tax delinquent: API page fetch failed at offset {offset} "
-            f"(page {page_num + 1}) after {settings.MAX_RETRIES} attempt(s) — "
+            f"(page {page_num + 1}) after {attempt} attempt(s) — "
             f"aborting to avoid a truncated result: {str(last_exc)[:120]}"
-        ) from last_exc
+        )
+        if _is_retryable(last_exc):
+            # A Socrata outage (timeout / 429 / 502-504) usually clears within minutes:
+            # let the worker re-run the whole job (bounded), never ship a partial set.
+            raise TransientScrapeError(
+                "king", "socrata", msg, record_type="tax_delinquent") from last_exc
+        raise RuntimeError(msg) from last_exc
 
     def _iter_api_rows(self, where: str):
         """Yield rows across all Socrata pages — a parcel's lines may span pages."""
