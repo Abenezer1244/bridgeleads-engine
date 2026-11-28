@@ -57,6 +57,9 @@ _OWNER = "Owner"
 _MIN_OWNER_COVERAGE = 0.95
 _MIN_TAXPAYER_PARCELS = 250_000
 _REFRESH_AFTER_S = 24 * 3600
+# With NOTHING published, retry sooner: checked_at is written before the download, so a
+# build cut short (worker shutdown mid-download) must not leave the cache cold a day.
+_COLD_RETRY_AFTER_S = 15 * 60
 # A staging file older than this belongs to a worker that died mid-build.
 _STALE_AFTER_S = 30 * 60
 
@@ -247,6 +250,11 @@ def _current(meta: dict) -> Path | None:
     return path if path.exists() else None
 
 
+def _backing_off(meta: dict, prior: Path | None) -> bool:
+    wait = _REFRESH_AFTER_S if prior is not None else _COLD_RETRY_AFTER_S
+    return time.time() - float(meta.get("checked_at") or 0) < wait
+
+
 def _ensure_index() -> Path | None:
     """The owner index for a current revision, or None. Mirrors the mailing index's
     backoff, so an outage never means a download per batch. The key fingerprint is
@@ -256,14 +264,14 @@ def _ensure_index() -> Path | None:
             _sweep_stale_staging()   # every call: a dead builder's raw archive must not wait a day
     meta = _meta()
     prior = _current(meta)
-    if time.time() - float(meta.get("checked_at") or 0) < _REFRESH_AFTER_S:
+    if _backing_off(meta, prior):
         return prior
     with _build_lock() as owned:
         if not owned:
             return prior   # another worker is refreshing; serve what is published
         meta = _meta()     # recheck under the lock: it may have just finished
         prior = _current(meta)
-        if time.time() - float(meta.get("checked_at") or 0) < _REFRESH_AFTER_S:
+        if _backing_off(meta, prior):
             return prior
         revision = roll._remote_revision()
         _write_meta({**meta, "checked_at": time.time()})
@@ -297,13 +305,26 @@ class OwnerAnswer:
     revision: str | None = None
 
 
-def _lookup(index: Path, parcel_ids: list[str]) -> dict[str, OwnerAnswer] | None:
+def _lookup(index: Path, parcel_ids: list[str],
+            deadline: float | None = None) -> dict[str, OwnerAnswer] | None:
     """The whole read against one index file, or None if any part of it failed.
 
     The key fingerprint and revision are read on the connection that answers, so an
-    answer can never mix a file built under another key or revision."""
+    answer can never mix a file built under another key or revision. Past ``deadline``
+    (time.monotonic) every parcel answers source_unavailable: a partial read is never
+    returned as if it were complete."""
+    def _over() -> bool:
+        return deadline is not None and time.monotonic() > deadline
+
+    def _unavailable() -> dict[str, OwnerAnswer]:
+        _logger.warning("Snohomish owners: lookup over its time budget; answering "
+                        "source_unavailable for %d parcels", len(parcel_ids))
+        return {pid: OwnerAnswer(SOURCE_UNAVAILABLE) for pid in parcel_ids}
+
     try:
-        con = sqlite3.connect(f"file:{index}?mode=ro", uri=True)
+        # A budgeted reader never waits on a locked file (SQLite's default is 5 s).
+        con = sqlite3.connect(f"file:{index}?mode=ro", uri=True,
+                              timeout=0 if deadline is not None else 5.0)
     except Exception:  # noqa: BLE001
         return None
     try:
@@ -322,6 +343,8 @@ def _lookup(index: Path, parcel_ids: list[str]) -> dict[str, OwnerAnswer] | None
         found: dict[str, list[Party]] = {}
         keys = list(by_key)
         for i in range(0, len(keys), 400):
+            if _over():
+                return _unavailable()
             chunk = keys[i:i + 400]
             q = ",".join("?" * len(chunk))
             for k, p in con.execute(
@@ -332,6 +355,8 @@ def _lookup(index: Path, parcel_ids: list[str]) -> dict[str, OwnerAnswer] | None
         return None
     finally:
         con.close()
+    if _over():   # the last batch may have finished late: nothing late is ever returned
+        return _unavailable()
     for key, callers in by_key.items():
         hit = found.get(key)
         answer = (OwnerAnswer(FOUND, parties=tuple(hit), revision=revision) if hit
@@ -360,3 +385,64 @@ def resolve_owners(parcel_ids: list[str]) -> dict[str, OwnerAnswer]:
         if answers is not None:
             return answers
     return {pid: OwnerAnswer(SOURCE_UNAVAILABLE) for pid in parcel_ids}
+
+
+# How long the run path may spend on owner lookups for one run (Codex 2b consult).
+PUBLISHED_LOOKUP_BUDGET_S = 2.0
+
+
+def resolve_owners_published(parcel_ids: list[str],
+                             budget_s: float = PUBLISHED_LOOKUP_BUDGET_S) -> dict[str, OwnerAnswer]:
+    """Owner answers from the ALREADY PUBLISHED index only: for the customer's run path.
+
+    Never downloads, builds, refreshes or waits on the build lock. A missing, too old,
+    other-key or unreadable index, or a read past ``budget_s``, answers
+    source_unavailable for every parcel, which strict qualification treats as
+    enrichment_pending, never as a negative answer about the owner."""
+    if not parcel_ids:
+        return {}
+    deadline = time.monotonic() + budget_s
+    for _ in range(2):   # once more on the current manifest if a build just pruned ours
+        if time.monotonic() > deadline:
+            break
+        try:
+            index = _current(_meta())
+        except Exception:  # noqa: BLE001 -- a filesystem error is "no source", never "no owner"
+            index = None
+        if index is None:
+            continue   # a prune may have won between the manifest read and the open
+        if time.monotonic() > deadline:
+            break
+        answers = _lookup(index, parcel_ids, deadline)
+        if answers is not None:
+            if time.monotonic() > deadline:
+                break   # assembled late: a late answer is never a qualification answer
+            return answers
+    return {pid: OwnerAnswer(SOURCE_UNAVAILABLE) for pid in parcel_ids}
+
+
+def warm() -> bool:
+    """Make sure this container has a published index (download and build if due).
+
+    For worker startup and backfill, never for the run path. True when an index is
+    published afterwards."""
+    try:
+        return _ensure_index() is not None
+    except Exception as exc:  # noqa: BLE001 -- warming is best-effort
+        _logger.warning("Snohomish owners: warm failed: %s", type(exc).__name__)
+        return False
+
+
+def warm_in_background() -> None:
+    """Start ``warm`` in a separate SPAWNED process, so worker boot never waits on the
+    download, and the build's memory and CPU stay out of the Celery parent: a thread
+    there would compete with the consumer and could be live while the pool forks a
+    replacement child (Codex). The OS build lock keeps it from racing a backfill."""
+    import multiprocessing
+
+    # Reaps an earlier, finished warm (else it stays a zombie entry until the worker
+    # exits; at most one per container start).
+    multiprocessing.active_children()
+    proc = multiprocessing.get_context("spawn").Process(
+        target=warm, name="snohomish-owner-index-warm", daemon=True)
+    proc.start()

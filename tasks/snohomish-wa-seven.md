@@ -262,3 +262,66 @@ O6 (bounded live production runs, account confirmed first). Each on its own bran
   "SMITH JOHN TRUST") reads `review`; kept conservative, count these before reading the verified rate.
 - Tests: 200 passed (2a, matcher, workers, jobs, batch leads, finalize, mailing roll); full-suite noise checked
   against clean main (same 243 ids: branch 336 passed, main 2 flaky failures).
+
+### O2 event-aware dedup: measured, no change (2026-11-28)
+
+- The billing claim is `delivered_records (user_id, dedup_hash)` with `dedup_hash` = parcel|address (frozen; it is
+  every county's billing key). Event identity must be the SOURCE event, not the record type: in Snohomish
+  pre_foreclosure and trustee_sale are the same Tribune notice.
+- Read-only check of every Snohomish `prior_run` duplicate against the row holding its claim (event = NTS
+  ts_number, or tax parcel): pre_foreclosure 34 same event / 0 different; trustee_sale 38 / 0; tax 142 / 0.
+  The other 3,124 tax duplicates are June 2026 history with no claim row left.
+- Result: no Snohomish lead has ever been suppressed by a different event. Changing the frozen billing key would
+  risk double billing in every county to fix zero cases here. Recommendation: no change; re-measure with the same
+  query if Snohomish NTS and tax are ever run together by one account at volume.
+
+## 2a deployed + O6 live runs (2026-11-28, owner admin account)
+
+- #688 merged 22:05:22 UTC as 5dfa9128; api/worker/beat SUCCESS (active worker deployment e6cb2419 on 5dfa9128).
+  First owner-index build in production: 315,725 parcels, coverage 0.9971, ~24 s on the first lookup.
+- O6 runs via the app's "Run now" on the admin account's existing configs (skip tracing OFF, no email/webhook/
+  dialer delivery). Read-only checks, counts only:
+
+| Run | Job | Status | Found | New / billed | Already | Missing owner/parcel/property/mailing | Owner evidence |
+|---|---|---|---|---|---|---|---|
+| pre_foreclosure "tert" | 1cafed01 | done, 10 s | 10 | 10 | 0 | 0/0/0/0 (+ auction date, principal all present) | 9 verified, 1 review |
+| trustee_sale "gyuy" | 33407d37 | done, 12 s | 30 | 19 | 11 | 0/0/0/0 (+ auction date, principal) | 26 verified, 2 review, 2 mismatch |
+| tax_delinquent "ioip" | 260ee374 | done, 125 s | 1,588 | 8 | 1,580 | 0/0/0/0 (+ tax amount) | 1,370 verified, 176 review, 42 mismatch |
+
+- The tax run's 1,588 parcels equal the dry-run count on the live file, so D4 (no doubled bills) is live.
+- A false alarm, recorded honestly: the first row check ran before the shadow task had written (it writes ~25 s
+  after DONE on a cold index); a "fix" switching to system_sync_session was written on the wrong theory (both
+  helpers share one engine and role) and discarded unshipped.
+- Live verified rate: NTS 35/40 (88%), tax 1,370/1,588 (86%). Under a strict policy those 5 + 218 leads would
+  have been held for review instead of billed.
+
+### Next: 2b design point for Codex
+2a writes evidence AFTER DONE (Codex R2 moved it off the delivery path). A strict policy must judge BEFORE the hold
+step, so 2b needs the evidence inline (warm index: milliseconds; cold build ~25 s), or a deferred hold with late
+release (2d). To be decided with Codex before any 2b code.
+
+### Codex 2b design consult (2026-11-28): option A, adopted
+
+- Inline, cache-only verification right before the qualification hold; the post-DONE task stays as backfill.
+  Never download or build on the run path: a published-index-only lookup with a ~2 s budget; missing, stale,
+  wrong-key, busy or over-budget -> `unavailable`.
+- States: unavailable/missing evidence -> enrichment_pending; review/mismatch -> needs_review; absent, invalid
+  parcel or invalid event -> not_qualified. Frozen reasons, sibling holds, held rows never charged.
+- Slices (<= 4 production files each): cache prep (owner roll, worker startup warm); 2b default OFF
+  (settings, lead_qualification, tasks, plan_cap); 2c readers; 2d owner retry + late release.
+- Production detail: the worker runs 4 replicas, each with its own /tmp, so each container warms its own cache
+  at worker_ready (one per container; its pool processes share the disk cache).
+
+### Cache prep slice (2026-11-28, branch feat/snohomish-2b-owner-cache, committed locally, NOT pushed)
+
+- `resolve_owners_published` (run path: published index only, no download/build/lock; ~2 s budget; SQLite busy
+  wait off; deadline checked before each batch, after reading and before each retry; late, missing, too-old or
+  other-key -> all `source_unavailable`); `warm()` + `warm_in_background()` (spawned process, not a thread in the
+  Celery parent); `worker_ready` handler warms each container's cache.
+- Codex R1 NO-GO (High budget overrun; Medium parent-thread fork risk; Medium prune race) -> all fixed + tests.
+- Codex R2 (after the usage-limit reset): NO-GO, (High) an answer assembled after the deadline was still
+  returned -> deadline rechecked before opening and after the lookup returns; (Medium) a build cut short left the
+  cache cold for 24 h -> 15-minute retry while nothing is published; zombie warm child.
+- Codex R3: deadline and cold retry verified; (Medium) the boot-time warm child could still linger -> reaped on
+  Celery's heartbeat_sent in the worker parent (production start.sh does not pass --without-heartbeat).
+- Codex R4: GO. Its Low (the reap test did not prove a reap) fixed.
