@@ -284,3 +284,103 @@ def test_a_pruned_index_mid_lookup_retries_against_the_published_one(cache, monk
     monkeypatch.setattr(owner_roll, "_ensure_index", lambda: gone)
     ans = owner_roll.resolve_owners(["437860401300"])["437860401300"]
     assert ans.outcome == "found" and ans.revision == "rev2"
+
+
+# ─── the run path reads only a published index (2b cache prep) ───────────────
+
+def _no_network(*_a, **_k):
+    pytest.fail("the run-path lookup must never reach the county")
+
+
+def test_published_lookup_answers_from_the_published_index(owner_index, monkeypatch):
+    monkeypatch.setattr(owner_roll.roll, "_remote_revision", _no_network)
+    monkeypatch.setattr(owner_roll, "safe_download_to_file", _no_network)
+    ans = owner_roll.resolve_owners_published(["00437860401300"])["00437860401300"]
+    assert ans.outcome == "found" and ans.revision == "rev9"
+
+
+def test_published_lookup_never_builds_even_when_a_refresh_is_due(cache, monkeypatch):
+    monkeypatch.setattr(owner_roll.roll, "_remote_revision", _no_network)
+    monkeypatch.setattr(owner_roll, "safe_download_to_file", _no_network)
+    owner_roll._write_meta({"checked_at": 0})          # nothing published, refresh due
+    ans = owner_roll.resolve_owners_published(["437860401300"])["437860401300"]
+    assert ans.outcome == "source_unavailable"
+
+
+def test_published_lookup_refuses_another_keys_index(owner_index, monkeypatch):
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "SECRET_KEY", "a-different-secret-key-of-at-least-32-chars")
+    assert owner_roll.resolve_owners_published(["437860401300"])["437860401300"].outcome \
+        == "source_unavailable"
+
+
+def test_published_lookup_refuses_a_source_past_the_age_ceiling(owner_index, monkeypatch):
+    monkeypatch.setattr(owner_roll.roll, "_source_is_too_old", lambda _rev: True)
+    assert owner_roll.resolve_owners_published(["437860401300"])["437860401300"].outcome \
+        == "source_unavailable"
+
+
+def test_a_lookup_over_its_budget_is_all_unavailable_never_partial(owner_index, monkeypatch):
+    ticks = iter([0.0, 10.0, 10.0, 10.0])               # start, then past the deadline
+    monkeypatch.setattr(owner_roll.time, "monotonic", lambda: next(ticks, 10.0))
+    answers = owner_roll.resolve_owners_published(["437860401300", "30061400301600"], budget_s=1)
+    assert {a.outcome for a in answers.values()} == {"source_unavailable"}
+
+
+def test_warm_builds_and_reports_a_published_index(cache, monkeypatch):
+    import shutil
+
+    zip_src = _roll_zip(cache / "src.zip", OWNERS)
+    monkeypatch.setattr(owner_roll, "_ensure_index", _REAL_ENSURE)
+    monkeypatch.setattr(owner_roll.roll, "_remote_revision", lambda: "rev5")
+    monkeypatch.setattr(owner_roll, "safe_download_to_file",
+                        lambda _url, path, **_k: shutil.copyfile(zip_src, path))
+    assert owner_roll.warm() is True
+    assert owner_roll.resolve_owners_published(["437860401300"])["437860401300"].revision == "rev5"
+
+
+def test_worker_startup_warms_the_owner_index():
+    from celery.signals import worker_ready
+
+    import src.workers as workers
+
+    receivers = [r[1]() for r in worker_ready.receivers]
+    assert workers._warm_snohomish_owner_index in receivers
+
+
+def test_a_last_batch_that_finishes_late_is_still_unavailable(owner_index, monkeypatch):
+    # start=0, retry-loop check=0.1, before-batch check=0.2, after-reading check=5.0
+    ticks = iter([0.0, 0.1, 0.2, 5.0])
+    monkeypatch.setattr(owner_roll.time, "monotonic", lambda: next(ticks, 5.0))
+    answers = owner_roll.resolve_owners_published(["437860401300"], budget_s=1)
+    assert answers["437860401300"].outcome == "source_unavailable"
+
+
+def test_a_prune_between_manifest_and_open_is_retried(owner_index, monkeypatch):
+    real = owner_roll._current
+    calls = []
+
+    def _first_time_gone(meta):
+        calls.append(1)
+        return None if len(calls) == 1 else real(meta)
+
+    monkeypatch.setattr(owner_roll, "_current", _first_time_gone)
+    assert owner_roll.resolve_owners_published(["437860401300"])["437860401300"].outcome == "found"
+    assert len(calls) == 2
+
+
+def test_the_warm_runs_in_a_spawned_process_not_the_worker_parent(monkeypatch):
+    import multiprocessing
+
+    started = []
+
+    class _Ctx:
+        def Process(self, target, name, daemon):   # noqa: N802 -- multiprocessing's API
+            started.append((target, daemon))
+            return type("P", (), {"start": lambda self: None})()
+
+    monkeypatch.setattr(multiprocessing, "get_context", lambda method: (
+        _Ctx() if method == "spawn" else pytest.fail(f"unexpected start method {method}")))
+    owner_roll.warm_in_background()
+    assert started == [(owner_roll.warm, True)]

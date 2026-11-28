@@ -230,6 +230,26 @@ def _reset_inherited_db_pool(**_kwargs) -> None:
 
 
 @worker_ready.connect
+def _warm_snohomish_owner_index(sender=None, **_kwargs) -> None:
+    """Warm this container's Snohomish owner index in the background.
+
+    Each worker replica has its own /tmp, so each container builds its own copy once
+    (its pool processes share it). The run path only reads a published index, so a cold
+    container would otherwise answer "owner unavailable" until its first Snohomish run's
+    backfill. Best-effort and non-blocking: boot never waits on the county download."""
+    import logging
+
+    try:
+        from src.scrapers.enrichment.snohomish_owner_roll import warm_in_background
+
+        warm_in_background()
+    except Exception as exc:  # noqa: BLE001 -- defensive; never block worker boot
+        logging.getLogger("worker.bootstrap").warning(
+            "Snohomish owner index warm not started: %s", type(exc).__name__
+        )
+
+
+@worker_ready.connect
 def _bootstrap_ssrf_allowlist(sender=None, **_kwargs) -> None:
     """Register all active connector domains with the SSRF allowlist.
 
