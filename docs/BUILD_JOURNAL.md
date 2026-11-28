@@ -19,6 +19,35 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-11-28 — Snohomish seven-type audit + Phase 1 reliability fixes (PR #685)
+
+**Built (branch `feat/snohomish-wa-seven-record-types-reliability`, not pushed):** plan and baseline in
+`tasks/snohomish-wa-seven.md`.
+- D1: the Tribune back-issue sweep probes up to 2 days late (Snohomish only).
+- D3: a Pacific Publishing page that keeps linking an old issue no longer feeds the cache or renews the crawl
+  heartbeat, so Auction Leads cannot report a false zero. Pre-foreclosure refuses an old issue.
+- D2: dead recorder probate class removed; migration 176 deletes the two dead rows.
+- D4: the tax file lists a bill once per taxpayer and the parser doubled those balances.
+
+**Tried / Decided:** the brief's historical problems were mostly already fixed. Missing pre-foreclosure mailing
+was closed by #275/#346 (0 of 90 rows lack one). The "silent September trustee failures" were runs from before
+`records_found` existed (migration 099), and they billed leads. Kept blocked: probate and divorce (GR 31, paid
+Odyssey, account-gated recorder), death certificate (RCW 70.58A.540), code violation (no public case data with
+owner/status), tax-foreclosure list (RCW 42.56.070(8) click-through). Rejected Codex's date-format point: 20
+"Month D, YYYY" pre-foreclosure dates are the 2026-09-15 owner decision (frozen dedup key).
+
+**Failed / caught:** the first D3 used MAX(notice issue_date), which a sale-free issue never advances (Codex R1).
+The second still ingested the stale PDF before checking it (Codex R2). Final: check the issue's own filename date
+before ingesting. The dry run of the live tax file found D4; no test or review had.
+
+**Facts learned:** prod reads need `railway run -s api` + `DATABASE_URL_MIGRATE` in a READ ONLY transaction; the
+app roles are RLS-scoped and see 0 rows. The Tribune published the 2026-09-23 issue on Friday. Every NTS runs
+twice, so that missed issue lost 0 notices.
+
+**Pending:** owner decisions O1-O3 and O5 in the plan; re-chain 176 at merge; push/PR on approval.
+
+---
+
 ## 2026-11-28 — Pierce parcel pass: no silent early stop; live verification of all 5 Pierce types
 
 **Built:** `_fetch_parcels_from_detail` (ARMS) no longer `break`s on navigation failures. Opening a

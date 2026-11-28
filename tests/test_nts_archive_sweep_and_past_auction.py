@@ -371,6 +371,42 @@ def test_archive_sweep_also_probes_a_slipped_issue_day():
     assert aug26[0].endswith("8-26-26.pdf") or "8-26-26" in aug26[0]
 
 
+def test_archive_sweep_recovers_a_snohomish_issue_two_days_late():
+    """The 2026-09-23 issue was published Friday as "Legals - 9-25-26.pdf" and was never
+    cached: the sweep only reached Thursday. Friday is now probed, after Wed and Thu."""
+    from src.scrapers.sources.nts_pdf_archive import candidate_urls
+
+    groups = candidate_urls("snohomish_tribune", date(2026, 10, 7), weeks=3)
+    sep23 = groups[0]
+    friday = [i for i, u in enumerate(sep23) if u.endswith("Legals%20-%209-25-26.pdf")]
+    assert friday, "the real Friday filename must be probed"
+    assert all("9-23-26" in u or "9-24-26" in u for u in sep23[:friday[0]]), \
+        "Wednesday and Thursday spellings come first"
+    # Wednesday + 2 is Friday: the next issue's Wednesday is never in this group.
+    assert not any("9-30-26" in u for u in sep23)
+
+
+def test_archive_sweep_slip_never_probes_a_day_after_today():
+    from src.scrapers.sources.nts_pdf_archive import candidate_urls
+
+    # Today is the nominal Wednesday: Thursday and Friday have not happened yet.
+    newest = candidate_urls("snohomish_tribune", date(2026, 11, 25), weeks=1)[0]
+    assert newest and all("11-25-26" in u for u in newest)
+    # Thursday: Wednesday and Thursday only.
+    newest = candidate_urls("snohomish_tribune", date(2026, 11, 26), weeks=1)[0]
+    assert any("11-26-26" in u for u in newest)
+    assert not any("11-27-26" in u for u in newest)
+
+
+def test_archive_sweep_slip_window_for_king_is_unchanged():
+    """Only the Snohomish Tribune has been seen two days late; King keeps 0-1 days."""
+    from src.scrapers.sources.nts_pdf_archive import candidate_urls
+
+    group = candidate_urls("queen_anne_news", date(2026, 10, 7), weeks=2)[0]
+    assert any("09-30-26" in u for u in group) and any("10-01-26" in u for u in group)
+    assert not any("10-02-26" in u for u in group)
+
+
 # ── 5. Pointer repair after an archive backfill ──────────────────────────────────
 
 

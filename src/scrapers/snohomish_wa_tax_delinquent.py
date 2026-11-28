@@ -450,6 +450,8 @@ def parse_tax_list(
     total = 0
     malformed = 0
     delinquent_rows = 0
+    repeated_bill_lines = 0
+    same_year_distinct_bills = 0
     current_year: int | None = None
     layout: _Layout | None = None
     invariant_checked = 0
@@ -617,11 +619,27 @@ def parse_tax_list(
                 ),
                 "as_of": f[layout.as_of].strip(),
                 "years": set(),
+                "amounts_by_year": {},
                 "amount": Decimal("0"),
                 "total_billed": Decimal("0"),
                 "full_year_levy": Decimal("0"),
             }
             agg[parcel] = entry
+        # The file repeats a parcel's bill once per taxpayer: only owner and mailing
+        # locality differ, the amounts are identical (190 pairs in the 2026-11-02
+        # file). Summing each line doubled that year's balance, so an exact repeat of
+        # a year's amounts is skipped. Different amounts in the same year are kept and
+        # summed as before (possibly a separate bill) and counted for the operator.
+        # Compared as numbers, so "1059.02" and "$1,059.02" are the same bill.
+        amounts = tuple(_to_decimal(f[i]) for i in (layout.billed, layout.paid, layout.owed,
+                                                    layout.levy) if i is not None)
+        seen_amounts = entry["amounts_by_year"].setdefault(year, set())
+        if amounts in seen_amounts:
+            repeated_bill_lines += 1
+            continue
+        if seen_amounts:
+            same_year_distinct_bills += 1
+        seen_amounts.add(amounts)
         entry["years"].add(year)
         entry["amount"] += owed
         billed = _to_decimal(f[layout.billed])
@@ -692,6 +710,8 @@ def parse_tax_list(
         "total": total,
         "malformed": malformed,
         "delinquent_rows": delinquent_rows,
+        "repeated_bill_lines": repeated_bill_lines,
+        "same_year_distinct_bills": same_year_distinct_bills,
         "capped_out": capped_out,
         "as_of_year": current_year,
         # Majority as-of DATE over the sampled head: the file's publish date, used
@@ -886,10 +906,11 @@ class SnohomishWATaxDelinquentScraper(BridgeScraper):
         _logger.info(
             "Snohomish tax delinquent complete — %d bytes, %d rows (%d malformed), "
             "%d delinquent rows → %d parcels (%d capped out >18mo, "
-            "cap_min_year=%d, as_of_year=%s, layout=%s)",
+            "cap_min_year=%d, as_of_year=%s, layout=%s, %d repeated bill lines "
+            "skipped, %d same-year bills with different amounts summed)",
             n_bytes, total, malformed, stats["delinquent_rows"],
             len(records), stats["capped_out"], cap_min_year, stats["as_of_year"],
-            stats["layout"],
+            stats["layout"], stats["repeated_bill_lines"], stats["same_year_distinct_bills"],
         )
         if self.on_progress:
             # No unit denominator: this connector does one search, so "1 of 1"
