@@ -682,10 +682,11 @@ class TestBatchLeadParity:
         batch, _ = parity_batch
         resp = await client.get(f"/batches/{batch.id}/download", headers=_auth(starter_token))
         header = next(csv.reader(io.StringIO(resp.text)))
-        # default_amount_type and foreclosure_minimum_bid came after the batch extras,
-        # so they are last here.
-        assert header[:len(OVERLAP_LEAD_COLUMNS) - 2] == OVERLAP_LEAD_COLUMNS[:-2]
-        assert header[-2:] == OVERLAP_LEAD_COLUMNS[-2:] == ["default_amount_type", "foreclosure_minimum_bid"]
+        # default_amount_type, foreclosure_minimum_bid and auction_status came after the
+        # batch extras, so they are last here.
+        assert header[:len(OVERLAP_LEAD_COLUMNS) - 3] == OVERLAP_LEAD_COLUMNS[:-3]
+        assert header[-3:] == OVERLAP_LEAD_COLUMNS[-3:] == [
+            "default_amount_type", "foreclosure_minimum_bid", "auction_status"]
         assert set(header) == set(OVERLAP_LEAD_COLUMNS) | (set(LEAD_CSV_COLUMNS) - {"date_recorded"})
         assert len(header) == len(set(header))
 
