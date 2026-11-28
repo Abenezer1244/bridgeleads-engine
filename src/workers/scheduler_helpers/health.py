@@ -537,7 +537,9 @@ def _alert_deferred_backlog(now: datetime) -> list[tuple]:
     send_ops_alert(
         "deferred_backlog_stale", "results",
         f"{total} deferred lookup(s) unresolved after {_DEFERRED_STALE_AFTER.days} days",
-        f"These leads were delivered with a lookup deferred, and the recovery sweep has "
+        # Not "delivered": a lead held only for a missing address is swept too (A1).
+        f"These leads (delivered, or held only for a missing address) still have a "
+        f"lookup deferred, and the recovery sweep has "
         f"not resolved them in {_DEFERRED_STALE_AFTER.days} days (look for the "
         "mailing/owner/property recovery lines in the worker log):\n\n"
         f"{listed}",
