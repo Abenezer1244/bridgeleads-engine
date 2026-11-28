@@ -48,6 +48,32 @@ twice, so that missed issue lost 0 notices.
 
 ---
 
+## 2026-11-28 — Past trustee sales no longer attach to later filings (#686); 8 rows repaired; Pierce live QA
+
+**Built / Shipped:** #684 merged 19:57Z (deployed 7fb47352). #686 merged 20:52Z (deployed c129f695):
+the matcher's past-sale pass skips a pre_foreclosure lead recorded after the sale day
+(`past_sale_can_describe`); `scripts/repair_nts_past_sale_before_filing.py` cleared the stored ones.
+**Repair applied (owner-approved):** 8 Pierce rows detached (2 had been delivered as new); audit copy in
+`enrichment_data.nts_detached`; dry run afterwards printed 0. Re-run the dry run after the next 11:00 UTC
+match beat: it must still print 0.
+**Found by:** responsive QA of a Pierce results page: a lis pendens filed in November carried a
+September sale and its amount from an earlier notice on the same parcel.
+**Live QA in the app (admin account, skip trace off):** Pierce probate 11/16-11/22 on the deployed
+code: 12 found, 11 new, 1 combined, 11 billed, records_found set, CSV exported, every row with parcel and
+mailing. Results page checked at 320/390/430/768/1024/1920 px (cards on phones, no overflow) and in
+dark mode.
+**Caught & fixed:** Codex NO-GO on the repair (High: --apply trusted only an env SHA; Medium: could
+detach a sale still ahead; Low: audit lacked confidence), then GO. The first commit attempt was blocked
+for carrying a real recording number, owner name and address in code and tests; replaced with
+synthetic values.
+**Facts learned:** `railway run` does not set RAILWAY_GIT_COMMIT_SHA; read the deployed commit from
+`railway deployment list --service worker --json` (meta.commitHash). `codex exec` needs `< /dev/null`
+when run without a TTY or it waits on stdin.
+**Open (owner):** a delivered lead may show a sale that already passed ("85 days ago"); hold back or
+flag such leads? Phone details card wraps long amounts. The six Pierce source/policy decisions.
+
+---
+
 ## 2026-11-28 — Pierce parcel pass: no silent early stop; live verification of all 5 Pierce types
 
 **Built:** `_fetch_parcels_from_detail` (ARMS) no longer `break`s on navigation failures. Opening a
