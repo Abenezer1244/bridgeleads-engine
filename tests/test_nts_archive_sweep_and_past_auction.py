@@ -15,7 +15,7 @@ on every row. Three separate causes were confirmed:
 (A fourth — 154 of the 155 genuinely have no notice in King's only wired source — is a
 coverage ceiling, not a defect, and is deliberately NOT "fixed" anywhere.)
 """
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -194,6 +194,33 @@ def test_live_notices_are_offered_before_past_ones():
 
     src = inspect.getsource(m._match_and_write)
     assert "list(live) + list(past)" in src
+
+
+@pytest.mark.parametrize("recorded, sale, ok", [
+    (date(2026, 11, 9), date(2026, 9, 4), False),   # Pierce lis pendens filed after the sale
+    (date(2026, 9, 5), date(2026, 9, 4), False),    # one day after: a later event
+    (date(2026, 9, 4), date(2026, 9, 4), True),     # filed on sale day: same event possible
+    (date(2026, 6, 1), date(2026, 9, 4), True),     # the usual case: notice follows the filing
+    (None, date(2026, 9, 4), True),                 # unknown filing date: scorer decides
+    (datetime(2026, 11, 9, 8, 0), date(2026, 9, 4), False),
+])
+def test_a_past_sale_never_attaches_to_a_lead_filed_after_it(recorded, sale, ok):
+    from src.workers.nts_matcher_task import past_sale_can_describe
+
+    assert past_sale_can_describe(recorded, sale) is ok
+
+
+def test_the_filed_after_sale_rule_applies_to_past_notices_only():
+    """A live sale (still ahead) is always about the current default; only the past
+    pass needs the filing-date check, and both entry points pass the filing date."""
+    import inspect
+
+    from src.workers import nts_matcher_task as m
+
+    src = inspect.getsource(m._match_and_write)
+    assert "if not is_live:" in src and "past_sale_can_describe(" in src
+    for fn in (m.match_nts_notices, m.match_job_inline):
+        assert "date_recorded_parsed" in inspect.getsource(fn)
 
 
 # ── 3. Combined/segment CSV columns ──────────────────────────────────────────────
