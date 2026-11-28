@@ -74,5 +74,7 @@ edge on NTS (minutes per day, no lead loss shown), new scrapers for blocked type
 
 ## Review (2026-11-27)
 
-Phase 1 done, uncommitted. Follow-up: `_fetch_parcels_from_detail` can still stop early on
-inner navigation failures (Codex). Owner decisions 1-6 still open.
+Phase 1 shipped in #684 (live 2026-11-28), including the parcel-pass early-stop fix.
+#686 (live 2026-11-28): past sales no longer attach to later filings; 8 rows repaired.
+Live QA: all five Pierce types run locally; one in-app probate run on the deployed code.
+Owner decisions 1-6 still open.
