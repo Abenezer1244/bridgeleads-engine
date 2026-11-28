@@ -19,6 +19,33 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-11-28 — Pierce parcel pass: no silent early stop; live verification of all 5 Pierce types
+
+**Built:** `_fetch_parcels_from_detail` (ARMS) no longer `break`s on navigation failures. Opening a
+detail view or returning to the results raises TransientScrapeError; Next uses the confirmed
+`_go_to_next_page`; a page without detail links is skipped and a coverage check after the loop raises
+if any pending row was never reached; the pass stops once every pending row was looked up.
+The old pass could also loop until the 30-minute limit when Next did not advance (found while running
+the new tests against the old code). Two weak tests tightened (real feature in the CV recovery test;
+the final-poll test now asserts which check saw page 1).
+
+**Caught & fixed:** Codex NO-GO x2 (High: raise on a page with nothing pending; Medium: no successful
+two-page test), then GO.
+
+**Live verification (local, non-persisting, counts only):** probate 10/01-11/20 = 70 records over
+3 pages, 68 parcels (21 with a leading zero), 66 property / 65 mailing; probate 11/10-11/20 = 17/17
+parcels; pre_foreclosure 11/16-11/20 = 14 records, 14 parcels, 13 addresses; Tacoma code violations
+10/28-11/27 = 29 cases, 29 parcels and addresses (owner/mailing come from the later ATIP step);
+trustee_sale after a live Tacoma Daily Index crawl = 14 candidates, 12 stored, 12 leads with parcel
+and address. The one dropped notice (26-18955) prints no sale date in the source ("will on sell"), so
+dropping it is correct; the crawler's "parser gap" wording is wrong for that case.
+
+**Facts learned:** ARMS (Aumentum Recorder, Harris) terms, read first-hand 2026-11-28: no "high
+volume, automated, electronic processes", no data mining, "not ... compiled or linked for commercial
+usage". County code-enforcement case search covers unincorporated Pierce only.
+
+---
+
 ## 2026-11-27 — Pierce seven-type audit + two scraper reliability fixes (Phase 1, unpushed)
 
 **Built (branch `feat/pierce-wa-seven-record-types-reliability`, not committed/pushed):**

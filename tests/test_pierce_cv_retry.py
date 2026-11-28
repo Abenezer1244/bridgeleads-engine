@@ -89,6 +89,12 @@ async def test_a_throttle_error_body_is_still_transient(monkeypatch):
 
 
 async def test_a_recovered_page_still_returns_records(monkeypatch):
-    pages = [_Resp(503), _Resp(200, {"features": []})]
+    """One 503 then the real page: the case is delivered, not lost to the retry."""
+    case = {"objectid": 9882, "casenumber": "60000301838", "opendate": 1784188800000,
+            "parcelnumber": "0206120010", "address": "602 AVE S",
+            "casetype": "Derelict Building  - 2.01.060 (D)", "currentstatus": "Closed"}
+    pages = [_Resp(503), _Resp(200, {"features": [{"attributes": case}]})]
     _serve(monkeypatch, lambda: pages.pop(0))
-    assert await _scrape() == []
+    recs = await pcv.PierceWACodeViolationScraper().scrape("07/01/2026", "07/31/2026")
+    assert [r.legal_description for r in recs] == ["60000301838"]
+    assert recs[0].parcel_id == "0206120010"  # leading zero kept
