@@ -22,6 +22,7 @@ import html as _html
 import os
 import re
 import tempfile
+from datetime import date
 from urllib.parse import urlparse
 
 import requests
@@ -30,9 +31,10 @@ from src.config import settings
 from src.scrapers.base_scraper import BridgeScraper, ScrapedRecord
 from src.scrapers.preforeclosure import strip_vesting_clause
 from src.scrapers.reliability import ScraperExecutionError, TransientScrapeError
-from src.scrapers.sources import nts_pdf
+from src.scrapers.sources import nts_pdf, nts_pdf_archive
 from src.scrapers.sources import nts_tacoma_index as nts
 from src.scrapers.sources.nts_king_pdf import parse_snoho_notice
+from src.utils.lead_signals import auction_reference_date
 from src.utils.logger import setup_logger
 from src.utils.safe_http import safe_download_to_file, safe_get_following
 
@@ -126,6 +128,20 @@ def assess_notice_parse(block_count: int, parsed_count: int, issue_read: bool) -
     if parsed_count < block_count:
         return f"{block_count - parsed_count} of {block_count} trustee-sale notices did not parse"
     return None
+
+
+def _refuse_stale_issue(pdf_url: str, today: date) -> None:
+    """Raise when the linked Legals PDF is an old issue: its notices are not current
+    sales, and delivering them would present past auctions as live leads."""
+    reason = nts_pdf_archive.issue_age_reason(
+        nts_pdf_archive.issue_date_from_url(pdf_url), today
+    )
+    if reason:
+        raise ScraperExecutionError(
+            "snohomish", "snohomish_tribune",
+            f"the legal-notices page links an old issue: {reason}",
+            record_type="pre_foreclosure",
+        )
 
 
 def _record_from_notice(parsed: dict) -> ScrapedRecord:
@@ -223,6 +239,7 @@ class SnohomishWAPreForeclosureScraper(BridgeScraper):
         if not pdf_url:
             raise RuntimeError("Snohomish Tribune: no current legals PDF found (page layout/source change)")
         _logger.info("Snohomish Tribune legals PDF → %s", pdf_url)
+        _refuse_stale_issue(pdf_url, auction_reference_date())
 
         fd, path = tempfile.mkstemp(suffix=".pdf", prefix="snoho_nts_")
         os.close(fd)
