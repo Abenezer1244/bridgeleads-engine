@@ -127,3 +127,36 @@ def test_stacked_grantee_keeps_the_real_heir_and_drops_the_placeholder():
     )])
     assert rec.party_name == "SINGH GURDEV"
     assert rec.heirs == "KAUR RAJWANT"
+
+
+def _parse_as(record_type, rows):
+    return KingCountyLandmarkWebScraper(record_type=record_type)._parse_json_results(rows)
+
+
+def test_death_certificate_rows_are_oriented_like_probate():
+    # The same verbatim filing searched as a death certificate: the agency is not
+    # the lead and the decedent is not an "heir" (R5).
+    agency_row = _row(
+        **{"5": "WASHINGTON STATE HEALTH DEPARTMENT", "6": "REINKE NORMAN LEONARD",
+           "14": "PID: 64116000027 QTR: NW SEC: 29 TWP: 26 RGE: 4 SUB: ORR H E PARK"}
+    )
+    (rec,) = _parse_as("death_certificate", [agency_row])
+    assert rec.party_name == "REINKE NORMAN LEONARD"
+    assert rec.heirs is None
+    # No decedent on either side: unusable and still billable, so it never ships.
+    assert _parse_as("death_certificate", [_row(
+        **{"5": "WASHINGTON STATE DEPT OF HEALTH", "6": "PUBLIC",
+           "14": "PID: 3424049092 QTR: NW SEC: 34 TWP: 24 RGE: 4"}
+    )]) == []
+
+
+def test_pid_in_a_later_cell_is_not_lost_behind_a_lot_cell():
+    # R6: a LOT/SEC-only cell ahead of the PID cell used to end the scan, and the
+    # filing was dropped for having no parcel.
+    (rec,) = _parse([_row(
+        **{"5": "BANEZ MATILDE UMIPIG", "6": "BANEZ JOSELITO U",
+           "14": "LOT 4 BLK 2 SEC: 34",
+           "16": "PID: 3424049092 QTR: NW SEC: 34 TWP: 24 RGE: 4"}
+    )])
+    assert rec.parcel_id == "3424049092"
+    assert rec.legal_description.startswith("PID: 3424049092")

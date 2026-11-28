@@ -18,6 +18,7 @@ class _NoBrowser(KingCountyLandmarkWebScraper):
         super().__init__(record_type="probate")
         self.failing_chunk = failing_chunk
         self.calls = 0
+        self.windows: list[tuple[str, str]] = []
 
     async def navigate(self, url):  # noqa: D102
         return None
@@ -33,6 +34,7 @@ class _NoBrowser(KingCountyLandmarkWebScraper):
 
     async def _search_chunk(self, date_from, date_to):
         self.calls += 1
+        self.windows.append((date_from, date_to))
         if self.calls == self.failing_chunk:
             raise TimeoutError("Page.fill: Timeout 30000ms exceeded")
         return []
@@ -52,8 +54,15 @@ def test_chunks_without_failure_complete():
     assert s.calls >= 4
 
 
+def test_one_day_range_searches_that_day():
+    # chunk_windows walks nothing for a zero-length span; that finished DONE with 0.
+    s = _NoBrowser(failing_chunk=0)
+    assert asyncio.run(s.scrape("03/05/2026", "03/05/2026")) == []
+    assert s.windows == [("03/05/2026", "03/05/2026")]
+
+
 def test_full_page_without_a_matching_count_raises():
-    with pytest.raises(RuntimeError, match="full page of 1000 rows"):
+    with pytest.raises(RuntimeError, match="matched 1500 rows but returned 1000"):
         check_not_truncated({"recordsTotal": 1500, "recordsFiltered": 1500, "data": [{}] * 1000})
     # recordsTotal may be the whole table: a full page next to it is still suspect.
     with pytest.raises(RuntimeError):
@@ -67,9 +76,15 @@ def test_full_page_with_an_exact_count_passes():
     check_not_truncated({"recordsTotal": 9_000_000, "recordsFiltered": 1000, "data": [{}] * 1000})
 
 
-def test_partial_pages_pass_whatever_the_counts_say():
-    # The live count semantics are unverified; a page short of 1000 cannot be cut off.
-    check_not_truncated({"recordsTotal": 9_000_000, "recordsFiltered": 9_000_000, "data": [{}] * 120})
+def test_a_short_page_below_its_match_count_raises():
+    # A server that caps the page below 1000 still cuts the window short.
+    with pytest.raises(RuntimeError, match="matched 750 rows but returned 500"):
+        check_not_truncated({"recordsTotal": 9_000_000, "recordsFiltered": 750, "data": [{}] * 500})
+
+
+def test_short_pages_that_hold_every_match_pass():
+    check_not_truncated({"recordsTotal": 9_000_000, "recordsFiltered": 120, "data": [{}] * 120})
+    check_not_truncated({"recordsTotal": 9_000_000, "data": [{}] * 120})  # whole-table total only
     check_not_truncated({"recordsTotal": 0, "recordsFiltered": 0, "data": []})
 
 
@@ -79,3 +94,76 @@ def test_contradictory_counts_on_a_full_page_raise():
         check_not_truncated({"recordsTotal": 1000, "recordsFiltered": 1500, "data": [{}] * 1000})
     # Without a filtered count, recordsTotal equal to the page is the only proof.
     check_not_truncated({"recordsTotal": 1000, "data": [{}] * 1000})
+
+
+def _form(doctype="7", begin="03/01/2026", end="03/31/2026"):
+    return {"doctype": doctype, "beginDate": begin, "endDate": end}
+
+
+def test_search_form_must_be_the_search_asked_for():
+    from src.scrapers.king_wa_probate import check_search_form
+    from src.scrapers.reliability import TransientScrapeError, is_transient_scrape_error
+
+    check_search_form(_form(), "7", "03/01/2026", "03/31/2026")
+    check_search_form(_form(begin="3/1/2026"), "7", "03/01/2026", "03/31/2026")  # re-rendered
+    bad = [
+        (_form(doctype="60"), "7"),     # dropdown default instead of our category
+        (_form(), None),                # category never selected
+        (_form(begin=""), "7"),         # date fill failed
+        (_form(end="02/28/2026"), "7"),  # stale window from the previous chunk
+    ]
+    for form, doctype in bad:
+        with pytest.raises(TransientScrapeError) as info:
+            check_search_form(form, doctype, "03/01/2026", "03/31/2026")
+        assert is_transient_scrape_error(info.value)
+
+
+def test_busy_recorder_is_retried_and_a_refusal_fails_loud():
+    from src.scrapers.king_wa_probate import check_search_status, read_search_response
+    from src.scrapers.reliability import TransientScrapeError, is_transient_scrape_error
+
+    ok = '{"recordsTotal": 0, "recordsFiltered": 0, "data": []}'
+    assert read_search_response(200, ok)["data"] == []
+    for status in (408, 429, 500, 501, 502, 503, 504, 507, 599):
+        with pytest.raises(TransientScrapeError) as info:
+            check_search_status("DocumentTypeSearch", status)
+        assert is_transient_scrape_error(info.value)
+    with pytest.raises(TransientScrapeError):
+        read_search_response(503, "<html>busy</html>")
+    for status in (403, 404):
+        with pytest.raises(RuntimeError) as info:
+            check_search_status("GetSearchResults", status)
+        assert not is_transient_scrape_error(info.value)
+
+
+class _FakePage:
+    """page.evaluate answers in order; anything past the script is a failure."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls = 0
+
+    async def evaluate(self, *_a, **_k):
+        self.calls += 1
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def test_a_busy_first_step_is_reported_before_the_second_runs():
+    from src.scrapers.reliability import TransientScrapeError
+
+    s = KingCountyLandmarkWebScraper(record_type="probate")
+    s.page = _FakePage(429, RuntimeError("second fetch blew up"))
+    form = {"doctype": "7", "beginDate": "03/01/2026", "endDate": "03/31/2026"}
+    with pytest.raises(TransientScrapeError):
+        asyncio.run(s._execute_document_search(form, "token"))
+    assert s.page.calls == 1  # step 2 never ran
+
+
+def test_two_ok_steps_return_the_results_envelope():
+    s = KingCountyLandmarkWebScraper(record_type="probate")
+    s.page = _FakePage(200, {"status": 200, "body": '{"recordsTotal": 0, "data": []}'})
+    form = {"doctype": "7", "beginDate": "03/01/2026", "endDate": "03/31/2026"}
+    assert asyncio.run(s._execute_document_search(form, "token"))["data"] == []

@@ -58,6 +58,24 @@ Codex could not read the edited todo.md (sandbox access denied) but verified the
 - [x] Tests: tests/test_king_phase2_reliability.py (5); each fix fails against reverted code; mutants on the gate and each spliced predicate fail
 - [x] Codex: rounds 1-4 NO-GO (test touched live gate/alert routes; duplicates; over_quota; King-confirmed absent PIN), round 5 GO
 - Note: tests/test_done_without_count_alert.py is order-sensitive (counts every ops_alert row of the last minute; fails right after test_workers.py, passes alone). Pre-existing, not changed.
+### Per-type Codex reviews (2026-11-28, read-only, HEAD 3eb67333; raw output in session scratchpad)
+Verdicts: probate NOT READY, pre_foreclosure NOT READY, death_certificate NOT READY, trustee_sale NOT READY, tax_delinquent NOT READY, code_violation NOT READY, divorce READY WITH CAVEATS (stays unavailable).
+Verified against code by Claude (all pre-existing):
+- [x] R1 recorder: same-day range walks 0 windows -> DONE 0 (king_wa_probate.py:206, base_scraper.py:113)
+- [x] R2 recorder: category select / date fill failure only warns; submit falls back to doctype '60' / blank dates (:627-662, :734-743)
+- [x] R3 recorder: DocumentTypeSearch status ignored; 429/5xx HTML -> resp.json() error -> terminal (:849-877)
+- [x] R4 recorder: page with recordsFiltered > rows returned passes (Phase 1 only checks full pages) (:73-96)
+- [x] R5 death_certificate: no party orientation (agency as party_name, decedent as heirs) (:991)
+- [x] R6 recorder: PID scan stops at first LOT/SEC cell; later PID cell lost, row dropped (:955-965)
+- [ ] T1 trustee crawl: heartbeat counts an issue fresh if ANY block upserted while others errored (nts_crawler.py:705-722, :877-879)
+- [ ] X1 tax: an unreadable charge line is skipped while the parcel still emits a short balance (king_wa_tax_delinquent.py:292-296)
+- [ ] X2 tax: sync HTTP inside asyncio.wait_for; 30-min scrape timeout cannot fire (tasks.py:993) - Celery 60-min limit still applies
+- [ ] A1 Phase 2a alert body says "delivered" but counts held no_address rows too (health.py) - wording
+- [ ] D1 divorce: a saved King divorce config can still enqueue; worker fails it as unsupported (config_eligibility.py, dispatch.py)
+Codex-reported, not yet verified by Claude: CV survivor election can keep the unqualified twin (dedup.py:377,820); Bellevue stale-mirror fallback; CV/Seattle/Bellevue/Burien drop malformed rows silently; trustee UTC vs Pacific expiry; parcel-only APN key collapses two sales; 40-page PDF cap; CSV labels (Principal Owing, case number as legal description, certified-mail date as Date Recorded); batch force-finalize race marking a DONE child timed out.
+Rejected: "Tracerfy reachable for King types" - skip trace is the paid, opt-in customer feature (global flag + token + plan + config); not a defect. The brief's "do not trigger paid lookups" binds the agent, not the product.
+Owner/legal items: King recorder solves reCAPTCHA via 2Captcha (king_wa_probate.py:328-367) - existing production design, needs a source-policy decision; cross-type dedup (decision 6) confirmed by 4 reviews.
+
 ### Phase 2b (needs owner OK: API/FE change)
 - [ ] Codex P2: a failed CV jurisdiction (partial scrape) reaches the batch summary, not only the child job log
 - [ ] Items 5, 6 only on owner decision
