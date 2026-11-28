@@ -425,9 +425,6 @@ def test_batch_child_deleted_after_the_fan_out_is_not_scraped():
     with SyncSessionLocal() as db:
         user = _user(db)
         batch_id = _batch_with_pending_run(db, user.id, n_children=1)
-        (child,) = _children(db, batch_id)
-        child.county = _NO_CONNECTOR_COUNTY
-        db.commit()
 
     _dispatch(batch_id)
     with SyncSessionLocal() as db:
@@ -435,6 +432,9 @@ def test_batch_child_deleted_after_the_fan_out_is_not_scraped():
         assert run.status == "running"
         (job_id,) = run.child_job_ids
         (child,) = _children(db, batch_id)
+        # After the fan-out (which now refuses a child no connector serves): if the
+        # deleted-scraper check ever broke, the worker still could not scrape it.
+        child.county = _NO_CONNECTOR_COUNTY
         _delete(child)
         db.commit()
 
@@ -442,3 +442,84 @@ def test_batch_child_deleted_after_the_fan_out_is_not_scraped():
 
     assert job.status == "failed"
     assert job.error_message == _DELETED_MSG
+
+
+def test_fan_out_refuses_a_child_no_connector_serves_and_says_why():
+    # D1: no Job for a child the worker would only fail; the batch summary names it.
+    with SyncSessionLocal() as db:
+        user = _user(db)
+        batch_id = _batch_with_pending_run(db, user.id, n_children=2)
+        served, orphan = _children(db, batch_id)
+        orphan.county = _NO_CONNECTOR_COUNTY
+        orphan.record_type = "divorce"
+        orphan_id = orphan.id
+        db.commit()
+
+    _dispatch(batch_id)
+    with SyncSessionLocal() as db:
+        run = db.query(BatchRun).filter(BatchRun.batch_id == batch_id).one()
+        assert len(run.child_job_ids) == 1
+        (blocked,) = [c for c in run.failed_children or [] if c.get("config_id") == orphan_id]
+        assert blocked["reason"] == (
+            f"Divorce records are unavailable for {_NO_CONNECTOR_COUNTY.title()} County, WA."
+        )
+
+
+def test_scheduler_skips_a_config_no_connector_serves():
+    from src.workers.scheduler_helpers.dispatch import _dispatch_due_jobs
+    from tests.test_dispatch_due_jobs import TICK, _jobs
+    from tests.test_dispatch_due_jobs import _config as _scheduled_config
+
+    with SyncSessionLocal() as db:
+        due = {"frequency": "daily", "run_at_hour": 6, "run_at_minute": 0}
+        served = _scheduled_config(db, _user(db).id, due)
+        orphan = _scheduled_config(db, _user(db).id, due)
+        orphan.record_type = "divorce"
+        db.commit()
+        _dispatch_due_jobs(db, TICK)
+        db.commit()
+        assert len(_jobs(db, served.id)) == 1
+        assert _jobs(db, orphan.id) == []
+
+
+def test_a_paused_child_without_a_connector_stays_a_plan_limit():
+    # A plan block stays a plan block (not counted as a failed scrape) even when the
+    # child's record type has also lost its connector.
+    with SyncSessionLocal() as db:
+        user = _user(db)
+        batch_id = _batch_with_pending_run(db, user.id, n_children=2)
+        served, both = _children(db, batch_id)
+        both.county = _NO_CONNECTOR_COUNTY
+        both.record_type = "divorce"
+        _pause(both)
+        both_id = both.id
+        db.commit()
+
+    _dispatch(batch_id)
+    with SyncSessionLocal() as db:
+        run = db.query(BatchRun).filter(BatchRun.batch_id == batch_id).one()
+        (blocked,) = [c for c in run.failed_children or [] if c.get("config_id") == both_id]
+        assert blocked["reason"] == "plan limit" and "code" not in blocked
+
+
+def test_an_unavailable_child_still_running_is_reported_as_running():
+    # The run-slot outcome wins: a child whose connector went away while its own run
+    # holds the slot is "already running" (with that job), not a failed scrape.
+    with SyncSessionLocal() as db:
+        user = _user(db)
+        batch_id = _batch_with_pending_run(db, user.id, n_children=2)
+        served, busy = _children(db, batch_id)
+        busy.county = _NO_CONNECTOR_COUNTY
+        busy.record_type = "divorce"
+        running = Job(id=str(uuid.uuid4()), user_id=user.id, scraper_config_id=busy.id,
+                      status="scraping", trigger="manual")
+        db.add(running)
+        busy_id, running_id = busy.id, running.id
+        db.commit()
+
+    _dispatch(batch_id)
+    with SyncSessionLocal() as db:
+        run = db.query(BatchRun).filter(BatchRun.batch_id == batch_id).one()
+        (blocked,) = [c for c in run.failed_children or [] if c.get("config_id") == busy_id]
+        assert blocked["reason"] == "already running" and "code" not in blocked
+        assert blocked.get("job_id") == running_id

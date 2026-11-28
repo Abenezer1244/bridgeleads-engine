@@ -508,8 +508,8 @@ async def _execution_facts(
     pinned to the user and to the runs' own child_job_ids, so one batch's jobs can
     never be counted in another's row."""
     job_ids = list(dict.fromkeys(str(j) for r in runs for j in (r.child_job_ids or [])))
-    if not job_ids:
-        return {}
+    # No early return on an empty list: a run whose every child was refused as
+    # unavailable has no jobs and still has failures to report (D1).
     # A job counts only for the batch its config belongs to, so a stale or wrong
     # id in child_job_ids (even the same user's other batch) adds nothing.
     jobs = {
@@ -525,7 +525,7 @@ async def _execution_facts(
                 Job.id.in_(job_ids),
             )
         )).all()
-    }
+    } if job_ids else {}
     # (shown, bought) per job. `shown` is the contacts_looked_up figure: like every number
     # on this page it skips a privacy-withheld row. `bought` keeps every lookup the account
     # paid for, so the lookup_while_off alert (a billing/configuration signal) never loses
@@ -543,7 +543,7 @@ async def _execution_facts(
             )
             .group_by(Result.job_id)
         )).all()
-    }
+    } if job_ids else {}
     # Field coverage of each DONE child's NEW leads (the same per-row rules as its
     # record_count: actionable, inside the tax cap, not a duplicate). An empty
     # string is not a value.
@@ -598,6 +598,12 @@ async def _execution_facts(
                 off_lookups += bought
         if off_lookups:
             f["attention"].append(BatchAttention(code="lookup_while_off", have=off_lookups))
+        # Children refused at fan-out because no connector serves their record type
+        # never became jobs; they used to be failed jobs and still are failed scrapes.
+        unavailable = {str(c.get("config_id")) for c in (run.failed_children or [])
+                       if isinstance(c, dict) and c.get("code") == "type_unavailable"}
+        f["children_failed"] += len(unavailable)
+        counted += len(unavailable)
         if f["children_failed"]:
             f["attention"].insert(0, BatchAttention(
                 code="scrapes_failed", have=f["children_failed"], of=counted))

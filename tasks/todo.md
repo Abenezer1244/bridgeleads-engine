@@ -71,12 +71,14 @@ Verified against code by Claude (all pre-existing):
 - [x] X1 tax: an unreadable charge line is skipped while the parcel still emits a short balance (king_wa_tax_delinquent.py:292-296)
 - [x] X2 tax: sync HTTP inside asyncio.wait_for; 30-min scrape timeout cannot fire (tasks.py:993) - Celery 60-min limit still applies
 - [x] A1 Phase 2a alert body says "delivered" but counts held no_address rows too (health.py) - wording
-- [ ] D1 divorce: a saved King divorce config can still enqueue; worker fails it as unsupported (config_eligibility.py, dispatch.py)
+- [x] D1 divorce: a saved King divorce config can still enqueue; worker fails it as unsupported (config_eligibility.py, dispatch.py)
 Codex-reported, not yet verified by Claude: CV survivor election can keep the unqualified twin (dedup.py:377,820); Bellevue stale-mirror fallback; CV/Seattle/Bellevue/Burien drop malformed rows silently; trustee UTC vs Pacific expiry; parcel-only APN key collapses two sales; 40-page PDF cap; CSV labels (Principal Owing, case number as legal description, certified-mail date as Date Recorded); batch force-finalize race marking a DONE child timed out.
 Rejected: "Tracerfy reachable for King types" - skip trace is the paid, opt-in customer feature (global flag + token + plan + config); not a defect. The brief's "do not trigger paid lookups" binds the agent, not the product.
 Owner/legal items: King recorder solves reCAPTCHA via 2Captcha (king_wa_probate.py:328-367) - existing production design, needs a source-policy decision; cross-type dedup (decision 6) confirmed by 4 reviews.
 
 Batch 2c-b notes: T1 heartbeat needs a fully saved issue (partial alert opt-in, PDF path only; shared with Snohomish's Pacific Publishing crawl). X1 quarantine is window-aware and an all-quarantined empty scan fails loud. X2 25-min scan deadline also bounds the body read (safe_get deadline=, opt-in). Open by decision (Codex Medium): a gzip body decoding to nothing between receives can hold read1 past the deadline; Celery 60-min hard limit bounds it.
+
+D1 notes: one rule (registry.unavailable_record_type = the worker's pick_connector) gates Run now (422 with the sentence; run slot named first), the scheduler (skip + log) and batch fan-out (no Job; failed_children reason + code type_unavailable, counted in children_failed; plan blocks and in-flight children keep their own reasons). Eligibility reports it under the existing config_inactive code, so the API Literal and frontend are unchanged. Files: 5 src + 3 test (over the 5-file phase cap; one logical change).
 
 ### Phase 2b (needs owner OK: API/FE change)
 - [ ] Codex P2: a failed CV jurisdiction (partial scrape) reaches the batch summary, not only the child job log

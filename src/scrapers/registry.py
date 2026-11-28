@@ -87,6 +87,26 @@ def pick_connector(connectors, record_type: str):
     return None
 
 
+def unavailable_record_type(active_connectors, county: str, state: str,
+                            record_type: str) -> str | None:
+    """The customer sentence when no ACTIVE connector of this county serves
+    ``record_type`` (the worker would refuse the run), else None.
+
+    A saved scraper outlives its connector (King divorce's row was deleted): it
+    used to be scheduled, batched or run by hand, only for the worker to fail it.
+    ``active_connectors`` may span every county; this filters to the one asked about
+    and applies the worker's own rule (pick_connector)."""
+    here = [c for c in active_connectors
+            if (c.county or "").lower() == (county or "").lower()
+            and (c.state or "").upper() == (state or "").upper()]
+    if pick_connector(here, record_type) is not None:
+        return None
+    from src.config.constants import RECORD_TYPE_LABELS
+
+    label = RECORD_TYPE_LABELS.get(record_type, (record_type or "").replace("_", " ").title())
+    return f"{label} records are unavailable for {(county or '').title()} County, {(state or '').upper()}."
+
+
 def get_scraper_class(
     county: str, state: str, record_type: str
 ) -> tuple[ScraperFactory, str]:
