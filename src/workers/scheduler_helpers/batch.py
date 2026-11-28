@@ -45,17 +45,25 @@ def _batch_completion_sweep_impl() -> None:
     _terminal = ("done", "failed", "cancelled")
 
     with system_sync_session() as db:
-        # Eligible to (re)claim: 'running' AND the lease is free or expired.
+        # Eligible to (re)claim: 'running' AND the lease is free or expired. No LIMIT
+        # here: readiness is judged per run below, so a LIMIT before it let 20 busy
+        # runs hide a ready one. _BATCH caps the finalizes per tick instead.
         runs = db.execute(
             select(BatchRun)
             .where(
                 BatchRun.status == "running",
                 or_(BatchRun.claimed_at.is_(None), BatchRun.claimed_at < lease_cutoff),
             )
-            .limit(_BATCH)
+            # Least recently claimed first (never-claimed runs lead): a failed
+            # finalize keeps its lease and, once it expires, queues behind runs not
+            # yet tried, so a backlog of failing runs cannot hold every slot.
+            .order_by(BatchRun.claimed_at.asc().nullsfirst(), BatchRun.created_at)
         ).scalars().all()
 
+        finalized = 0
         for run in runs:
+            if finalized >= _BATCH:
+                break
             distinct_ids = list({str(x) for x in (run.child_job_ids or [])})
             run_id, run_user = run.id, run.user_id
             # Measure stuck-time from when the run STARTED running, not when it was
@@ -108,29 +116,23 @@ def _batch_completion_sweep_impl() -> None:
             run = db.get(BatchRun, run_id)
             if run is None or run.status != "running":
                 continue  # cancelled/deleted after claim — don't finalize
+            finalized += 1
 
             try:
                 finalize_batch_run(db, run, forced=forced, claim_token=token)
             except Exception as exc:  # noqa: BLE001
                 # finalize commits status only at the END (after CSV+R2) and the
                 # email is best-effort, so a propagating error means nothing was
-                # committed. Release the lease (only if we still hold it — token
-                # guard) so the next sweep RETRIES (R2 upload overwrites the same
-                # key — idempotent), avoiding a permanently stuck 'running' run.
+                # committed. The lease is KEPT, so the run is retried once it expires
+                # (BATCH_LEASE_MINUTES; R2 upload overwrites the same key, idempotent).
+                # Releasing it at once let 20 always-failing runs take every slot
+                # every tick and starve newer ready runs (Codex). A run that never
+                # finalizes is paged by the watchdog's stuck-batch alert.
                 _logger.error(
-                    "batch_completion_sweep: finalize %s failed (will retry): %s",
+                    "batch_completion_sweep: finalize %s failed (retry after lease): %s",
                     run_id, str(exc)[:200],
                 )
-                try:
-                    db.rollback()
-                    db.execute(
-                        update(BatchRun)
-                        .where(BatchRun.id == run_id, BatchRun.claim_token == token)
-                        .values(claimed_at=None, claim_token=None)
-                    )
-                    db.commit()
-                except Exception:  # noqa: BLE001
-                    db.rollback()
+                db.rollback()
 
 
 def _batch_recovery_sweep_impl() -> None:
@@ -147,7 +149,7 @@ def _batch_recovery_sweep_impl() -> None:
     idempotent (FOR UPDATE + UNIQUE(batch_id)); run_scrape_job's atomic claim makes
     a re-enqueue of an in-flight child a no-op.
     """
-    from sqlalchemy import select, update
+    from sqlalchemy import func, or_, select, update
 
     from src.db.models import BatchRun, Job, ScraperConfig
     from src.db.session import system_sync_session
@@ -212,6 +214,10 @@ def _batch_recovery_sweep_impl() -> None:
             .where(
                 Job.status == "pending",
                 Job.trigger == "batch",
+                # A transient retry waiting out its backoff is not stuck: its own
+                # delayed task delivers it. Re-enqueueing early spent the retry
+                # budget faster than intended (Codex).
+                or_(Job.next_retry_at.is_(None), Job.next_retry_at <= func.now()),
                 BatchRun.status == "running",
                 # Membership in SQL (Codex P2): the LIMIT below must page over
                 # rows that ALREADY satisfy membership — stale pending jobs from

@@ -66,6 +66,36 @@ _SEARCH_URL = f"{_BASE_URL}/search/index"
 _PID_PATTERN = re.compile(r"PID[:\s]*(\d{6,12})", re.IGNORECASE)
 
 
+# GetSearchResults page size; must match `length=` in _execute_document_search.
+_PAGE_ROWS = 1000
+
+
+def check_not_truncated(json_data: dict) -> None:
+    """Raise when GetSearchResults may have cut the window short.
+
+    The search asks for one page of _PAGE_ROWS rows; a window with more would
+    finish DONE with the rest silently missing. Keyed on a FULL page, not on the
+    envelope counts alone: which count King fills with the search total is not
+    verified live, and recordsTotal can be the whole table. A full page with a
+    count that proves exactly that many matches is accepted. RuntimeError is
+    terminal on purpose: a retry of the same window truncates again.
+    """
+    returned = len(json_data.get("data") or [])
+    if returned < _PAGE_ROWS:
+        return
+    counts = [json_data.get(k) for k in ("recordsFiltered", "recordsTotal")]
+    # recordsFiltered (the search's match count) wins when present; recordsTotal
+    # alone counts only when no filtered count was sent.
+    proof = counts[0] if "recordsFiltered" in json_data else counts[1]
+    if isinstance(proof, int) and not isinstance(proof, bool) and proof == returned:
+        return
+    raise RuntimeError(
+        f"King LandmarkWeb: search returned a full page of {returned} rows "
+        f"(recordsFiltered={counts[0]}, recordsTotal={counts[1]}); the window may be "
+        "truncated. Shorten chunk_days in KingCountyLandmarkWebScraper.scrape."
+    )
+
+
 class KingCountyLandmarkWebScraper(BridgeScraper):
     """King County LandmarkWeb Recorder scraper — supports multiple record types.
 
@@ -206,10 +236,8 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                     raise
                 await asyncio.sleep(5)
 
-        # ATTEMPTED (chunk_num) and COMPLETED (chunks_done) are tracked apart. A
-        # chunk that throws is skipped below, and counting it as done would report
-        # work that produced nothing — the progress bar would reach the end while
-        # a 90-day window of leads had been silently dropped.
+        # ATTEMPTED (chunk_num) and COMPLETED (chunks_done) are tracked apart so
+        # progress only counts windows that were actually pulled.
         chunks_done = 0
         self.report_stage("searching")
         # Say how big the job is before the long silent part, AFTER the startup
@@ -231,13 +259,10 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
 
             _logger.info("Chunk %d/%d: %s to %s", chunk_num, total_chunks, cf, ct)
 
-            try:
-                records = await self._search_chunk(cf, ct)
-            except RuntimeError:
-                raise  # block/captcha/error — fail the job, don't silently skip a window
-            except Exception as exc:
-                _logger.warning("Chunk %d failed: %s — skipping", chunk_num, str(exc)[:120])
-                continue
+            # Any chunk error propagates with its own type (no skip): a skipped window
+            # finished the run DONE with 90 days of filings missing. The worker keeps
+            # its transient-vs-terminal retry rules for the original exception.
+            records = await self._search_chunk(cf, ct)
 
             new_count = 0
             for record in records:
@@ -795,6 +820,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                     f"King LandmarkWeb: GetSearchResults returned no valid envelope "
                     f"(captcha block / error). keys={keys}"
                 )
+            check_not_truncated(json_data)
 
             _logger.info("Results page ready")
             await self.page.wait_for_timeout(2000)
@@ -803,6 +829,9 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             raise  # block/error signal — must fail the job, not return a false-0
         except Exception as exc:
             _logger.warning("Submit error: %s", str(exc)[:120])
+            from src.scrapers.reliability import is_transient_scrape_error
+            if is_transient_scrape_error(exc):
+                raise  # keep the worker's bounded transient retry (a Playwright timeout)
             raise RuntimeError(
                 f"King LandmarkWeb submit failed — search did not run: {str(exc)[:120]}"
             ) from exc
@@ -842,7 +871,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             const resp = await fetch('/LandmarkWeb/Search/GetSearchResults', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: 'draw=1&start=0&length=1000',
+                body: 'draw=1&start=0&length=1000',  // = _PAGE_ROWS
             });
             return await resp.json();
         }""")

@@ -164,7 +164,7 @@ def _watchdog_stuck_jobs_impl() -> None:
     taken from the SELECT can only land on a row that has not changed since. See
     that helper for what the guard covers and the cancel-resurrection bug it closes.
     """
-    from sqlalchemy import and_, or_, select
+    from sqlalchemy import and_, func, or_, select
 
     from src.db.models import Job
     from src.db.session import system_sync_session
@@ -233,6 +233,9 @@ def _watchdog_stuck_jobs_impl() -> None:
                         Job.retry_count > 0,
                         Job.started_at.is_(None),
                         Job.created_at < stuck_cutoff,
+                        # A transient retry still inside its backoff is not stranded
+                        # (Codex): its own countdown task delivers it.
+                        or_(Job.next_retry_at.is_(None), Job.next_retry_at <= func.now()),
                     ),
                     # Orphaned fresh pending (enqueue-before-commit race): a job
                     # whose Celery message was consumed before its row committed
@@ -398,6 +401,50 @@ def _watchdog_stuck_jobs_impl() -> None:
         send_ops_alert(kind, key, subject, body)
 
     _alert_done_without_count(now)
+    _alert_stuck_batch_runs(now)
+
+
+# Past the 90-min force-finalize plus a full 30-min lease plus slack, a 'running'
+# batch means finalize itself keeps failing (it only logs and retries).
+_BATCH_STUCK_AFTER = timedelta(hours=3)
+
+
+def _alert_stuck_batch_runs(now: datetime) -> list[str]:
+    """Ops-alert on batch runs still 'running' past _BATCH_STUCK_AFTER. One aggregated
+    alert per cooldown. Returns the run ids found. Never raises."""
+    from sqlalchemy import text
+
+    from src.db.session import system_sync_session
+
+    try:
+        with system_sync_session() as db:
+            rows = db.execute(
+                text(
+                    "SELECT id, COALESCE(running_at, created_at) AS since FROM batch_runs "
+                    "WHERE status = 'running' AND COALESCE(running_at, created_at) < :cutoff "
+                    "ORDER BY 2"
+                ),
+                {"cutoff": now - _BATCH_STUCK_AFTER},
+            ).all()
+    except Exception:  # noqa: BLE001 — a monitoring read must not break the watchdog
+        _logger.warning("stuck-batch check failed", exc_info=True)
+        return []
+    if not rows:
+        return []
+    from src.workers.ops_alerts import send_ops_alert
+
+    listed = "\n".join(f"{r.id}  running since {r.since:%Y-%m-%d %H:%M}Z" for r in rows[-20:])  # newest 20
+    # Cooldown keyed on the NEWEST stuck run: a newly stuck batch alerts at once
+    # instead of hiding inside an earlier incident's cooldown.
+    send_ops_alert(
+        "batch_run_stuck", f"batch_runs:{rows[-1].id}",
+        f"{len(rows)} batch run(s) stuck running",
+        "These batch runs are past the force-finalize deadline and still 'running': "
+        "finalize keeps failing or the completion sweep is not reaching them (look "
+        "for 'batch_completion_sweep' lines in the worker log):\n\n"
+        f"{listed}",
+    )
+    return [str(r.id) for r in rows]
 
 
 # A week, not a day, so a monitoring outage longer than a day still surfaces the run
