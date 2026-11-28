@@ -319,5 +319,9 @@ release (2d). To be decided with Codex before any 2b code.
   other-key -> all `source_unavailable`); `warm()` + `warm_in_background()` (spawned process, not a thread in the
   Celery parent); `worker_ready` handler warms each container's cache.
 - Codex R1 NO-GO (High budget overrun; Medium parent-thread fork risk; Medium prune race) -> all fixed + tests.
-- Codex R2: NOT COMPLETED. Codex hit its usage limit mid-review (resets 3:53 PM). No Codex sign-off for this slice
-  yet: do not push until R2 runs.
+- Codex R2 (after the usage-limit reset): NO-GO, (High) an answer assembled after the deadline was still
+  returned -> deadline rechecked before opening and after the lookup returns; (Medium) a build cut short left the
+  cache cold for 24 h -> 15-minute retry while nothing is published; zombie warm child.
+- Codex R3: deadline and cold retry verified; (Medium) the boot-time warm child could still linger -> reaped on
+  Celery's heartbeat_sent in the worker parent (production start.sh does not pass --without-heartbeat).
+- Codex R4: GO. Its Low (the reap test did not prove a reap) fixed.

@@ -172,6 +172,7 @@ from celery.signals import (  # noqa: E402
     after_setup_task_logger,
     beat_init,
     celeryd_init,
+    heartbeat_sent,
     worker_process_init,
     worker_ready,
 )
@@ -247,6 +248,19 @@ def _warm_snohomish_owner_index(sender=None, **_kwargs) -> None:
         logging.getLogger("worker.bootstrap").warning(
             "Snohomish owner index warm not started: %s", type(exc).__name__
         )
+
+
+@heartbeat_sent.connect
+def _reap_finished_children(sender=None, **_kwargs) -> None:
+    """Reap the finished owner-index warm process (and any other finished
+    multiprocessing child) from the worker parent, so it never lingers as a zombie.
+    Fires every few seconds in the parent; cheap when there is nothing to reap."""
+    import multiprocessing
+
+    try:
+        multiprocessing.active_children()
+    except Exception:  # noqa: BLE001,S110 -- best-effort housekeeping on the heartbeat
+        pass
 
 
 @worker_ready.connect

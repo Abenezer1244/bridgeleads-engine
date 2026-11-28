@@ -57,6 +57,9 @@ _OWNER = "Owner"
 _MIN_OWNER_COVERAGE = 0.95
 _MIN_TAXPAYER_PARCELS = 250_000
 _REFRESH_AFTER_S = 24 * 3600
+# With NOTHING published, retry sooner: checked_at is written before the download, so a
+# build cut short (worker shutdown mid-download) must not leave the cache cold a day.
+_COLD_RETRY_AFTER_S = 15 * 60
 # A staging file older than this belongs to a worker that died mid-build.
 _STALE_AFTER_S = 30 * 60
 
@@ -247,6 +250,11 @@ def _current(meta: dict) -> Path | None:
     return path if path.exists() else None
 
 
+def _backing_off(meta: dict, prior: Path | None) -> bool:
+    wait = _REFRESH_AFTER_S if prior is not None else _COLD_RETRY_AFTER_S
+    return time.time() - float(meta.get("checked_at") or 0) < wait
+
+
 def _ensure_index() -> Path | None:
     """The owner index for a current revision, or None. Mirrors the mailing index's
     backoff, so an outage never means a download per batch. The key fingerprint is
@@ -256,14 +264,14 @@ def _ensure_index() -> Path | None:
             _sweep_stale_staging()   # every call: a dead builder's raw archive must not wait a day
     meta = _meta()
     prior = _current(meta)
-    if time.time() - float(meta.get("checked_at") or 0) < _REFRESH_AFTER_S:
+    if _backing_off(meta, prior):
         return prior
     with _build_lock() as owned:
         if not owned:
             return prior   # another worker is refreshing; serve what is published
         meta = _meta()     # recheck under the lock: it may have just finished
         prior = _current(meta)
-        if time.time() - float(meta.get("checked_at") or 0) < _REFRESH_AFTER_S:
+        if _backing_off(meta, prior):
             return prior
         revision = roll._remote_revision()
         _write_meta({**meta, "checked_at": time.time()})
@@ -403,8 +411,12 @@ def resolve_owners_published(parcel_ids: list[str],
             index = None
         if index is None:
             continue   # a prune may have won between the manifest read and the open
+        if time.monotonic() > deadline:
+            break
         answers = _lookup(index, parcel_ids, deadline)
         if answers is not None:
+            if time.monotonic() > deadline:
+                break   # assembled late: a late answer is never a qualification answer
             return answers
     return {pid: OwnerAnswer(SOURCE_UNAVAILABLE) for pid in parcel_ids}
 
@@ -428,6 +440,9 @@ def warm_in_background() -> None:
     replacement child (Codex). The OS build lock keeps it from racing a backfill."""
     import multiprocessing
 
+    # Reaps an earlier, finished warm (else it stays a zombie entry until the worker
+    # exits; at most one per container start).
+    multiprocessing.active_children()
     proc = multiprocessing.get_context("spawn").Process(
         target=warm, name="snohomish-owner-index-warm", daemon=True)
     proc.start()

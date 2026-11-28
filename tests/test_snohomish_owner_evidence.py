@@ -340,6 +340,19 @@ def test_warm_builds_and_reports_a_published_index(cache, monkeypatch):
     assert owner_roll.resolve_owners_published(["437860401300"])["437860401300"].revision == "rev5"
 
 
+def test_the_worker_parent_reaps_finished_children_on_its_heartbeat(monkeypatch):
+    import multiprocessing
+
+    from celery.signals import heartbeat_sent
+
+    import src.workers  # noqa: F401 -- registers the handler
+
+    reaped = []
+    monkeypatch.setattr(multiprocessing, "active_children", lambda: reaped.append(1) or [])
+    heartbeat_sent.send(sender=None)
+    assert reaped, "the heartbeat must reap finished children"
+
+
 def test_worker_startup_warms_the_owner_index():
     from celery.signals import worker_ready
 
@@ -350,8 +363,8 @@ def test_worker_startup_warms_the_owner_index():
 
 
 def test_a_last_batch_that_finishes_late_is_still_unavailable(owner_index, monkeypatch):
-    # start=0, retry-loop check=0.1, before-batch check=0.2, after-reading check=5.0
-    ticks = iter([0.0, 0.1, 0.2, 5.0])
+    # start, retry check, pre-open check, pre-batch check all in time; the batch ends late.
+    ticks = iter([0.0, 0.1, 0.2, 0.3, 5.0])
     monkeypatch.setattr(owner_roll.time, "monotonic", lambda: next(ticks, 5.0))
     answers = owner_roll.resolve_owners_published(["437860401300"], budget_s=1)
     assert answers["437860401300"].outcome == "source_unavailable"
@@ -384,3 +397,32 @@ def test_the_warm_runs_in_a_spawned_process_not_the_worker_parent(monkeypatch):
         _Ctx() if method == "spawn" else pytest.fail(f"unexpected start method {method}")))
     owner_roll.warm_in_background()
     assert started == [(owner_roll.warm, True)]
+
+
+def test_an_answer_assembled_after_the_deadline_is_unavailable(owner_index, monkeypatch):
+    # start, retry check, pre-open check, pre-batch, post-read: all in time; the answer is
+    # ready only after the deadline.
+    ticks = iter([0.0, 0.1, 0.2, 0.3, 0.4, 5.0])
+    monkeypatch.setattr(owner_roll.time, "monotonic", lambda: next(ticks, 5.0))
+    answers = owner_roll.resolve_owners_published(["437860401300"], budget_s=1)
+    assert answers["437860401300"].outcome == "source_unavailable"
+
+
+@pytest.mark.parametrize("published, minutes_ago, refreshes", [
+    (False, 20, True),       # cold: a build cut short is retried after 15 minutes
+    (False, 5, False),       # cold, but just tried: still backs off
+    (True, 20, False),       # warm: the daily backoff stands
+])
+def test_a_cold_cache_retries_sooner_than_a_warm_one(
+        cache, owner_index, monkeypatch, published, minutes_ago, refreshes):
+    import time
+
+    monkeypatch.setattr(owner_roll, "_ensure_index", _REAL_ENSURE)
+    meta = owner_roll._meta()
+    if not published:
+        meta.pop("revision", None)
+    owner_roll._write_meta({**meta, "checked_at": time.time() - minutes_ago * 60})
+    asked = []
+    monkeypatch.setattr(owner_roll.roll, "_remote_revision", lambda: asked.append(1))
+    owner_roll._ensure_index()
+    assert bool(asked) is refreshes
