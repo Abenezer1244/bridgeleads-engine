@@ -150,9 +150,11 @@ def _no_snohomish_roll_download(monkeypatch):
     address". A test of the roll itself re-patches `_ensure_index` (the later patch
     wins).
     """
-    from src.scrapers.enrichment import snohomish_assessor_roll
+    from src.scrapers.enrichment import snohomish_assessor_roll, snohomish_owner_roll
 
     monkeypatch.setattr(snohomish_assessor_roll, "_ensure_index", lambda: None)
+    # The owner index downloads the same export on its own schedule: same contract.
+    monkeypatch.setattr(snohomish_owner_roll, "_ensure_index", lambda: None)
     yield
 
 

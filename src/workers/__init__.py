@@ -56,6 +56,8 @@ app = Celery(
         "src.workers.pierce_cv_owner_recovery",
         # Late delivery of held code violations a sweep completed: a BEAT task, same trap.
         "src.workers.cv_late_delivery",
+        # Snohomish shadow owner evidence: queued by tasks.py after each Snohomish run.
+        "src.workers.snohomish_owner_evidence",
         # Contact-lookup action worker (Phase 1b-2): lookup_contacts is published by
         # the confirm endpoint and re-published by the action reconciler. Same trap.
         "src.workers.contact_lookup_action",

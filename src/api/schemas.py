@@ -19,6 +19,18 @@ from src.config.constants import (
     NotificationType,
 )
 
+# enrichment_data keys that are internal bookkeeping, never part of a customer response.
+# owner_evidence: Snohomish shadow owner-of-record evidence (src/workers/
+# snohomish_owner_evidence.py), measured before strict qualification is switched on.
+INTERNAL_ENRICHMENT_KEYS = frozenset({"owner_evidence"})
+
+
+def _public_enrichment(value: Any) -> Any:
+    """``value`` without internal keys (a new dict; anything else unchanged)."""
+    if isinstance(value, dict) and INTERNAL_ENRICHMENT_KEYS & value.keys():
+        return {k: v for k, v in value.items() if k not in INTERNAL_ENRICHMENT_KEYS}
+    return value
+
 # ─── Auth ─────────────────────────────────────────────────────────────────────
 
 def _validate_password_rules(v: str) -> str:
@@ -1488,6 +1500,11 @@ class BatchLeadRow(BaseModel):
             "(tax, code violation, NTS auction) replaced by that group's source row's own."
         ),
     )
+
+    @field_validator("enrichment_data", mode="before")
+    @classmethod
+    def _strip_internal_enrichment(cls, v: Any) -> Any:
+        return _public_enrichment(v)
     delinquent_amount: float | None = None
     delinquent_bill_year: int | None = None
     auction_date: date | None = None
@@ -2119,6 +2136,12 @@ class ResultRow(BaseModel):
     property_address: str | None
     mailing_address: str | None
     enrichment_data: dict[str, Any] | None
+
+    @field_validator("enrichment_data", mode="before")
+    @classmethod
+    def _strip_internal_enrichment(cls, v: Any) -> Any:
+        return _public_enrichment(v)
+
     # Sprint 4: skip trace fields (populated asynchronously via the
     # dispatcher + Tracerfy webhook ingest path)
     phone: str | None = None
