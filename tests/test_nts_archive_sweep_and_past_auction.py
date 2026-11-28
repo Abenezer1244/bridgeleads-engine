@@ -240,9 +240,10 @@ def test_auction_columns_are_appended_not_inserted():
     """Column order is a compatibility contract for anyone consuming these CSVs."""
     from src.utils.lead_export import OVERLAP_LEAD_COLUMNS
 
-    assert OVERLAP_LEAD_COLUMNS[-5:] == [
+    assert OVERLAP_LEAD_COLUMNS[-6:] == [
         "auction_date", "days_to_auction", "default_amount", "default_amount_type",
         "foreclosure_minimum_bid",   # appended after (2026-11-17)
+        "auction_status",            # appended after (2026-11-28)
     ]
 
 
@@ -293,6 +294,28 @@ def test_upcoming_sale_still_counts_down_positively():
         {"auction_date": today + timedelta(days=14)}, today, auction_today=today
     )
     assert sig["days_to_auction"] == 14
+
+
+@pytest.mark.parametrize("days, status", [
+    (None, ""), (14, "Upcoming"), (1, "Upcoming"), (0, "Today"), (-1, "Passed"), (-85, "Passed"),
+])
+def test_auction_status_names_the_sale_state(days, status):
+    """Owner decision 2026-11-28: a lead whose sale already ran is delivered and flagged."""
+    from src.utils.lead_export import auction_status
+
+    assert auction_status(days) == status
+
+
+def test_a_past_sale_lead_is_flagged_in_the_csv_row():
+    from src.utils.lead_export import build_lead_export_row
+
+    today = date(2026, 11, 28)
+    past = build_lead_export_row({"auction_date": date(2026, 9, 4)}, today=today, auction_today=today)
+    ahead = build_lead_export_row({"auction_date": date(2026, 12, 5)}, today=today, auction_today=today)
+    none = build_lead_export_row({}, today=today, auction_today=today)
+    assert (past["auction_status"], past["days_to_auction"]) == ("Passed", "-85")
+    assert ahead["auction_status"] == "Upcoming"
+    assert none["auction_status"] == ""
 
 
 # ── 4. Fixes from the Codex review of this change ────────────────────────────────
