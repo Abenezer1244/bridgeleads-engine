@@ -19,7 +19,7 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
-## 2026-11-28 — Snohomish seven-type audit + Phase 1 reliability fixes (local, not pushed)
+## 2026-11-28 — Snohomish seven-type audit + Phase 1 reliability fixes (PR #685)
 
 **Built (branch `feat/snohomish-wa-seven-record-types-reliability`, not pushed):** plan and baseline in
 `tasks/snohomish-wa-seven.md`.
@@ -45,6 +45,67 @@ app roles are RLS-scoped and see 0 rows. The Tribune published the 2026-09-23 is
 twice, so that missed issue lost 0 notices.
 
 **Pending:** owner decisions O1-O3 and O5 in the plan; re-chain 176 at merge; push/PR on approval.
+
+---
+
+## 2026-11-28 — Pierce parcel pass: no silent early stop; live verification of all 5 Pierce types
+
+**Built:** `_fetch_parcels_from_detail` (ARMS) no longer `break`s on navigation failures. Opening a
+detail view or returning to the results raises TransientScrapeError; Next uses the confirmed
+`_go_to_next_page`; a page without detail links is skipped and a coverage check after the loop raises
+if any pending row was never reached; the pass stops once every pending row was looked up.
+The old pass could also loop until the 30-minute limit when Next did not advance (found while running
+the new tests against the old code). Two weak tests tightened (real feature in the CV recovery test;
+the final-poll test now asserts which check saw page 1).
+
+**Caught & fixed:** Codex NO-GO x2 (High: raise on a page with nothing pending; Medium: no successful
+two-page test), then GO.
+
+**Live verification (local, non-persisting, counts only):** probate 10/01-11/20 = 70 records over
+3 pages, 68 parcels (21 with a leading zero), 66 property / 65 mailing; probate 11/10-11/20 = 17/17
+parcels; pre_foreclosure 11/16-11/20 = 14 records, 14 parcels, 13 addresses; Tacoma code violations
+10/28-11/27 = 29 cases, 29 parcels and addresses (owner/mailing come from the later ATIP step);
+trustee_sale after a live Tacoma Daily Index crawl = 14 candidates, 12 stored, 12 leads with parcel
+and address. The one dropped notice (26-18955) prints no sale date in the source ("will on sell"), so
+dropping it is correct; the crawler's "parser gap" wording is wrong for that case.
+
+**Facts learned:** ARMS (Aumentum Recorder, Harris) terms, read first-hand 2026-11-28: no "high
+volume, automated, electronic processes", no data mining, "not ... compiled or linked for commercial
+usage". County code-enforcement case search covers unincorporated Pierce only.
+
+---
+
+## 2026-11-27 — Pierce seven-type audit + two scraper reliability fixes (Phase 1, unpushed)
+
+**Built (branch `feat/pierce-wa-seven-record-types-reliability`, not committed/pushed):**
+- ARMS parcel pass: `_return_to_first_page` replaces a swallowed First-page click. A reset not
+  confirmed by the page dropdown now raises TransientScrapeError (job retried) instead of starting
+  the parcel pass on the last page and delivering earlier pages' rows without parcels.
+- Tacoma code violations: exhausted transient page failures raise TransientScrapeError (job retried)
+  instead of a permanent RuntimeError; ArcGIS 200 bodies with a 4xx `error.code` (not 429) are
+  permanent; backoff uses asyncio.sleep and the request runs in `asyncio.to_thread`.
+- Tests: `tests/test_pierce_arms_parcel_pass.py` (real Chromium), `tests/test_pierce_cv_retry.py`.
+  296 Pierce/qualification/scraper tests pass on a dedicated test DB; ruff clean.
+
+**Tried / Decided:** read-only prod baseline (counts only) in `tasks/pierce-wa-seven.md`. The brief's
+"historical problems" were mostly already fixed: done+NULL `records_found` runs all predate migration
+099 (2026-09-20), guarded by #598; Probate "stuck connecting" = #217 + #273. Tacoma `parcelnumber` is
+`esriFieldTypeString` (live metadata), so leading zeros are safe; no change.
+
+**Caught & fixed:** Codex NO-GO round 1: High (invalid-query error bodies promoted to job retries),
+Medium (sync request on the event loop), Low (reset landing in the final poll). Round 2: GO.
+
+**Failed / Blocked:** owner/counsel decisions needed before any new Pierce type: ARMS terms ban
+commercial/automated use (P0-4); LINX terms ban redistribution; tax_delinquent has no lawful balance
+source; death_certificate has no lawful recent source; strict qualification for non-CV types changes
+billing; ATIP reCAPTCHA solving conflicts with the no-CAPTCHA-bypass rule.
+
+**Pending / Handoff:** commit + PR on owner OK. Codex noted the parcel pass can still stop early on
+detail-entry / Back to Results / Next failures inside `_fetch_parcels_from_detail` (records still
+delivered, without parcels); not changed here. Two Low test gaps (recovery test uses an empty page).
+
+**Facts learned:** local test DBs must not use port 5432: `src/db/session.py` rewrites the sync URL
+`:5432/` -> `:6543/`. Use a container on another port.
 
 ---
 

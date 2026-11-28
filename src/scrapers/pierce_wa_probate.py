@@ -12,6 +12,7 @@ Approach:
 """
 
 import re
+from typing import NoReturn
 
 from bs4 import BeautifulSoup, Tag
 
@@ -43,6 +44,10 @@ _PAGE_RETRY_BACKOFF_MS: tuple[int, ...] = (5_000, 15_000)  # waits between attem
 # page — a double click would skip a full results page (silent partial scrape).
 _PAGE_ADVANCE_POLLS = 5
 _PAGE_ADVANCE_POLL_MS = 1_500
+_PAGE_INDEX_JS = """() => {
+    const sel = document.getElementById('cphNoMargin_cphNoMargin_OptionsBar1_ItemList');
+    return sel ? sel.selectedIndex : -1;
+}"""
 
 # Minimum <td> count for a row to be an ARMS results row. The live grid renders 39
 # cells per row; 9 is the number _map_row actually needs and is what the row filter
@@ -238,16 +243,7 @@ class PierceWAARMSScraper(BridgeScraper):
             # Report phase change so frontend shows "Looking up parcel IDs..."
             if self.on_progress:
                 self.on_progress(0, len(needs_parcel), len(all_records), "parcel_lookup", unit="parcel")
-            try:
-                # Go to first page
-                first_btn = self.page.locator("#OptionsBar1_imgFirst")
-                if await first_btn.count() > 0:
-                    await first_btn.click(timeout=5_000)
-                    await self.page.wait_for_load_state("load")
-                    await self.page.wait_for_timeout(1_000)
-            except Exception:
-                pass
-
+            await self._return_to_first_page(page_num)
             await self._fetch_parcels_from_detail(needs_parcel)
 
         parcels_found = sum(1 for r in all_records if r.parcel_id)
@@ -373,6 +369,43 @@ class PierceWAARMSScraper(BridgeScraper):
         self._page_total = page_total
         _logger.info("Total pages: %d", page_total)
 
+    async def _page_index(self) -> int:
+        """The results dropdown's selectedIndex (0 = page 1), or -1 if it is absent."""
+        try:
+            return int(await self.page.evaluate(_PAGE_INDEX_JS))
+        except Exception:
+            return -1
+
+    async def _return_to_first_page(self, pages_walked: int) -> None:
+        """Put the results grid back on page 1 before the parcel pass.
+
+        The parcel pass walks forward from wherever the grid is. Starting on the last
+        page would skip every earlier page's parcels (and the address enrichment that
+        needs them) while the run still finished as a success, so a reset we cannot
+        confirm raises TransientScrapeError and the worker retries the run.
+        """
+        if pages_walked <= 1:
+            return  # never left page 1
+        last_exc: Exception | None = None
+        try:
+            await self.page.locator("#OptionsBar1_imgFirst").click(timeout=5_000)
+        except Exception as exc:
+            last_exc = exc  # ARMS can apply the postback after the click wait gave up
+        for _ in range(_PAGE_ADVANCE_POLLS):
+            if await self._page_index() == 0:
+                await self.page.wait_for_timeout(1_000)
+                return
+            await self.page.wait_for_timeout(_PAGE_ADVANCE_POLL_MS)
+        if await self._page_index() == 0:  # landed during the last wait
+            return
+        raise TransientScrapeError(
+            "pierce", "arms",
+            "could not return to results page 1 for the parcel pass "
+            "(prevented a silent partial parcel lookup)",
+            record_type=self._record_type,
+            context=last_exc,
+        ) from last_exc
+
     async def _go_to_next_page(self) -> bool:
         """Advance to the next results page.
 
@@ -397,16 +430,7 @@ class PierceWAARMSScraper(BridgeScraper):
             _logger.info("No next button — last page")
             return False
 
-        _idx_js = """() => {
-            const sel = document.getElementById('cphNoMargin_cphNoMargin_OptionsBar1_ItemList');
-            return sel ? sel.selectedIndex : -1;
-        }"""
-
-        async def _page_index() -> int:
-            try:
-                return int(await page.evaluate(_idx_js))
-            except Exception:
-                return -1
+        _page_index = self._page_index
 
         start_idx = await _page_index()
         opts_len = await page.evaluate("""() => {
@@ -499,6 +523,8 @@ class PierceWAARMSScraper(BridgeScraper):
             return
 
         found = 0
+        option_failures = 0
+        attempted: set[str] = set()
         page_num = 0
 
         while True:
@@ -513,95 +539,106 @@ class PierceWAARMSScraper(BridgeScraper):
                 return null;
             }""")
 
-            if not first_inst:
-                break
-
-            try:
-                await page.locator(f"td.fauxDetailLink:has-text('{first_inst}')").first.click(timeout=5_000)
-                await page.wait_for_load_state("load")
-                await page.wait_for_timeout(500)
-            except Exception:
-                break
-
-            # Get instrument dropdown options
-            inst_select = page.locator("#cphNoMargin_OptionsBar1_ItemList")
-            options = await inst_select.evaluate(
-                """el => Array.from(el.options).map(o => ({v: o.value, t: o.text.trim()}))"""
-            )
-
-            for opt in options:
+            # A page without a detail link cannot be read here; it is skipped, and the
+            # coverage check after the loop fails the run if it held a pending row.
+            # Any other navigation failure raises: leaving the pass early would deliver
+            # the remaining rows without parcels while the run still reports DONE.
+            if first_inst:
                 try:
-                    await inst_select.select_option(value=opt["v"], timeout=3_000)
+                    await page.locator(f"td.fauxDetailLink:has-text('{first_inst}')").first.click(timeout=5_000)
                     await page.wait_for_load_state("load")
-                    await page.wait_for_timeout(200)
+                    await page.wait_for_timeout(500)
+                except Exception as exc:
+                    self._parcel_pass_failed(page_num, "could not open the detail view", exc)
 
-                    # Click Legal Description tab
-                    await page.locator("span:has-text('Legal Description')").first.click(timeout=3_000)
-                    await page.wait_for_timeout(200)
+                # Get instrument dropdown options
+                inst_select = page.locator("#cphNoMargin_OptionsBar1_ItemList")
+                options = await inst_select.evaluate(
+                    """el => Array.from(el.options).map(o => ({v: o.value, t: o.text.trim()}))"""
+                )
 
-                    # Extract "Parcel Id:" from the tab content.
-                    # ARMS updated the Legal Description tab in 2026: the
-                    # "Parcel Id:" label is now a <th>, not a <td>, and the
-                    # value lives in the next sibling element (can be td or
-                    # th). Use nextElementSibling and query both tag types.
-                    parcel_id = await page.evaluate(r"""() => {
-                        const labels = document.querySelectorAll('td, th, span');
-                        for (const el of labels) {
-                            const t = el.textContent.trim();
-                            if (!/^Parcel\s*Id:?$/i.test(t)) continue;
-                            // Try next sibling first
-                            let val = '';
-                            if (el.nextElementSibling) {
-                                val = el.nextElementSibling.textContent.trim();
+                for opt in options:
+                    attempted.add(opt["t"])
+                    try:
+                        await inst_select.select_option(value=opt["v"], timeout=3_000)
+                        await page.wait_for_load_state("load")
+                        await page.wait_for_timeout(200)
+
+                        # Click Legal Description tab
+                        await page.locator("span:has-text('Legal Description')").first.click(timeout=3_000)
+                        await page.wait_for_timeout(200)
+
+                        # Extract "Parcel Id:" from the tab content.
+                        # ARMS updated the Legal Description tab in 2026: the
+                        # "Parcel Id:" label is now a <th>, not a <td>, and the
+                        # value lives in the next sibling element (can be td or
+                        # th). Use nextElementSibling and query both tag types.
+                        parcel_id = await page.evaluate(r"""() => {
+                            const labels = document.querySelectorAll('td, th, span');
+                            for (const el of labels) {
+                                const t = el.textContent.trim();
+                                if (!/^Parcel\s*Id:?$/i.test(t)) continue;
+                                // Try next sibling first
+                                let val = '';
+                                if (el.nextElementSibling) {
+                                    val = el.nextElementSibling.textContent.trim();
+                                }
+                                // Fallback: parent's next cell
+                                if ((!val || val.length < 6) && el.parentElement && el.parentElement.nextElementSibling) {
+                                    val = el.parentElement.nextElementSibling.textContent.trim();
+                                }
+                                if (val && /^\d{6,}$/.test(val)) return val;
                             }
-                            // Fallback: parent's next cell
-                            if ((!val || val.length < 6) && el.parentElement && el.parentElement.nextElementSibling) {
-                                val = el.parentElement.nextElementSibling.textContent.trim();
-                            }
-                            if (val && /^\d{6,}$/.test(val)) return val;
-                        }
-                        return null;
-                    }""")
+                            return null;
+                        }""")
 
-                    if parcel_id and parcel_id.strip():
-                        target = inst_map.get(opt["t"])
-                        if target and not target.parcel_id:
-                            target.parcel_id = parcel_id.strip()
-                            found += 1
-                            if found <= 3 or found % 10 == 0:
-                                _logger.info("  %s → parcel %s", opt["t"], target.parcel_id)
-                            if self.on_progress:
-                                self.on_progress(found, len(inst_map), None, "parcel_lookup", unit="parcel")
+                        if parcel_id and parcel_id.strip():
+                            target = inst_map.get(opt["t"])
+                            if target and not target.parcel_id:
+                                target.parcel_id = parcel_id.strip()
+                                found += 1
+                                if found <= 3 or found % 10 == 0:
+                                    _logger.info("  %s → parcel %s", opt["t"], target.parcel_id)
+                                if self.on_progress:
+                                    self.on_progress(found, len(inst_map), None, "parcel_lookup", unit="parcel")
 
-                except Exception:
-                    pass
+                    except Exception:
+                        option_failures += 1  # this row stays without a parcel
 
-            # Back to results
-            try:
-                await page.locator("a:has-text('Back to Results')").first.click(timeout=5_000)
-                await page.wait_for_load_state("load")
-                await page.wait_for_timeout(1_000)
-            except Exception:
-                break
+                # Back to results
+                try:
+                    await page.locator("a:has-text('Back to Results')").first.click(timeout=5_000)
+                    await page.wait_for_load_state("load")
+                    await page.wait_for_timeout(1_000)
+                except Exception as exc:
+                    self._parcel_pass_failed(page_num, "could not return to the results", exc)
 
-            # Check if last page
-            is_last = await page.evaluate("""() => {
-                const sel = document.getElementById('cphNoMargin_cphNoMargin_OptionsBar1_ItemList');
-                if (!sel) return true;
-                return sel.selectedIndex >= sel.options.length - 1;
-            }""")
-            if is_last:
-                break
+            if inst_map.keys() <= attempted:
+                break  # every pending row was looked up; later pages need nothing
 
-            # Next results page
-            try:
-                await page.locator("#OptionsBar1_imgNext").click(timeout=5_000)
-                await page.wait_for_load_state("load")
-                await page.wait_for_timeout(1_000)
-            except Exception:
+            # Same confirmed advance as the main pass: False only on the real last page,
+            # TransientScrapeError when more pages remain but the page did not move.
+            if not await self._go_to_next_page():
                 break
 
         _logger.info("  Detail pages: %d parcel IDs found across %d pages", found, page_num)
+        unreached = len(inst_map.keys() - attempted)
+        if unreached:
+            self._parcel_pass_failed(page_num, f"{unreached} pending row(s) never reached")
+        if option_failures:
+            _logger.warning("  Detail pages: %d instrument(s) could not be read; those rows "
+                            "have no parcel", option_failures)
+
+    def _parcel_pass_failed(self, page_num: int, what: str,
+                            exc: Exception | None = None) -> NoReturn:
+        raise TransientScrapeError(
+            "pierce", "arms",
+            f"parcel pass: {what} on results page {page_num} "
+            "(prevented a silent partial parcel lookup)",
+            record_type=self._record_type,
+            page=page_num,
+            context=exc,
+        ) from exc
 
     @staticmethod
     def _own_rows(table: Tag) -> list[Tag]:
