@@ -144,3 +144,121 @@ tax_delinquent 1,679 / 7 / 1,672 / billed 164 (billed totals include the pre-col
 - Playwright UI QA: nothing UI-facing changes in Phase 1.
 - Odyssey Subscription User Agreement PDF, Everett eTRAKiT terms, Mukilteo/Arlington/Monroe.
 - Per-type Codex reviews for the four blocked types review blocker evidence only.
+
+## Phase 2 (owner 2026-11-28: "do all that left 1 by 1 with codex in the loop for snohomish")
+
+Order: O1+O3 (strict qualification with an Assessor-verified owner), O2 (event-aware dedup), O5 (Tribune terms),
+O6 (bounded live production runs, account confirmed first). Each on its own branch off main, never onto #685.
+
+### O1/O3 measurements (2026-11-28, read-only, counts only)
+
+- Structural checks on the 232 fresh (billed) Snohomish rows: 1 fails (a tax mailing that does not look like a
+  street); parcels, owners, property addresses, TS numbers, auction dates, tax amounts and years all present.
+- Owner check, lead party vs Assessor Roll `Owner` role (revision 2026-11-27, token containment, no names output):
+  - stored NTS rows: pre_foreclosure 52/90 strong, trustee_sale 24/50 strong; every mismatch is a sale that has
+    already happened, and every parcel's roll situs house number equals the lead's (no wrong parcels). So the
+    mismatches are owner changes at or after the sale.
+  - upcoming sales in the live cache (delivery time): 25/30 strong, 2 two-token, 1 one-token, 2 none.
+  - tax (fresh 164): 148 strong vs Owner (160 strong vs Taxpayer), 6 two-token, 4 one-token, 6 none.
+- Licensing: the zip's own terms cite RCW 42.56.070(8) (no commercial use of lists of individuals), the same
+  clause already accepted for the taxpayer block. Reading `Owner` rows widens that; owner approved "do all".
+
+### O1/O3 design (draft, for Codex)
+
+- New policy `snohomish_v1`, stamped at insert (tasks.py) on Snohomish pre_foreclosure, trustee_sale and
+  tax_delinquent rows. Unstamped history keeps today's rule; nothing re-billed or re-delivered.
+- Enrichment: the roll index also stores `Owner` PartyNames per parcel. The Snohomish mailing step writes
+  `owner_source='snohomish_assessor_roll'`, `owner_pin=<14-digit parcel>`, `owner_match` in
+  {verified, partial, mismatch, absent, unavailable}. The lead's party_name stays the source party (grantor /
+  taxpayer); the Assessor owner names are not added to the lead.
+- Qualified = 14-digit parcel; party_name usable; owner_match = verified for this parcel; property address and
+  mailing usable; event id (NTS: ts_number; tax: account_number + delinquent_amount > 0 + bill_year).
+- States: unavailable -> enrichment_pending; partial/mismatch -> needs_review; absent -> not_qualified.
+  Held rows are not billed (existing hold machinery, generalized from code_violation to a policy registry).
+- Phases (5 files or fewer each): 2a roll owner index + owner_match enrichment; 2b policy registry in
+  lead_qualification + stamp + hold; 2c API/results/export readers that assume the CV policy.
+
+### O5 Tribune terms (researched 2026-11-28)
+
+- snoho.com has no terms-of-use page; the only rights text found is the "Content Copyright 2026 Snohomish County
+  Tribune" footer. Homepage meta robots: "noindex, follow".
+- snoho.com/robots.txt: `User-agent: *` `Allow: /` with `Content-Signal: search=yes,ai-train=no,use=reference`;
+  named AI-training crawlers are disallowed. BridgeLeads reads notices for lead data, not AI training.
+- The PDF host (pacificpublishingcompany.media.clients.ellingtoncms.com) has no robots.txt (HTTP 404).
+- The wapublicnotices.com terms ("may not ... exploit for any commercial purposes") cover that aggregator only;
+  BridgeLeads never uses it (prior audit, unchanged).
+- Notices are statutory publications (RCW 61.24.040); BridgeLeads extracts their facts, not the articles.
+- Result: no explicit publisher restriction found. No code change. Whether to clear it is a counsel/owner call.
+
+### Codex design review of O1/O3 (2026-11-28): reconciliation, all adopted
+
+- High: a second policy name alone bypasses the gate (`is_subject`/SQL twin, holds, frozen reasons, readers are
+  CV-only). -> policy dispatch in both twins, sibling-hold precedence, reader compatibility (phase 2c).
+- High: owner verification must run per row independently of mailing (inline enrichment only visits rows missing
+  an address; recovery only rows missing mailing); version the roll cache so a taxpayer-only index cannot pose as
+  owner-capable. -> phase 2a.
+- High: held Snohomish rows would stay frozen; release needs owner retry + policy-aware late delivery (claims,
+  privacy, quota, charge atomically). -> phase 2d, or accept "delivered on a later run" after claim-transfer check.
+- High: insert-only stamping misses rows from a resumed attempt. -> stamp/repair per run before delivery (2b).
+- Medium: token containment is evidence, not verification. -> full normalized name match against one parsed
+  Owner entry, person/entity type agreement; aliases, initials, joint ambiguity -> review.
+- Rollout: shadow evidence first (no billing effect), measure yield, then policy behind a disabled switch, then a
+  bounded cohort. Raw roll names never enter lead payloads (privacy erase scans subjects).
+
+### Revised Phase 2 order
+
+- 2a SHADOW: versioned roll index with Owner entries; per-row `owner_evidence` {source, revision, pin, match}
+  (no names) written for Snohomish NTS + tax rows after enrichment; no effect on holds or billing. Measure.
+- 2b policy registry + `snohomish_v1` evaluator (both twins) + per-run stamp/repair, behind a switch, default OFF.
+- 2c readers (jobs, schemas, run_breakdown, results_category, qualification_quality) policy-aware.
+- 2d owner retry + late release for held Snohomish rows.
+- then O2, O6.
+
+### 2a built (2026-11-28, branch `feat/snohomish-phase2-owner-evidence`, uncommitted)
+
+- First cut (v2 mailing index with an Owner table) was REJECTED by Codex R1 and reverted; see below.
+- `src/utils/owner_name_match.py`: strict matcher (full significant-token match on one parsed person or entity,
+  same kind; shared surname / initials / person-vs-trust -> review).
+- `src/workers/snohomish_owner_evidence.py` + hook in `tasks.py` before the hold step: per-row
+  `enrichment_data.owner_evidence` {source, revision, pin, match, checked_at}, no names; best-effort, logged only.
+- Expected yield with the strict matcher (prod rows + live cache, 2026-11-28 roll, counts only): upcoming sales
+  25 verified / 3 review / 2 mismatch of 30; fresh tax 143 / 16 / 5 of 164; stored past-sale NTS rows lower
+  (owner changes after the sale).
+
+### Codex 2a review R1 (2026-11-28): NO-GO, 4 High, all adopted
+
+- High, customer exposure: job results and batch leads serialize the whole `enrichment_data`. -> internal keys
+  (`owner_evidence`) stripped in `ResultRow` and `BatchLeadRow` (`src/api/schemas.py` INTERNAL_ENRICHMENT_KEYS).
+- High, mailing availability on rollout (versioned mailing index ignored healthy v1 files). -> mailing module left
+  untouched; owner index is a separate module and file (`snohomish_owner_roll.py`) with its own manifest, backoff
+  and canary (owner coverage of TAXPAYER parcels >= 0.95), so it can only ever make owner evidence unavailable.
+- High, false VERIFIED: conflicting middle initials and JR/SR now block it; surname is inherited only across
+  "&"/"AND", never across ",", ";" or "/"; entities must match in word order. Regression tests added.
+- High, privacy: the owner index stores keyed HMACs of name tokens only (key from SECRET_KEY, fingerprint stored;
+  a rotated key reads as unavailable), files 0600, superseded revisions deleted. No names stored or logged.
+- Medium: one `UPDATE ... FROM jsonb_to_recordset` statement; guarded by id, job, user_id, parcel AND party;
+  non-object payloads left alone; the step is its own Celery task (`record_owner_evidence_task`) under the job
+  owner's RLS session, off the delivery path. Found while testing: the writer relied on RLS alone (the test role
+  bypasses RLS and the other-tenant test wrote); added the mandatory `user_id` filter to read and write.
+
+## Phase 1 deployed (2026-11-28)
+
+- #685 merged 20:55:39 UTC as d33f394b (after resolving a BUILD_JOURNAL conflict with #684 by merging main).
+- Railway api, worker, beat: SUCCESS on d33f394b. Prod alembic head 176. Snohomish connectors: the 3 live ones
+  active + healthy; both dead probate rows gone. First D3 crawl in production: the next daily Tribune crawl.
+
+### Codex 2a reviews R2-R4 (2026-11-28)
+
+- R2 NO-GO: (High) comma-detached JR, overlapping-but-conflicting initials, entity single letters -> fixed;
+  (High) raw archive/SQLite permissions + abandoned staging -> private 0700 dir, files created 0600, sweep;
+  (Medium) refresh races, prune order, fingerprint on the lookup connection -> fixed; (Medium) hook before DONE ->
+  queued only after finalize returns DONE, import guarded, apply_async(retry=False).
+- R3 NO-GO: (High) O_EXCL stale-lock race -> fcntl.flock / msvcrt OS lock, lock file never deleted; (Medium) prune
+  after failed manifest publish -> pruning gated on a published manifest; lookup retries once on the current
+  manifest. Windows ACLs: dev-only gap, production is Linux.
+- R4: no High. Mediums fixed: the whole lookup (fingerprint, revision, rows) is retried, partial results dropped;
+  the staging sweep runs only under the build lock. Low not done: a child-process-death lock test.
+- Measurement caveat (Codex): a trust written with a middle initial on one side only ("SMITH JOHN A TRUST" vs
+  "SMITH JOHN TRUST") reads `review`; kept conservative, count these before reading the verified rate.
+- Tests: 200 passed (2a, matcher, workers, jobs, batch leads, finalize, mailing roll); full-suite noise checked
+  against clean main (same 243 ids: branch 336 passed, main 2 flaky failures).
