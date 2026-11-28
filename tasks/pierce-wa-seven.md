@@ -78,3 +78,9 @@ Phase 1 shipped in #684 (live 2026-11-28), including the parcel-pass early-stop 
 #686 (live 2026-11-28): past sales no longer attach to later filings; 8 rows repaired.
 Live QA: all five Pierce types run locally; one in-app probate run on the deployed code.
 Owner decisions 1-6 still open.
+
+## Update (2026-11-28, later)
+
+- Past-sale leads flagged, not held: #689 (CSV Auction Status) + FE #336 live; FE #337 (phone wrap) open.
+- Code violations beyond Tacoma: unincorporated county (PALS) blocked by its RCW 42.56.070(8) terms,
+  needs counsel or a county-provided property-only export; no city publishes code-case data.

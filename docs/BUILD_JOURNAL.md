@@ -48,6 +48,31 @@ twice, so that missed issue lost 0 notices.
 
 ---
 
+## 2026-11-28 — Past-sale leads flagged, not held (#689, FE #336/#337); Pierce code-enforcement sources researched
+
+**Built / Shipped:** owner decision: a lead whose matched trustee sale already ran stays delivered and is
+flagged. #689 (live edb22634): derived export column `auction_status` = Upcoming / Today / Passed (blank
+without an auction date), appended LAST in every layout (legacy, lean pre_foreclosure/trustee_sale, crm_v1
+"Auction Status" after Foreclosure Minimum Bid, segment and batch files; JSON/XLSX share it). FE #336
+(live 209ffbf): the auction chip reads "Sale passed · N days ago" on an amber tint with body text colour
+(about 14.9:1 light, 7.0:1 dark). FE #337 (open): phone lead cards keep the amount and auction date whole.
+**Cleanup:** the QA scraper "QA Pierce probate 1128" was deleted (soft delete: run history kept).
+**Pierce code violations beyond Tacoma (researched, not built):** unincorporated Pierce County's PALS portal
+has an undocumented public JSON API (cases by map box; case #, parcel, address, type, status, dates, plus
+participant name and description). Its Terms of Use modal cites RCW 42.56.070(8) and makes the user
+represent that no list of individuals will be used for commercial purposes ("contacting ... the
+individuals identified on the list"). Verdict (Claude + Codex): blocked by terms, needs counsel. The path
+worth pursuing is a county-provided, property-only export (no participant names or free text) with the
+intended investor use disclosed and confirmed in writing. Cities checked (Lakewood, Puyallup, University
+Place, Bonney Lake, Gig Harbor, Sumner, Fife, Edgewood, DuPont, Fircrest, Steilacoom, Orting, Milton): no
+public code-case data, only complaint forms, 311 apps or permit portals; Puyallup and Sumner unverified
+(Puyallup blocks automated clients; Sumner's EnerGov code module unconfirmed).
+**Caught & fixed:** Codex reviews: #689 GO (JSON/XLSX side effect intended), FE #336 GO, FE #337 GO.
+**Facts learned:** the frontend repo does not allow GitHub auto-merge; merge after checks. The scraper
+delete control is an icon that only appears on hover (title, no aria-label).
+
+---
+
 ## 2026-11-28 — Past trustee sales no longer attach to later filings (#686); 8 rows repaired; Pierce live QA
 
 **Built / Shipped:** #684 merged 19:57Z (deployed 7fb47352). #686 merged 20:52Z (deployed c129f695):
