@@ -344,3 +344,27 @@ release (2d). To be decided with Codex before any 2b code.
   policy; verify held rows stay out of billing, export and paid trace.
 - Deferred to 2c: schemas reason vocabulary (owner_pending, owner_not_on_record), jobs _shown_reasons by row policy,
   run_breakdown vs results_category agreement, Snohomish-scoped quality monitoring; 2d: release.
+
+## 2b-ii: switch, run-path prep and hold (2026-11-30, branch feat/snohomish-2b-policy, committed locally)
+- [x] `SNOHOMISH_STRICT_QUALIFICATION` (default false; settings + .env.example). Insert stamps snohomish_v1 + record type
+  for Snohomish pre_foreclosure / trustee_sale / tax_delinquent while it is on.
+- [x] `prepare_run` (snohomish_owner_evidence): a run is under the policy if the switch is on OR any row is already
+  stamped (all-or-nothing); stamps every row, raises on a row that cannot carry the policy, clears a legacy
+  no_address hold, writes evidence from the PUBLISHED index only. Runs BEFORE the survivor re-election and the claim
+  transfer, fenced on the attempt (finalize_exit under the job-row lock, held through commit). A failure on a run
+  under the policy fails the attempt unbilled (7th attempt-pinned fail path); fails closed if the stamp check errors.
+- [x] Hold: mark_not_qualified_rows for the run (no separate no_address hold); siblings under either policy.
+- [x] Survivor election ranks qualified snohomish_v1 rows first (dedup.sort_key_for); group columns gained tax fields.
+- [x] Post-DONE shadow backfill never rewrites a snohomish_v1 row and is not queued for a strict run.
+- [x] shown_condition: no already-delivered exemption for snohomish_v1 copies; run breakdown counts an unqualified
+  strict copy as not_qualified. Legacy no-address late delivery excludes snohomish_v1 (its release is 2d).
+- [x] Owner roll catches re-raise Celery time limits.
+- Tests: tests/test_snohomish_strict_run.py (15, real run_scrape_job end to end incl. CSV bytes, index failure,
+  mixed retries, unstampable rows, backfill skip, copy display/count, election, legacy holds, fence order).
+  Regression set 1001 passed; ruff clean.
+- Codex: r1 NO-GO (4 High: post-DONE evidence overwrite, already-delivered copy exposure, mixed-attempt stamping,
+  election before evidence; 4 Medium), r2 NO-GO (attempt fence raised to High; legacy no_address hold on retry),
+  r3 NO-GO (Medium: terminal cleanup on the fence exit), r4 GO. Accepted Low: the job-row lock spans the published
+  lookup (2 s cooperative budget); a missed heartbeat retries next tick, far below the watchdog threshold.
+- Switch stays OFF in production until 2c (readers: reason vocabulary, jobs shown reasons by row policy, quality
+  monitoring) and 2d (owner retry + policy-aware late release).

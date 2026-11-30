@@ -388,7 +388,7 @@ def _snohomish_checks_sql(alias: str) -> str:
     account = f"({ed}->>'account_number')"
     event_ok = (
         f"(({rt} IN ({nts_types}) AND {ts_ok} AND {alias}.auction_date IS NOT NULL) OR "
-        f"({rt} = '{SNOHOMISH_TAX_TYPE}' AND {amount} <> 'NaN'::numeric AND {amount} > 0 "
+        f"({rt} = '{SNOHOMISH_TAX_TYPE}' AND {amount} <> CAST('NaN' AS numeric) AND {amount} > 0 "
         f"AND {alias}.delinquent_bill_year IS NOT NULL "
         f"AND json_typeof({ed}->'account_number') = 'string' AND {_usable_sql(account)}))"
     )
