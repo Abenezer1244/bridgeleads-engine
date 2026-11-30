@@ -164,7 +164,7 @@ def _watchdog_stuck_jobs_impl() -> None:
     taken from the SELECT can only land on a row that has not changed since. See
     that helper for what the guard covers and the cancel-resurrection bug it closes.
     """
-    from sqlalchemy import and_, func, or_, select
+    from sqlalchemy import and_, or_, select
 
     from src.db.models import Job
     from src.db.session import system_sync_session
@@ -232,10 +232,14 @@ def _watchdog_stuck_jobs_impl() -> None:
                         Job.status == "pending",
                         Job.retry_count > 0,
                         Job.started_at.is_(None),
-                        Job.created_at < stuck_cutoff,
-                        # A transient retry still inside its backoff is not stranded
-                        # (Codex): its own countdown task delivers it.
-                        or_(Job.next_retry_at.is_(None), Job.next_retry_at <= func.now()),
+                        or_(
+                            and_(Job.next_retry_at.is_(None), Job.created_at < stuck_cutoff),
+                            # A backed-off retry is stranded once its due time is well
+                            # past: its countdown delivery was lost (the claim now
+                            # refuses early ones). Keyed on the due time, not on
+                            # created_at, so a young job is not left pending for an hour.
+                            Job.next_retry_at < queued_cutoff,
+                        ),
                     ),
                     # Orphaned fresh pending (enqueue-before-commit race): a job
                     # whose Celery message was consumed before its row committed
