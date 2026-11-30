@@ -1239,8 +1239,12 @@ def _note_undated_drop(summary: dict, parsed: dict, source: str) -> bool:
     if not parsed.get("ts_number") or _to_date(parsed.get("auction_date")):
         return False
     summary["dropped_undated"] = summary.get("dropped_undated", 0) + 1
+    # Two causes look the same here: a date the parser cannot read (a parser gap) and a
+    # notice that prints none (Tacoma 26-18955, 2026-11-28: "will on sell at public
+    # auction"). Only the notice text tells them apart, so the message names both.
     _logger.warning(
-        "NTS drop (%s): notice %s has no parseable auction date — parser gap, lead lost",
+        "NTS drop (%s): notice %s has no readable auction date (blank in the notice, or a "
+        "date format the parser cannot read); not stored",
         source, str(parsed.get("ts_number"))[:64],
     )
     return True
