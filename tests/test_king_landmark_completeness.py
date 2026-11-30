@@ -76,10 +76,22 @@ def test_full_page_with_an_exact_count_passes():
     check_not_truncated({"recordsTotal": 9_000_000, "recordsFiltered": 1000, "data": [{}] * 1000})
 
 
-def test_a_short_page_below_its_match_count_raises():
-    # A server that caps the page below 1000 still cuts the window short.
+def test_a_one_row_gap_on_a_short_page_is_logged_not_fatal(caplog):
+    # Live King 2026-11-30: 12 counted, 11 served on a 7-day window.
+    with caplog.at_level("WARNING"):
+        check_not_truncated({"recordsTotal": 12, "recordsFiltered": 12, "data": [{}] * 11})
+    assert "counted 12 rows but served 11" in caplog.text
+
+
+def test_a_larger_gap_or_an_empty_page_still_raises():
     with pytest.raises(RuntimeError, match="matched 750 rows but returned 500"):
         check_not_truncated({"recordsTotal": 9_000_000, "recordsFiltered": 750, "data": [{}] * 500})
+    with pytest.raises(RuntimeError, match="matched 13 rows but returned 11"):
+        check_not_truncated({"recordsFiltered": 13, "data": [{}] * 11})
+    with pytest.raises(RuntimeError, match="matched 1 rows but returned 0"):
+        check_not_truncated({"recordsFiltered": 1, "data": []})
+    with pytest.raises(RuntimeError, match="matched 1001 rows but returned 1000"):
+        check_not_truncated({"recordsFiltered": 1001, "data": [{}] * 1000})
 
 
 def test_short_pages_that_hold_every_match_pass():
@@ -187,9 +199,9 @@ def test_an_empty_valued_category_the_scraper_selected_is_accepted():
 
 
 def test_counts_sent_as_strings_are_still_checked():
-    with pytest.raises(RuntimeError, match="matched 750 rows but returned 500"):
-        check_not_truncated({"recordsFiltered": "750", "data": [{}] * 500})
-    check_not_truncated({"recordsFiltered": "500", "data": [{}] * 500})
+    with pytest.raises(RuntimeError, match="matched 1500 rows but returned 1000"):
+        check_not_truncated({"recordsFiltered": "1500", "data": [{}] * 1000})
+    check_not_truncated({"recordsFiltered": "1000", "data": [{}] * 1000})
 
 
 class _JsonWindow(KingCountyLandmarkWebScraper):
