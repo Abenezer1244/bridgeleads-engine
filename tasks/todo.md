@@ -1,3 +1,22 @@
+# Dedup scoped by record type (branch feat/dedup-by-record-type, off main a3bf9d83)
+
+Owner decision 2026-11-30: each record type is its own lead. Today delivered_records is UNIQUE(user_id, dedup_hash), so a property delivered as probate hides it from that user's later tax run. dedup_hash itself stays FROZEN (property_identity.legacy_strong_signature).
+
+Design (Codex consult 2026-11-30, reconciled):
+- delivered_records gets a NON-NULL `record_type` scope. Backfill from first_job -> scraper_configs (tenant-checked), else first_result -> job -> config; unresolved claims get the reserved scope `*` = legacy wildcard, blocking every type (keeps them from billing twice). No new `*` claim is ever written after cutover, so a NOT EXISTS legacy guard on both claim writers is race-free.
+- Rollout behind DEDUP_SCOPE_BY_RECORD_TYPE (default off). Off = today's behaviour exactly, with the old UNIQUE(user_id, dedup_hash) still in place. Old constraint dropped in a LATER migration, after old workers drain; then the owner flips the switch.
+- One job = one scraper config = one record type (Codex confirmed), so config.record_type is the scope.
+
+Phases (each <= 5 files, Codex review, owner OK before the next):
+- [x] P1 migration 177: nullable empty column only (IF NOT EXISTS, shape check), models.py, tests. Codex NO-GO on the first draft's backfill: an old worker's claim transfer can move a typed claim to another run, so any early type can go stale. Backfill moved to the cutover.
+- [ ] P2 claim scope helper + DEDUP_SCOPE_BY_RECORD_TYPE (default off) + .env.example; claim writers/readers: tasks.py insert/owned/provenance stamp, dedup.py settled/transfer/take-unheld/blocker, cv_late_delivery discovery+lock. Every writer sets record_type; a transfer rewrites scope atomically with first_job/first_result. Flag-off identical to today.
+- [ ] P3 enrichment reuse across types (else a tax lead of a property already traced as probate pays for a new skip trace): deterministic donor, keep subject/TTL/ATIP gates, never copy delinquent fields across types
+- [ ] P4 operator scripts (provenance backfill, stranded-claim release, orphan repair, two diags)
+- [ ] P5 cutover, after old workers drain: re-resolve EVERY claim (typed, '*' or NULL) from first_job/first_result on the same user, '*' when no route types it; keyset batches with lock/statement timeouts; retry locked rows; verify zero NULL; NOT NULL; build UNIQUE(user_id, dedup_hash, record_type) CONCURRENTLY out-of-band (064 precedent) and validate it; then drop UNIQUE(user_id, dedup_hash). Every claim writer is PAUSED from before the final reconciliation until the composite key is validated, the old key dropped and every writer runs with the switch on (Codex). Owner runs the read-only count query and flips the switch.
+- Follow-up when #701 lands: plan_cap copy-of-held SQL gets the same scope.
+
+Billing impact: going forward, a property reached under a second record type is billed once per type. Nothing already billed changes; legacy `*` claims keep their old cross-type protection. Production counts unverified (Claude cannot read prod): P5 ships the owner's read-only count query.
+
 # King County WA: seven-record-type reliability audit (branch feat/king-wa-seven-record-types-reliability, this worktree)
 
 Started 2026-11-27. NOTHING pushed/deployed. Owner approval needed before each phase.
