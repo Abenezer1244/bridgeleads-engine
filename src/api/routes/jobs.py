@@ -53,7 +53,7 @@ from src.api.lead_actionability import (
 )
 from src.api.lead_qualification import (
     HOLD_KEY,
-    POLICY_CODE_VIOLATION,
+    SUBJECT_POLICIES,
     is_subject,
     qualification_reasons,
     qualification_state,
@@ -1160,7 +1160,7 @@ def _shown_reasons(row: Result) -> list[str]:
     (Codex). Only known codes are echoed, so a malformed record can never fail the page."""
     ed = row.enrichment_data
     hold = ed.get(HOLD_KEY) if isinstance(ed, dict) and ed.get(DELIVERY_EXCLUDED_KEY) == NOT_QUALIFIED else None
-    if isinstance(hold, dict) and hold.get("policy") == POLICY_CODE_VIOLATION:
+    if isinstance(hold, dict) and hold.get("policy") in SUBJECT_POLICIES:
         frozen = hold.get("reasons")
         known = [r for r in frozen if isinstance(r, str) and r in _REASON_CODES] if isinstance(frozen, list) else []
         if known:

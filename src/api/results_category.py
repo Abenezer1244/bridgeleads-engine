@@ -75,7 +75,10 @@ def not_qualified_condition():
     return and_(
         has_address_condition(),
         func.coalesce(Result.enrichment_data.op("->>")(DELIVERY_EXCLUDED_KEY), "") == NOT_QUALIFIED,
-        or_(Result.is_duplicate.is_(False), Result.duplicate_reason == "superseded"),
+        # A prior-run copy carries the mark only when the lead it repeats was itself
+        # still held (King tax, plan_cap._HOLD_COPIES_OF_HELD_SQL), as the breakdown counts it.
+        or_(Result.is_duplicate.is_(False),
+            func.coalesce(Result.duplicate_reason, "prior_run").in_(("superseded", "prior_run"))),
     )
 
 

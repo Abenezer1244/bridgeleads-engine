@@ -85,6 +85,10 @@ def partition_case(alias: str) -> str:
         " THEN 'no_address'"
         f" WHEN {alias}.is_duplicate IS TRUE AND {alias}.duplicate_reason = 'same_run'"
         "  THEN 'same_run_merged'"
+        # A prior-run copy the hold step held because the lead it repeats is itself
+        # still held (plan_cap._HOLD_COPIES_OF_HELD_SQL): held back, not delivered.
+        f" WHEN {already_delivered_sql(alias)} AND {not_qualified_excluded_sql(alias)}"
+        "  THEN 'not_qualified'"
         f" WHEN {already_delivered_sql(alias)} THEN 'already_delivered'"
         f" WHEN {alias}.is_duplicate = false AND ({not_qualified_excluded_sql(alias)}"
         f"  OR NOT {qualified_sql(alias)}) THEN 'not_qualified'"

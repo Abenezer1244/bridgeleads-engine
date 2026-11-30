@@ -45,6 +45,11 @@ _TRIM_SQL = "E' \\t\\r\\n'"
 
 POLICY_KEY = "qualification_policy"
 POLICY_CODE_VIOLATION = "code_violation_v1"
+# Owner decision 2026-11-30: a King tax-delinquent lead is not delivered or billed until the
+# owner is named (King's bulk tax extract redacts owners; the owner sweep names them later).
+# It qualifies once it names an owner; a row with no address is held as no_address first.
+POLICY_KING_TAX_OWNER = "king_tax_owner_v1"
+SUBJECT_POLICIES = (POLICY_CODE_VIOLATION, POLICY_KING_TAX_OWNER)
 PLACEHOLDER = "(enrichment unavailable)"
 
 # Mirrors of king_parcel_locate.OWNER_SOURCE / pierce_atip_owner.OWNER_SOURCE (a test pins
@@ -97,13 +102,18 @@ _HAS_ALNUM = re.compile(r"[A-Za-z0-9]")
 
 def is_subject(enrichment_data: Any) -> bool:
     """True when the row was stamped for qualification at insert."""
-    return isinstance(enrichment_data, dict) and enrichment_data.get(POLICY_KEY) == POLICY_CODE_VIOLATION
+    return isinstance(enrichment_data, dict) and enrichment_data.get(POLICY_KEY) in SUBJECT_POLICIES
 
 
-def stamp(enrichment_data: Any) -> dict:
-    """enrichment_data with the code-violation policy stamped (a new dict)."""
+def policy_of(enrichment_data: Any) -> str | None:
+    """The qualification policy stamped on the row, or None."""
+    return enrichment_data.get(POLICY_KEY) if is_subject(enrichment_data) else None
+
+
+def stamp(enrichment_data: Any, policy: str = POLICY_CODE_VIOLATION) -> dict:
+    """enrichment_data with ``policy`` stamped (a new dict)."""
     out = dict(enrichment_data) if isinstance(enrichment_data, dict) else {}
-    out[POLICY_KEY] = POLICY_CODE_VIOLATION
+    out[POLICY_KEY] = policy
     return out
 
 
@@ -168,6 +178,8 @@ def qualification_reasons(row: Any) -> list[str]:
     ed = _field(row, "enrichment_data")
     if not is_subject(ed):
         return []
+    if ed.get(POLICY_KEY) == POLICY_KING_TAX_OWNER:
+        return [] if _usable(_str(_field(row, "party_name"))) else [MISSING_OWNER]
     reasons: list[str] = []
     expected_owner_source = OWNER_SOURCE_BY_SOURCE.get(_str(ed.get("source")) or "")
     if expected_owner_source is None:
@@ -213,7 +225,8 @@ HOLD_KEY = "qualification_hold"
 
 def hold_record(row: Any) -> dict:
     """The value the hold step freezes under HOLD_KEY for a held row."""
-    return {"reasons": qualification_reasons(row), "policy": POLICY_CODE_VIOLATION}
+    return {"reasons": qualification_reasons(row),
+            "policy": policy_of(_field(row, "enrichment_data")) or POLICY_CODE_VIOLATION}
 
 
 def qualification_state(row: Any) -> str | None:
@@ -229,6 +242,13 @@ def qualification_state(row: Any) -> str | None:
     reasons = qualification_reasons(row)
     if not reasons:
         return QUALIFIED
+    if ed.get(POLICY_KEY) == POLICY_KING_TAX_OWNER:
+        # Pending exactly while the owner sweep still looks the parcel up (the rule the
+        # Results page already shows as "owner name pending").
+        from src.utils.owner_pending import owner_name_pending
+
+        pending = owner_name_pending(_field(row, "party_name"), _field(row, "parcel_id"), ed)
+        return ENRICHMENT_PENDING if pending else NOT_QUALIFIED_STATE
     if ADDRESS_AMBIGUOUS in reasons or OWNER_CONFLICT in reasons:
         return NEEDS_REVIEW
     retryable = {MISSING_OWNER, MAILING_UNRESOLVED}
@@ -287,8 +307,11 @@ def qualified_sql(alias: str) -> str:
     ))
     # COALESCE to false: a missing parcel makes the owner_pin comparison NULL, and a NULL
     # here would make NOT qualified NULL too, so the hold step would skip the row.
-    return (f"(COALESCE({ed}->>'{POLICY_KEY}', '') <> '{POLICY_CODE_VIOLATION}' "
-            f"OR COALESCE(({checks}), false))")
+    policy = f"COALESCE({ed}->>'{POLICY_KEY}', '')"
+    return (f"(({policy} NOT IN ('{POLICY_CODE_VIOLATION}', '{POLICY_KING_TAX_OWNER}')) "
+            f"OR ({policy} = '{POLICY_CODE_VIOLATION}' AND COALESCE(({checks}), false)) "
+            f"OR ({policy} = '{POLICY_KING_TAX_OWNER}' "
+            f"AND COALESCE({_usable_sql(f'{alias}.party_name')}, false)))")
 
 
 def qualified_condition():

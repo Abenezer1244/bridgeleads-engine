@@ -373,6 +373,11 @@ class Settings(BaseSettings):
     # (plan_cap.mark_no_address_rows) is delivered and billed once when a sweep gives it a
     # property or mailing address (owner, 2026-11-15). Kill switch: False delivers and bills none.
     NO_ADDRESS_LATE_DELIVERY_ENABLED: bool = True
+    # Same module, third hold: a King tax lead its run held (not_qualified) until its owner
+    # is named (owner, 2026-11-30) is delivered and billed once the owner sweep names it.
+    # Kill switch for that hold only: a King tax lead held for having no address is
+    # governed by NO_ADDRESS_LATE_DELIVERY_ENABLED (and still waits for its owner).
+    KING_TAX_LATE_DELIVERY_ENABLED: bool = True
     # Background sweep that fills King property addresses a job could not look up
     # (src/workers/property_recovery.py): condo extract first, then eRealProperty under the
     # shared lease. Kill switch: False stops it before any request.

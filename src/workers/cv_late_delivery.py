@@ -59,7 +59,12 @@ from src.api.lead_actionability import (
     address_actionable_sql,
     not_privacy_suppressed_sql,
 )
-from src.api.lead_qualification import POLICY_CODE_VIOLATION, POLICY_KEY, qualified_sql
+from src.api.lead_qualification import (
+    POLICY_CODE_VIOLATION,
+    POLICY_KEY,
+    POLICY_KING_TAX_OWNER,
+    qualified_sql,
+)
 from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 from src.config import settings
 from src.utils.logger import setup_logger
@@ -115,9 +120,13 @@ _STATEMENT_TIMEOUT_MS = 10000
 #     weak claim released by dedup) are never delivered late: there is no property to bill once.
 _HELD_CV = (f"r.enrichment_data::jsonb->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
             f"AND r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
+#   * a King tax lead held until its owner is named (owner, 2026-11-30), once the owner
+#     sweep names it (KING_TAX_LATE_DELIVERY_ENABLED).
+_HELD_KING_TAX = (f"r.enrichment_data::jsonb->>'{POLICY_KEY}' = '{POLICY_KING_TAX_OWNER}' "
+                  f"AND r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
 _HELD_NO_ADDRESS = f"r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}'"
 _NOT_LATE = f"NOT (r.enrichment_data::jsonb ? '{LATE_KEY}')"
-_HELD = f"({_HELD_CV} OR {_HELD_NO_ADDRESS}) AND {_NOT_LATE}"
+_HELD = f"({_HELD_CV} OR {_HELD_KING_TAX} OR {_HELD_NO_ADDRESS}) AND {_NOT_LATE}"
 
 
 def _eligible(record_type: str) -> str:
@@ -131,6 +140,7 @@ def _eligible(record_type: str) -> str:
             # every list, export and dialer, so it is never charged either.
             f"AND {tax_cap_sql('r')} "
             f"AND ((CAST(:cv_on AS boolean) AND {record_type} = 'code_violation' AND {_HELD_CV}) "
+            f"  OR (CAST(:kt_on AS boolean) AND {record_type} = 'tax_delinquent' AND {_HELD_KING_TAX}) "
             f"  OR (CAST(:na_on AS boolean) AND {record_type} <> 'code_violation' "
             f"      AND {_HELD_NO_ADDRESS} AND {address_actionable_sql('r')}))")
 # Not withheld by a privacy rule (migration 126): a held row a person asked to be removed
@@ -166,6 +176,7 @@ _LOCK_JOB_SQL = ("SELECT sc.skip_trace_enabled, sc.deliver, sc.record_type "
 _LOCK_ROW_SQL = f"""
     SELECT r.dedup_hash,
            (r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}') AS held,
+           (r.enrichment_data::jsonb->>'{POLICY_KEY}') AS policy,
            (r.property_address IS NOT NULL AND btrim(r.property_address) <> ''
             AND btrim(r.property_address) <> '{ADDRESS_PLACEHOLDER}') AS has_situs
     FROM results r
@@ -185,6 +196,7 @@ _DELIVER_SQL = f"""
 def _rule_params() -> dict:
     """The delivery rule's bound values: the two kill switches and today's tax cap year."""
     return {"cv_on": bool(settings.CV_LATE_DELIVERY_ENABLED),
+            "kt_on": bool(settings.KING_TAX_LATE_DELIVERY_ENABLED),
             "na_on": bool(settings.NO_ADDRESS_LATE_DELIVERY_ENABLED),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date())}
 
@@ -196,10 +208,11 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
     stats = {"candidates": 0, "delivered": 0, "no_quota": 0, "blocked": 0, "stale": 0,
              "errors": 0, "privacy_withheld": 0, "skipped": ""}
     switches = _rule_params()
-    if not (switches["cv_on"] or switches["na_on"]):
+    if not (switches["cv_on"] or switches["kt_on"] or switches["na_on"]):
         # No new delivery or charge; rows already delivered still get their contact
         # request, dialer decision and notice below (Codex, phase 2).
-        stats["skipped"] = "CV_LATE_DELIVERY_ENABLED and NO_ADDRESS_LATE_DELIVERY_ENABLED are off"
+        stats["skipped"] = ("CV_LATE_DELIVERY_ENABLED, KING_TAX_LATE_DELIVERY_ENABLED and "
+                            "NO_ADDRESS_LATE_DELIVERY_ENABLED are off")
         return {**stats, **_after_delivery()}
     from src.privacy.authorize import RuleSnapshotError, load_rule_snapshot
 
@@ -649,7 +662,8 @@ def _deliver_one(db, row, privacy, switches) -> str:
                            window_start.isoformat() if window_start else None,
                            # Which hold this charge released: the code-violation gate
                            # (its policy, unchanged) or the run's no-address hold.
-                           "policy": NO_ADDRESS if locked.held == NO_ADDRESS else POLICY_CODE_VIOLATION,
+                           "policy": NO_ADDRESS if locked.held == NO_ADDRESS
+                           else (locked.policy or POLICY_CODE_VIOLATION),
                            # Announced by notify_late_deliveries, exactly once.
                            "notified": False}}
         if run.skip_trace_enabled and not locked.has_situs:

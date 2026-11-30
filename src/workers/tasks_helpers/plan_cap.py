@@ -19,6 +19,7 @@ from src.api.lead_qualification import (
     HOLD_KEY,
     POLICY_CODE_VIOLATION,
     POLICY_KEY,
+    POLICY_KING_TAX_OWNER,
     hold_record,
     qualified_sql,
 )
@@ -114,6 +115,9 @@ _HOLD_SQL = (  # splices only module constants; every value is bound
     f"UPDATE results SET enrichment_data = ({_ED_OBJECT} || jsonb_build_object(CAST(:key AS text), CAST(:reason AS text)))::json "  # noqa: S608
     "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
     "  AND (is_duplicate = false OR duplicate_reason = 'same_run') "
+    # A row the run already held for having no address keeps that hold (King tax runs
+    # both steps): the no-address sweeps and late delivery read it.
+    f"  AND COALESCE(enrichment_data->>:key, '') <> '{NO_ADDRESS}' "
     f"  AND NOT {qualified_sql('results')} "
     f"RETURNING id, dedup_hash, is_duplicate, {address_actionable_sql('results')} AS has_address, "
     # The columns qualification_reasons reads, so the reasons are frozen from this row as held.
@@ -129,8 +133,31 @@ _HOLD_SIBLINGS_SQL = (  # splices only module constants; every value is bound
     "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
     "  AND duplicate_reason = 'same_run' "
     "  AND dedup_hash = ANY(CAST(:hashes AS text[])) "
-    f"  AND enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
-    "  AND COALESCE(enrichment_data->>:key, '') <> :reason"
+    f"  AND enrichment_data->>'{POLICY_KEY}' IN ('{POLICY_CODE_VIOLATION}', '{POLICY_KING_TAX_OWNER}') "
+    f"  AND COALESCE(enrichment_data->>:key, '') NOT IN (:reason, '{NO_ADDRESS}')"
+)
+
+
+# A King tax prior-run copy of a lead whose claim holder is still HELD repeats a lead
+# nobody delivered: it is held with the same mark, so it is listed as held back, never
+# as "already delivered" (Codex). Decided by the worker, which can read the claims; the
+# API role cannot. Frozen with the run like every hold.
+_HOLD_COPIES_OF_HELD_SQL = (  # splices only module constants; every value is bound
+    f"UPDATE results r SET enrichment_data = ({_ED_OBJECT.replace('enrichment_data', 'r.enrichment_data')} "  # noqa: S608
+    "  || jsonb_build_object(CAST(:key AS text), CAST(:reason AS text)))::json "
+    "WHERE r.job_id = :jid AND r.user_id = CAST(:uid AS uuid) "
+    "  AND r.is_duplicate = true AND COALESCE(r.duplicate_reason, 'prior_run') = 'prior_run' "
+    f"  AND r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_TAX_OWNER}' "
+    "  AND COALESCE(r.enrichment_data->>:key, '') = '' "
+    "  AND EXISTS (SELECT 1 FROM delivered_records d JOIN results h ON h.id = d.first_result_id "
+    "              JOIN jobs hj ON hj.id = h.job_id AND hj.user_id = h.user_id "
+    "              WHERE d.user_id = r.user_id AND d.dedup_hash = r.dedup_hash "
+    "                AND h.user_id = r.user_id AND h.id <> r.id "
+    f"                AND (COALESCE(h.enrichment_data->>:key, '') IN (:reason, '{NO_ADDRESS}') "
+    # Its run is still going and it cannot qualify yet: that run is about to hold it
+    # (two runs overlapping, Codex). Wrong only toward "held back", never "delivered".
+    f"                     OR (hj.status NOT IN ('done', 'failed', 'cancelled') "
+    f"                         AND NOT {qualified_sql('h')})))"
 )
 
 
@@ -166,7 +193,8 @@ def mark_not_qualified_rows(db, *, job_id: str, user_id: str) -> int:
     survivor_hashes = [row.dedup_hash for row in held if row.dedup_hash and not row.is_duplicate]
     if survivor_hashes:
         db.execute(sa_text(_HOLD_SIBLINGS_SQL), {**params, "hashes": survivor_hashes})
-    return sum(1 for row in held if not row.is_duplicate and row.has_address)
+    copies = db.execute(sa_text(_HOLD_COPIES_OF_HELD_SQL), params).rowcount
+    return sum(1 for row in held if not row.is_duplicate and row.has_address) + copies
 
 
 _HOLD_NO_ADDRESS_SQL = (  # splices only module constants; every value is bound
