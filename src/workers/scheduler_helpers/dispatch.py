@@ -73,7 +73,7 @@ def _coerce_schedule_int(value: object, lo: int, hi: int, fallback: int) -> int:
         return fallback
 
 
-def _dispatch_due_jobs(db, now: datetime) -> list[str]:
+def _dispatch_due_jobs(db, now: datetime, unavailable: list[dict] | None = None) -> list[str]:
     """Create a 'pending' Job for each active config whose schedule matches now.
 
     Returns the created job ids; the caller enqueues AFTER commit
@@ -105,11 +105,6 @@ def _dispatch_due_jobs(db, now: datetime) -> list[str]:
         frequency = schedule.get("frequency", "manual")
 
         if frequency == "manual":
-            continue
-        # No active connector serves it: the worker would only fail the job (D1).
-        if unavailable_record_type(connectors, config.county, config.state, config.record_type):
-            _logger.info("Skipping %s: %s %s/%s has no active connector",
-                         config.id, config.record_type, config.county, config.state)
             continue
 
         # Day/time selectors. run_at_weekday/run_at_day_of_month default to
@@ -190,6 +185,33 @@ def _dispatch_due_jobs(db, now: datetime) -> list[str]:
             microsecond=0,
         )
         job_id = str(uuid.uuid4())
+        # No active connector serves it (D1): the occurrence is recorded as a failed
+        # run with the reason, so the customer sees why it did not run (a skip left
+        # only a log line), and is never enqueued. Same occurrence key, so one row.
+        reason = unavailable_record_type(connectors, config.county, config.state,
+                                         config.record_type)
+        if reason:
+            from src.db.models import JobLog
+
+            failed = db.execute(
+                pg_insert(Job.__table__)
+                .values(
+                    id=job_id, user_id=config.user_id, scraper_config_id=config.id,
+                    status="failed", trigger="scheduled", page_current=0, page_total=0,
+                    record_count=0, retry_count=0, scheduled_for=occurrence,
+                    finished_at=now, error_message=reason,
+                )
+                .on_conflict_do_nothing()
+            ).rowcount
+            if failed:
+                db.add(JobLog(job_id=job_id, level="error", message=reason))
+                if unavailable is not None:
+                    unavailable.append({"user_id": str(config.user_id), "job_id": job_id,
+                                        "name": config.name, "county": config.county,
+                                        "reason": reason})
+                _logger.info("Scheduled run %s not started: %s (job_id=%s)",
+                             config.id, reason, job_id)
+            continue
         # pg_insert (not ORM add/flush) so ON CONFLICT DO NOTHING is atomic at the
         # DB. It bypasses ORM Python-side default=, so every NOT-NULL column
         # without a server_default is set explicitly here (created_at and
@@ -268,8 +290,9 @@ def _dispatch_scheduled_jobs_impl() -> None:
     from src.workers.tasks import run_scrape_job
 
     now = datetime.now(UTC)
+    unavailable: list[dict] = []
     with SyncSessionLocal() as db:
-        created = _dispatch_due_jobs(db, now)
+        created = _dispatch_due_jobs(db, now, unavailable)
         db.commit()
 
         # Resolve each job's queue from the OWNER'S plan, in one query, after the
@@ -287,6 +310,18 @@ def _dispatch_scheduled_jobs_impl() -> None:
                 .where(Job.id.in_(created))
             ).all():
                 queue_by_job[str(jid)] = scrape_queue_for_plan(plan)
+
+    # The failure notice for an occurrence recorded failed (type unavailable), after
+    # commit and only for rows this tick inserted, as the worker's fail path sends it.
+    if unavailable:
+        from src.workers.notification_emit import create_notification
+
+        for n in unavailable:
+            create_notification(
+                user_id=n["user_id"], type="job_failed", job_id=n["job_id"],
+                detail={"scraper_name": n["name"], "county": n["county"],
+                        "error_summary": n["reason"][:200]},
+            )
 
     # Enqueue AFTER commit. Per-item try/except: a broker failure on one must not
     # abort the rest, and a lost publish is recovered by the watchdog.
