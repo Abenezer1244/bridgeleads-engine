@@ -68,6 +68,7 @@ from src.api.lead_qualification import (
 from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 from src.config import settings
 from src.utils.logger import setup_logger
+from src.workers.tasks_helpers import claim_scope
 
 _logger = setup_logger("worker.cv_late_delivery")
 
@@ -182,8 +183,11 @@ _LOCK_ROW_SQL = f"""
       AND r.job_id = CAST(:jid AS uuid) AND {_eligible('CAST(:rtype AS text)')}
     FOR UPDATE OF r
 """  # noqa: S608 -- splices only module constants; every value is bound
-_LOCK_CLAIM_SQL = ("SELECT first_result_id::text FROM delivered_records "
-                   "WHERE user_id = CAST(:uid AS uuid) AND dedup_hash = :hash FOR UPDATE")
+def _lock_claim_sql() -> str:
+    """The claim on this property that applies to the run's type (claim_scope)."""
+    return ("SELECT d.first_result_id::text FROM delivered_records d "  # noqa: S608 - module SQL only
+            "WHERE d.user_id = CAST(:uid AS uuid) AND d.dedup_hash = :hash "
+            f"AND {claim_scope.applies_sql('d', 'CAST(:rtype AS text)')} FOR UPDATE")
 _DELIVER_SQL = f"""
     UPDATE results r SET enrichment_data =
       ((r.enrichment_data::jsonb - '{DELIVERY_EXCLUDED_KEY}') || CAST(:late AS jsonb))::json
@@ -641,8 +645,9 @@ def _deliver_one(db, row, privacy, switches) -> str:
         if locked is None or not locked.dedup_hash:
             db.rollback()
             return "stale"
-        holder = db.execute(sa_text(_LOCK_CLAIM_SQL),
-                            {"uid": row["user_id"], "hash": locked.dedup_hash}).scalar()
+        holder = db.execute(sa_text(_lock_claim_sql()),
+                            {"uid": row["user_id"], "hash": locked.dedup_hash,
+                             "rtype": run.record_type}).scalar()
         if holder != row["id"]:
             db.rollback()                        # a later run took the claim and delivered it
             return "stale"
