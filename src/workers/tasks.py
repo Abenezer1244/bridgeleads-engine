@@ -20,6 +20,7 @@ from src.api.lead_actionability import (
     is_actionable,
 )
 from src.api.lead_qualification import stamp as stamp_qualification_policy
+from src.api.lead_qualification import stamp_snohomish as stamp_snohomish_policy
 from src.api.quota_window import (
     window_cte_sql,
     window_set_sql,
@@ -501,6 +502,16 @@ class _RunScrapeJobTask(app.Task):
                 "Job failed during processing. Our team has been notified.",
                 expected_started_at=expected_started_at,
             )
+
+
+def _snohomish_strict(config) -> bool:
+    """Snohomish strict qualification applies to new rows of this run (switch on, and a
+    Snohomish pre_foreclosure / trustee_sale / tax_delinquent config)."""
+    from src.config import settings as _settings
+    from src.workers.snohomish_owner_evidence import applies
+
+    return bool(_settings.SNOHOMISH_STRICT_QUALIFICATION) and applies(
+        config.county, config.record_type)
 
 
 @app.task(
@@ -1359,6 +1370,10 @@ def run_scrape_job(self, job_id: str) -> None:
                     # address (src/api/lead_qualification.py). Stamped here, the single
                     # insert, so only rows created from now on are subject to it.
                     _enrichment = stamp_qualification_policy(_enrichment)
+                elif _snohomish_strict(config):
+                    # Snohomish strict qualification (snohomish_v1): delivered and billed
+                    # only with a verified owner of record, parcel, addresses and event.
+                    _enrichment = stamp_snohomish_policy(_enrichment, config.record_type)
                 rows.append({
                     "id": str(_uuid.uuid4()),
                     "job_id": job_id,
@@ -1855,6 +1870,68 @@ def run_scrape_job(self, job_id: str) -> None:
                 _logger.warning("Job %s: NTS inline match failed: %s", job_id, type(exc).__name__)
                 record_degraded(db, r, job_id, "nts_match", exc)
 
+        # Snohomish strict qualification (tasks/snohomish-wa-seven.md, 2b): stamp every row
+        # of a run under snohomish_v1, then write owner evidence from the published owner
+        # index (never a download on this path). BEFORE the survivor re-election, which
+        # ranks qualified rows first, and the claim transfer, which reads actionability, so
+        # both and the hold see current evidence (Codex). A failure on a run under the
+        # policy (switch on, or any row already stamped) fails the attempt unbilled, like
+        # the hold step; if that cannot be told, it fails closed.
+        _snoho_policy = False
+        from src.workers import snohomish_owner_evidence as _owner_ev
+
+        if _owner_ev.applies(config.county, config.record_type):
+            try:
+                from src.config import settings as _settings
+
+                # Fenced: the job row is locked and this attempt's ownership checked, and
+                # the lock is held through the commit, so a superseded worker can never
+                # rewrite the stamps or evidence a replacement qualified and billed on.
+                # A terminal job (cancelled first) hands its claims and reservation back
+                # now; a job another attempt owns keeps them (as _after_missed_write).
+                _prep_exit = finalize_exit(
+                    attempt_state(db, job_id, _boot_user_id, attempt_token))
+                if _prep_exit is not None:
+                    db.rollback()
+                    _logger.warning("Job %s: stopping before Snohomish qualification prep "
+                                    "(%s)", job_id, _prep_exit)
+                    if _prep_exit == "terminalized":
+                        _terminal_cleanup(db, job_id, _boot_user_id)
+                    return
+                _snoho_policy = _owner_ev.prepare_run(
+                    db, job_id, str(job.user_id), county=config.county,
+                    record_type=config.record_type,
+                    enabled=bool(_settings.SNOHOMISH_STRICT_QUALIFICATION),
+                )
+                db.commit()
+            except Exception as exc:
+                reraise_time_limit(exc)
+                db.rollback()
+                _logger.error("Job %s: Snohomish qualification prep failed: %s", job_id,
+                              type(exc).__name__)
+                _under_policy = _snohomish_strict(config)
+                if not _under_policy:
+                    try:
+                        _under_policy = _owner_ev.run_is_stamped(db, job_id, str(job.user_id))
+                    except Exception as check_exc:
+                        reraise_time_limit(check_exc)
+                        db.rollback()
+                        _under_policy = True   # cannot tell: fail closed
+                if _under_policy:
+                    try:
+                        release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
+                        db.commit()
+                    except Exception as cleanup_exc:
+                        reraise_time_limit(cleanup_exc)
+                        db.rollback()
+                        _alert_dedup_release_failed(job_id, _boot_user_id,
+                                                    "snohomish_qualification_prep", cleanup_exc)
+                    _fail_attempt(
+                        "Lead checks could not be completed, so no file was delivered and "
+                        "you were not charged. Please run the scraper again."
+                    )
+                    return
+
         # Re-elect each same-run group's survivor now that enrichment has
         # settled. collapse_same_run_siblings had to run before the export and
         # the billing count, so it ranked on the addresses as SCRAPED — and the
@@ -2056,9 +2133,13 @@ def run_scrape_job(self, job_id: str) -> None:
         )
 
         _is_cv = config.record_type == "code_violation"
+        # A Snohomish run under snohomish_v1 is held by the same step: its no-address rows
+        # are held as not qualified too (never as no_address, which late delivery could
+        # release without an owner check).
+        _is_policy = _is_cv or _snoho_policy
         _held = 0
         try:
-            if _is_cv:
+            if _is_policy:
                 _held = mark_not_qualified_rows(db, job_id=job_id, user_id=str(job.user_id))
             else:
                 mark_no_address_rows(db, job_id=job_id, user_id=str(job.user_id))
@@ -2067,7 +2148,7 @@ def run_scrape_job(self, job_id: str) -> None:
             reraise_time_limit(exc)
             db.rollback()
             _logger.error("Job %s: holding %s failed: %s", job_id,
-                          "unqualified code violations" if _is_cv else "no-address rows",
+                          "unqualified leads" if _is_policy else "no-address rows",
                           type(exc).__name__)
             try:
                 release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
@@ -2075,14 +2156,22 @@ def run_scrape_job(self, job_id: str) -> None:
             except Exception as cleanup_exc:
                 db.rollback()
                 _alert_dedup_release_failed(job_id, _boot_user_id,
-                                            "qualification_hold" if _is_cv else "no_address_hold",
+                                            "qualification_hold" if _is_policy else "no_address_hold",
                                             cleanup_exc)
             _fail_attempt(
                 "Lead checks could not be completed, so no file was delivered and you "
                 "were not charged. Please run the scraper again."
             )
             return
-        if _held:  # code violations only: no-address rows already have their own log line
+        if _held and _snoho_policy:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_held:,} record{'s' if _held != 1 else ''} held back: not delivered and not "
+                "billed, because the county's owner of record, parcel, addresses or notice "
+                "details could not be confirmed for them.",
+                db=db,
+            )
+        elif _held:  # code violations only: no-address rows already have their own log line
             _publish_log(
                 r, job_id, "warning",
                 f"{_held:,} code violation record{'s' if _held != 1 else ''} held back: "
@@ -2465,7 +2554,8 @@ def run_scrape_job(self, job_id: str) -> None:
         try:
             from src.workers import snohomish_owner_evidence as _owner_evidence
 
-            if _owner_evidence.applies(config.county, config.record_type):
+            # A run under snohomish_v1 already has its evidence, frozen with the run.
+            if _owner_evidence.applies(config.county, config.record_type) and not _snoho_policy:
                 _owner_evidence.record_owner_evidence_task.apply_async(
                     args=[job_id, str(job.user_id)], retry=False)
         except Exception as exc:

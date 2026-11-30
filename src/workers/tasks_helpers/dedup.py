@@ -361,7 +361,7 @@ def release_capped_dedup_claims(db, user_id: str, job_id: str, capped_ids: list[
 _GROUP_COLUMNS = (
     "id, dedup_hash, parcel_id, property_address, mailing_address, "
     "party_name, date_recorded, heirs, legal_description, enrichment_data, "
-    "auction_date"
+    "auction_date, delinquent_amount, delinquent_bill_year"
 )
 
 
@@ -425,9 +425,21 @@ def sort_key_for(record_type):
     other key would not be re-electing the group's survivor, it would be
     overriding the collapse's product rule after the fact.
     """
-    if (record_type or "").strip().lower() == "trustee_sale":
-        return auction_survivor_sort_key
-    return survivor_sort_key
+    base = (auction_survivor_sort_key
+            if (record_type or "").strip().lower() == "trustee_sale" else survivor_sort_key)
+
+    def key(member: dict):
+        # Under snohomish_v1 a qualified row outranks every unqualified one, so a group
+        # with any deliverable member elects it (Codex 2b-ii); the type's own order
+        # decides within each tier. Rows of any other policy rank as before.
+        from src.api.lead_qualification import POLICY_SNOHOMISH, is_qualified, policy_of
+
+        ed = _as_dict(member.get("enrichment_data"))
+        if policy_of(ed) != POLICY_SNOHOMISH:
+            return (False, base(member))
+        return (not is_qualified({**member, "enrichment_data": ed}), base(member))
+
+    return key
 
 
 # Record types whose ``heirs`` column holds a LIST of names. Everything else

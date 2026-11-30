@@ -38,6 +38,7 @@ from pathlib import Path
 
 from src.config import settings
 from src.scrapers.enrichment import snohomish_assessor_roll as roll
+from src.utils.celery_limits import reraise_time_limit
 from src.utils.logger import setup_logger
 from src.utils.owner_name_match import Party, parse_parties
 from src.utils.safe_http import safe_download_to_file
@@ -101,7 +102,8 @@ def _private_file(path: Path) -> None:
 def _meta() -> dict:
     try:
         return json.loads((_cache_dir() / _MANIFEST).read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        reraise_time_limit(exc)   # a Celery time limit is never "no source"
         return {}
 
 
@@ -325,7 +327,8 @@ def _lookup(index: Path, parcel_ids: list[str],
         # A budgeted reader never waits on a locked file (SQLite's default is 5 s).
         con = sqlite3.connect(f"file:{index}?mode=ro", uri=True,
                               timeout=0 if deadline is not None else 5.0)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        reraise_time_limit(exc)   # a Celery time limit is never "no source"
         return None
     try:
         info = con.execute("SELECT key_fp, revision FROM info").fetchone()
@@ -351,7 +354,8 @@ def _lookup(index: Path, parcel_ids: list[str],
                 f"SELECT k, p FROM party WHERE k IN ({q})", chunk  # noqa: S608 -- placeholders only
             ):
                 found.setdefault(k, []).append(Party.from_json(json.loads(p)))
-    except Exception:  # noqa: BLE001 -- pruned or unreadable mid-read: "no source", never "no owner"
+    except Exception as exc:  # noqa: BLE001 -- pruned or unreadable mid-read: "no source", never "no owner"
+        reraise_time_limit(exc)   # a Celery time limit is never "no source"
         return None
     finally:
         con.close()
@@ -377,6 +381,7 @@ def resolve_owners(parcel_ids: list[str]) -> dict[str, OwnerAnswer]:
             # published a new revision and pruned the one the first attempt was reading.
             index = _ensure_index() if attempt == 0 else _current(_meta())
         except Exception as exc:  # noqa: BLE001
+            reraise_time_limit(exc)   # a Celery time limit is never "no source"
             _logger.warning("Snohomish owners: index unavailable: %s", type(exc).__name__)
             index = None
         if index is None:
@@ -407,7 +412,8 @@ def resolve_owners_published(parcel_ids: list[str],
             break
         try:
             index = _current(_meta())
-        except Exception:  # noqa: BLE001 -- a filesystem error is "no source", never "no owner"
+        except Exception as exc:  # noqa: BLE001 -- a filesystem error is "no source", never "no owner"
+            reraise_time_limit(exc)   # a Celery time limit is never "no source"
             index = None
         if index is None:
             continue   # a prune may have won between the manifest read and the open

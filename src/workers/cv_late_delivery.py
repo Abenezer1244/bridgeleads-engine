@@ -59,7 +59,12 @@ from src.api.lead_actionability import (
     address_actionable_sql,
     not_privacy_suppressed_sql,
 )
-from src.api.lead_qualification import POLICY_CODE_VIOLATION, POLICY_KEY, qualified_sql
+from src.api.lead_qualification import (
+    POLICY_CODE_VIOLATION,
+    POLICY_KEY,
+    POLICY_SNOHOMISH,
+    qualified_sql,
+)
 from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 from src.config import settings
 from src.utils.logger import setup_logger
@@ -115,7 +120,11 @@ _STATEMENT_TIMEOUT_MS = 10000
 #     weak claim released by dedup) are never delivered late: there is no property to bill once.
 _HELD_CV = (f"r.enrichment_data::jsonb->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
             f"AND r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
-_HELD_NO_ADDRESS = f"r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}'"
+# Never a snohomish_v1 row: its policy's own late release decides those (phase 2d), and
+# a stale legacy mark on one must not deliver it under the no-address rule (Codex 2b-ii).
+_HELD_NO_ADDRESS = (f"r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}' "
+                    f"AND COALESCE(r.enrichment_data::jsonb->>'{POLICY_KEY}', '') "
+                    f"<> '{POLICY_SNOHOMISH}'")
 _NOT_LATE = f"NOT (r.enrichment_data::jsonb ? '{LATE_KEY}')"
 _HELD = f"({_HELD_CV} OR {_HELD_NO_ADDRESS}) AND {_NOT_LATE}"
 

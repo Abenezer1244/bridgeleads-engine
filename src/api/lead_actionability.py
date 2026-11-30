@@ -21,7 +21,13 @@ from typing import Any
 
 from sqlalchemy import and_, func, not_, or_
 
-from src.api.lead_qualification import is_qualified, qualified_condition, qualified_sql
+from src.api.lead_qualification import (
+    POLICY_KEY,
+    POLICY_SNOHOMISH,
+    is_qualified,
+    qualified_condition,
+    qualified_sql,
+)
 from src.db.models import Result
 
 # Older enrichment writers stored this literal instead of NULL when a parcel
@@ -225,12 +231,20 @@ def shown_condition():
     the run breakdown still said "N already delivered" (found 2026-10-27, before any
     production run hit it). DISPLAY ONLY: claim transfer, billing, segments, dialers
     and paid lookups keep actionable_condition, so an unqualified copy can never take a
-    claim, be delivered or be traced. For non-duplicates this IS actionable_condition."""
+    claim, be delivered or be traced. For non-duplicates this IS actionable_condition.
+
+    A snohomish_v1 copy gets the exception NOT: the run writes owner evidence on every
+    row, copies included, so a copy is judged like any row and an unqualified one is
+    never listed or downloaded (Codex 2b-ii)."""
     not_excluded = func.coalesce(
         Result.enrichment_data.op("->>")(DELIVERY_EXCLUDED_KEY), ""
     ).notin_(EXCLUSION_REASONS)
+    not_snohomish = func.coalesce(
+        Result.enrichment_data.op("->>")(POLICY_KEY), ""
+    ) != POLICY_SNOHOMISH
     return and_(has_address_condition(), not_excluded,
-                or_(qualified_condition(), already_delivered_condition()),
+                or_(qualified_condition(),
+                    and_(already_delivered_condition(), not_snohomish)),
                 not_privacy_suppressed_condition())
 
 

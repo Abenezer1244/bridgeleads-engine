@@ -52,7 +52,7 @@ from src.api.lead_actionability import (
     not_qualified_excluded_sql,
     quota_excluded_sql,
 )
-from src.api.lead_qualification import qualified_sql
+from src.api.lead_qualification import POLICY_KEY, POLICY_SNOHOMISH, qualified_sql
 from src.api.results_category import already_delivered_sql
 
 # The customer-facing order, which is also the order of the frozen columns.
@@ -85,6 +85,11 @@ def partition_case(alias: str) -> str:
         " THEN 'no_address'"
         f" WHEN {alias}.is_duplicate IS TRUE AND {alias}.duplicate_reason = 'same_run'"
         "  THEN 'same_run_merged'"
+        # An unqualified snohomish_v1 copy is not shown as already delivered
+        # (shown_condition), so it is not counted as one either.
+        f" WHEN {already_delivered_sql(alias)} AND COALESCE({alias}.enrichment_data->>"
+        f"'{POLICY_KEY}', '') = '{POLICY_SNOHOMISH}' AND NOT {qualified_sql(alias)}"
+        "  THEN 'not_qualified'"
         f" WHEN {already_delivered_sql(alias)} THEN 'already_delivered'"
         f" WHEN {alias}.is_duplicate = false AND ({not_qualified_excluded_sql(alias)}"
         f"  OR NOT {qualified_sql(alias)}) THEN 'not_qualified'"

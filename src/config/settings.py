@@ -365,6 +365,12 @@ class Settings(BaseSettings):
     # (src/workers/owner_recovery.py). Kill switch: False stops it before any
     # eRealProperty request, e.g. while King is rate-limiting us.
     OWNER_RECOVERY_ENABLED: bool = True
+    # Snohomish strict qualification (src/api/lead_qualification.py snohomish_v1,
+    # tasks/snohomish-wa-seven.md phase 2b): pre-foreclosure, auction and tax leads are
+    # delivered and billed only with a verified owner of record, parcel, addresses and
+    # event; the rest are held. OFF until the readers (2c) and late release (2d) exist.
+    # Turning it off later keeps rows already stamped under the policy.
+    SNOHOMISH_STRICT_QUALIFICATION: bool = False
     # Background delivery of held code violations that became complete after their run
     # (src/workers/cv_late_delivery.py): each is delivered and billed once, against the
     # quota window it is delivered in. Kill switch: False delivers and bills nothing.

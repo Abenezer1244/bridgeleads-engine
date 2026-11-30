@@ -17,7 +17,7 @@ from src.api.lead_actionability import (
 )
 from src.api.lead_qualification import (
     HOLD_KEY,
-    POLICY_CODE_VIOLATION,
+    POLICIES,
     POLICY_KEY,
     hold_record,
     qualified_sql,
@@ -116,8 +116,10 @@ _HOLD_SQL = (  # splices only module constants; every value is bound
     "  AND (is_duplicate = false OR duplicate_reason = 'same_run') "
     f"  AND NOT {qualified_sql('results')} "
     f"RETURNING id, dedup_hash, is_duplicate, {address_actionable_sql('results')} AS has_address, "
-    # The columns qualification_reasons reads, so the reasons are frozen from this row as held.
-    "  party_name, parcel_id, property_address, mailing_address, date_recorded, enrichment_data"
+    # The columns qualification_reasons reads (both policies), so the reasons are frozen
+    # from this row as held.
+    "  party_name, parcel_id, property_address, mailing_address, date_recorded, "
+    "  auction_date, delinquent_amount, delinquent_bill_year, enrichment_data"
 )
 _FREEZE_REASONS_SQL = (  # splices only module constants; every value is bound
     f"UPDATE results SET enrichment_data = ({_ED_OBJECT} || jsonb_build_object('{HOLD_KEY}', v.hold))::json "  # noqa: S608
@@ -129,7 +131,8 @@ _HOLD_SIBLINGS_SQL = (  # splices only module constants; every value is bound
     "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
     "  AND duplicate_reason = 'same_run' "
     "  AND dedup_hash = ANY(CAST(:hashes AS text[])) "
-    f"  AND enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
+    # Siblings under either qualification policy (they share the survivor's run and type).
+    f"  AND enrichment_data->>'{POLICY_KEY}' IN ({', '.join(repr(p) for p in POLICIES)}) "
     "  AND COALESCE(enrichment_data->>:key, '') <> :reason"
 )
 

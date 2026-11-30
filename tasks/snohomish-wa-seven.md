@@ -325,3 +325,46 @@ release (2d). To be decided with Codex before any 2b code.
 - Codex R3: deadline and cold retry verified; (Medium) the boot-time warm child could still linger -> reaped on
   Celery's heartbeat_sent in the worker parent (production start.sh does not pass --without-heartbeat).
 - Codex R4: GO. Its Low (the reap test did not prove a reap) fixed.
+
+## 2b-i: snohomish_v1 policy twins (2026-11-30, branch feat/snohomish-2b-policy, committed locally)
+
+- `src/api/lead_qualification.py`: `POLICY_SNOHOMISH`, `policy_of`, `stamp_snohomish` (+ record type), `snohomish_pin`,
+  `party_fingerprint`, `_snohomish_reasons`, states (owner_pending / mailing -> enrichment_pending; owner conflict ->
+  needs_review; else not_qualified), SQL twin `_snohomish_checks_sql` dispatched by policy in `qualified_sql`.
+  Qualified = 14-digit parcel, usable party, CURRENT verified evidence (owner roll, same pin, same party_fp), property
+  + mailing, event (NTS: ts_number + auction_date; tax: finite amount > 0, bill year, account number).
+- `src/workers/snohomish_owner_evidence.py`: shared pin rule, `party_fp`, `published_only` (run path) resolver.
+- Not wired: nothing stamps snohomish_v1 yet, so production behaviour is unchanged.
+- Codex R1 NO-GO (High NaN parity; Medium jsonb cast, collation, parcel rule) -> fixed; found a JSON-number pin that
+  verified in SQL only -> every evidence field must be a JSON string. R2 no High (collation, stored-row parity) ->
+  fixed. R3 GO; its Medium (tax account number) fixed. Accepted, fail-safe: `\u0000` json strings and out-of-range
+  numbers can abort a read or the evidence merge (row stays pending/held, never billed; same as the CV twin).
+- Deferred by Codex to 2b-ii: write evidence BEFORE the claim transfer (transfer filters on actionability); freeze
+  reasons with auction_date / delinquent_amount / delinquent_bill_year in the hold RETURNING; scope sibling holds per
+  policy; verify held rows stay out of billing, export and paid trace.
+- Deferred to 2c: schemas reason vocabulary (owner_pending, owner_not_on_record), jobs _shown_reasons by row policy,
+  run_breakdown vs results_category agreement, Snohomish-scoped quality monitoring; 2d: release.
+
+## 2b-ii: switch, run-path prep and hold (2026-11-30, branch feat/snohomish-2b-policy, committed locally)
+- [x] `SNOHOMISH_STRICT_QUALIFICATION` (default false; settings + .env.example). Insert stamps snohomish_v1 + record type
+  for Snohomish pre_foreclosure / trustee_sale / tax_delinquent while it is on.
+- [x] `prepare_run` (snohomish_owner_evidence): a run is under the policy if the switch is on OR any row is already
+  stamped (all-or-nothing); stamps every row, raises on a row that cannot carry the policy, clears a legacy
+  no_address hold, writes evidence from the PUBLISHED index only. Runs BEFORE the survivor re-election and the claim
+  transfer, fenced on the attempt (finalize_exit under the job-row lock, held through commit). A failure on a run
+  under the policy fails the attempt unbilled (7th attempt-pinned fail path); fails closed if the stamp check errors.
+- [x] Hold: mark_not_qualified_rows for the run (no separate no_address hold); siblings under either policy.
+- [x] Survivor election ranks qualified snohomish_v1 rows first (dedup.sort_key_for); group columns gained tax fields.
+- [x] Post-DONE shadow backfill never rewrites a snohomish_v1 row and is not queued for a strict run.
+- [x] shown_condition: no already-delivered exemption for snohomish_v1 copies; run breakdown counts an unqualified
+  strict copy as not_qualified. Legacy no-address late delivery excludes snohomish_v1 (its release is 2d).
+- [x] Owner roll catches re-raise Celery time limits.
+- Tests: tests/test_snohomish_strict_run.py (15, real run_scrape_job end to end incl. CSV bytes, index failure,
+  mixed retries, unstampable rows, backfill skip, copy display/count, election, legacy holds, fence order).
+  Regression set 1001 passed; ruff clean.
+- Codex: r1 NO-GO (4 High: post-DONE evidence overwrite, already-delivered copy exposure, mixed-attempt stamping,
+  election before evidence; 4 Medium), r2 NO-GO (attempt fence raised to High; legacy no_address hold on retry),
+  r3 NO-GO (Medium: terminal cleanup on the fence exit), r4 GO. Accepted Low: the job-row lock spans the published
+  lookup (2 s cooperative budget); a missed heartbeat retries next tick, far below the watchdog threshold.
+- Switch stays OFF in production until 2c (readers: reason vocabulary, jobs shown reasons by row policy, quality
+  monitoring) and 2d (owner retry + policy-aware late release).
