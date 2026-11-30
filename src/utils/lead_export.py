@@ -100,6 +100,11 @@ LEAD_CSV_COLUMNS: list[str] = [
     # delinquent_amount (Cowlitz publishes no balance; Benton's balance is separate).
     # Blank elsewhere. Appended at END.
     "foreclosure_minimum_bid",
+    # Whether the matched sale is still ahead (2026-11-28, owner decision: a lead whose
+    # sale already ran is delivered but flagged, never held back): "Upcoming" / "Today"
+    # / "Passed" from days_to_auction's county-local clock; blank without an auction
+    # date. Derived at export time, so a regenerated file can move to "Passed".
+    "auction_status",
 ]
 
 
@@ -150,7 +155,7 @@ _TYPE_EXTRA_COLUMNS: dict[str, tuple[str, ...]] = {
     ),
     "pre_foreclosure": (
         "auction_date", "days_to_auction", "default_amount", "trustee", "ts_number",
-        "default_amount_type",
+        "default_amount_type", "auction_status",
     ),
     # trustee_sale (Auction Leads) is sourced FROM the NTS cache, so every row has the
     # same auction block as a matched pre_foreclosure lead. heirs/legal_description are
@@ -158,7 +163,7 @@ _TYPE_EXTRA_COLUMNS: dict[str, tuple[str, ...]] = {
     # blank for auction leads, matching how pre_foreclosure handles them.
     "trustee_sale": (
         "auction_date", "days_to_auction", "default_amount", "trustee", "ts_number",
-        "default_amount_type",
+        "default_amount_type", "auction_status",
     ),
 }
 
@@ -170,6 +175,13 @@ _ALL_TYPE_SPECIFIC_COLUMNS: frozenset[str] = frozenset(
 LEAN_BASE_COLUMNS: tuple[str, ...] = tuple(
     c for c in LEAD_CSV_COLUMNS if c not in _ALL_TYPE_SPECIFIC_COLUMNS
 )
+
+
+def auction_status(days: int | None) -> str:
+    """The sale's state for the CSV: blank without an auction, else Upcoming/Today/Passed."""
+    if days is None:
+        return ""
+    return "Upcoming" if days > 0 else "Today" if days == 0 else "Passed"
 
 
 def resolve_lead_export_columns(record_type: str | None) -> list[str]:
@@ -256,9 +268,12 @@ _CRM_REFERENCE: tuple[tuple[str, str], ...] = (
 # the auction block: every existing column keeps its position.
 _CRM_AUCTION_TAIL: tuple[tuple[str, str], ...] = (("default_amount_type", "Amount Type"),)
 _CRM_TAX_TAIL: tuple[tuple[str, str], ...] = (("foreclosure_minimum_bid", "Foreclosure Minimum Bid"),)
+# Later still, so after both tails: no existing column moves in any layout.
+_CRM_AUCTION_STATUS_TAIL: tuple[tuple[str, str], ...] = (("auction_status", "Auction Status"),)
 CRM_V1_LABELS: dict[str, str] = dict(
     (*_CRM_CORE, *_CRM_AUCTION, *_CRM_TAX, *_CRM_CODE_VIOLATION,
-     *_CRM_TYPE_BLOCKS["probate"], *_CRM_REFERENCE, *_CRM_AUCTION_TAIL, *_CRM_TAX_TAIL)
+     *_CRM_TYPE_BLOCKS["probate"], *_CRM_REFERENCE, *_CRM_AUCTION_TAIL, *_CRM_TAX_TAIL,
+     *_CRM_AUCTION_STATUS_TAIL)
 )
 
 
@@ -276,7 +291,8 @@ def resolve_crm_export_columns(record_type: str | None) -> list[str]:
     )
     keys: list[str] = []
     tail = (*(_CRM_AUCTION_TAIL if _CRM_AUCTION in blocks else ()),
-            *(_CRM_TAX_TAIL if _CRM_TAX in blocks else ()))
+            *(_CRM_TAX_TAIL if _CRM_TAX in blocks else ()),
+            *(_CRM_AUCTION_STATUS_TAIL if _CRM_AUCTION in blocks else ()))
     for key, _label in (*_CRM_CORE, *(pair for block in blocks for pair in block),
                         *_CRM_REFERENCE, *tail):
         if key not in keys:
@@ -704,6 +720,7 @@ def build_lead_export_row(
         "days_to_auction": "" if sig["days_to_auction"] is None else str(sig["days_to_auction"]),
         "default_amount": _plain(_get(record, "default_amount")),
         "default_amount_type": _amount_type(record, enr),
+        "auction_status": auction_status(sig["days_to_auction"]),
         "trustee": _enrich_str(_nts(enr), "trustee"),
         "ts_number": _enrich_str(_nts(enr), "ts_number"),
         # Mailing-address split (kept in sync with the property split above).
@@ -868,7 +885,8 @@ _OVERLAP_V1_COLUMNS: list[str] = [
 # group's source row; the rest belong to the representative row, like filed_date.
 # default_amount_type (migration 128) came later: appended at the very end of both
 # files, so neither the overlap columns nor the batch extras move.
-OVERLAP_LEAD_COLUMNS: list[str] = _OVERLAP_V1_COLUMNS + ["default_amount_type", "foreclosure_minimum_bid"]
+OVERLAP_LEAD_COLUMNS: list[str] = _OVERLAP_V1_COLUMNS + [
+    "default_amount_type", "foreclosure_minimum_bid", "auction_status"]
 BATCH_LEAD_COLUMNS: list[str] = _OVERLAP_V1_COLUMNS + [
     "assessed_value", "instrument_number",
     "code_violation_type", "code_violation_status",
@@ -878,7 +896,7 @@ BATCH_LEAD_COLUMNS: list[str] = _OVERLAP_V1_COLUMNS + [
     "freshness_days", "contactability_score",
     "absentee_owner", "out_of_state_owner", "owner_state",
     "trustee", "ts_number", "current_owner", "title_status", "parcel_source",
-    "default_amount_type", "foreclosure_minimum_bid",
+    "default_amount_type", "foreclosure_minimum_bid", "auction_status",
 ]
 
 

@@ -1415,12 +1415,3 @@ class ClarkWaProbateScraper(KingCountyLandmarkWebScraper):
             base_url="https://e-docs.clark.wa.gov/LandmarkWeb",
             county="clark", state="WA", record_type=record_type,
         )
-
-
-class SnohomishWaProbateScraper(KingCountyLandmarkWebScraper):
-    """Snohomish County, WA — snoco.org/RecordedDocuments (requires login — NOT PUBLIC)"""
-    def __init__(self, record_type: str = "probate"):
-        super().__init__(
-            base_url="https://www.snoco.org/RecordedDocuments",
-            county="snohomish", state="WA",
-        )

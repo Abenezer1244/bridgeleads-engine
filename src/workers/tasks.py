@@ -2458,6 +2458,20 @@ def run_scrape_job(self, job_id: str) -> None:
             return
         display_count = _outcome.display_count
 
+        # Snohomish shadow owner evidence (tasks/snohomish-wa-seven.md, 2a): is each lead's
+        # party the Assessor's owner of record for its own parcel? Queued only once the run
+        # is committed DONE, so a run that fails never publishes it; never held or billed on,
+        # and a publish failure (broker down: no retry) is logged and changes nothing.
+        try:
+            from src.workers import snohomish_owner_evidence as _owner_evidence
+
+            if _owner_evidence.applies(config.county, config.record_type):
+                _owner_evidence.record_owner_evidence_task.apply_async(
+                    args=[job_id, str(job.user_id)], retry=False)
+        except Exception as exc:
+            reraise_time_limit(exc)
+            _logger.warning("Job %s: owner evidence not queued: %s", job_id, type(exc).__name__)
+
 
         # A parcel-less filing this run could not address keeps no claim, or every
         # later run would call it "already delivered" (Island, 2026-10-04). Only now,

@@ -95,6 +95,8 @@ def test_the_mapping_covers_the_csv_contract():
         "lead_subtype", "default_amount_type", *_DERIVED_NEVER_SELECTED,
         # A projected scalar alias from enrichment_data (pinned below), like lead_subtype.
         "foreclosure_minimum_bid",
+        # Derived from auction_date at export time (2026-11-28), like days_to_auction.
+        "auction_status",
     }
     assert unclassified == known_non_row, (
         "OVERLAP_LEAD_COLUMNS changed. Classify the new column as row-backed "

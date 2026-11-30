@@ -839,6 +839,26 @@ def _crawl_pacific_publishing_pdf(
         _logger.warning("NTS PDF crawl (%s): no current legals PDF found", source)
     summary["blocks"] = len(blocks)
 
+    # A page still linking an old issue: neither ingest it nor let it renew the
+    # heartbeat. Ingesting would refresh fetched_at, which is what a county without a
+    # heartbeat falls back on, and the heartbeat is what vouches for an EMPTY Auction
+    # Leads list; either would let the cache drain to a false "0 leads". Judged from
+    # the issue's own filename date, so a sale-free current issue is still current and
+    # an undated filename is not evidence. An existing heartbeat then ages out on the
+    # usual _CRAWL_STALE_AFTER clock, like any other failing crawl.
+    from src.scrapers.sources.nts_pdf_archive import issue_age_reason, issue_date_from_url
+
+    stale_issue = issue_age_reason(issue_date_from_url(pdf_url), today) if issue_read else None
+    if stale_issue:
+        summary["stale_issue"] = stale_issue
+        _logger.warning("NTS PDF crawl (%s): linked issue not ingested and heartbeat not "
+                        "renewed, %s", source, stale_issue)
+        # Discovery found no CURRENT issue: the barren alert then pages as a discovery
+        # failure, not as parser drift.
+        summary["stale_issue_blocks"] = len(blocks)
+        summary["blocks"] = 0
+        blocks = []
+
     with system_sync_session() as db:
         if blocks:
             current_upserted = _ingest_pdf_blocks(
@@ -881,13 +901,14 @@ def _crawl_pacific_publishing_pdf(
         # Read AND parsed: a real issue whose trustee-sale notices all failed to parse
         # is parser drift, and must not look like a fresh cache with no sales.
         # ...and every notice saved: one good block used to mark a cache fresh while
-        # the rest of the issue's sales had failed and were missing (T1).
+        # the rest of the issue's sales had failed and were missing (T1). A stale
+        # linked issue never renews freshness either (main).
         parsed_ok = not blocks or (current_upserted > 0 and current_errored == 0)
-        if issue_read and parsed_ok:
+        if issue_read and parsed_ok and not stale_issue:
             _record_crawl_heartbeat(db, county)
 
     summary["issue_read"] = issue_read
-    summary["heartbeat"] = issue_read and parsed_ok
+    summary["heartbeat"] = issue_read and parsed_ok and not stale_issue
     _logger.info("NTS PDF crawl done (%s): %s", source, summary)
     # Barren alerting deliberately judges the CURRENT ISSUE ONLY (Codex P2). Folding the
     # archive's recoveries into `upserted` would let a healthy back-catalogue hide the

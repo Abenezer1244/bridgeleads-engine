@@ -56,6 +56,8 @@ app = Celery(
         "src.workers.pierce_cv_owner_recovery",
         # Late delivery of held code violations a sweep completed: a BEAT task, same trap.
         "src.workers.cv_late_delivery",
+        # Snohomish shadow owner evidence: queued by tasks.py after each Snohomish run.
+        "src.workers.snohomish_owner_evidence",
         # Contact-lookup action worker (Phase 1b-2): lookup_contacts is published by
         # the confirm endpoint and re-published by the action reconciler. Same trap.
         "src.workers.contact_lookup_action",
@@ -170,6 +172,7 @@ from celery.signals import (  # noqa: E402
     after_setup_task_logger,
     beat_init,
     celeryd_init,
+    heartbeat_sent,
     worker_process_init,
     worker_ready,
 )
@@ -225,6 +228,39 @@ def _reset_inherited_db_pool(**_kwargs) -> None:
     from src.db.session import sync_engine
 
     sync_engine.dispose(close=False)
+
+
+@worker_ready.connect
+def _warm_snohomish_owner_index(sender=None, **_kwargs) -> None:
+    """Warm this container's Snohomish owner index in the background.
+
+    Each worker replica has its own /tmp, so each container builds its own copy once
+    (its pool processes share it). The run path only reads a published index, so a cold
+    container would otherwise answer "owner unavailable" until its first Snohomish run's
+    backfill. Best-effort and non-blocking: boot never waits on the county download."""
+    import logging
+
+    try:
+        from src.scrapers.enrichment.snohomish_owner_roll import warm_in_background
+
+        warm_in_background()
+    except Exception as exc:  # noqa: BLE001 -- defensive; never block worker boot
+        logging.getLogger("worker.bootstrap").warning(
+            "Snohomish owner index warm not started: %s", type(exc).__name__
+        )
+
+
+@heartbeat_sent.connect
+def _reap_finished_children(sender=None, **_kwargs) -> None:
+    """Reap the finished owner-index warm process (and any other finished
+    multiprocessing child) from the worker parent, so it never lingers as a zombie.
+    Fires every few seconds in the parent; cheap when there is nothing to reap."""
+    import multiprocessing
+
+    try:
+        multiprocessing.active_children()
+    except Exception:  # noqa: BLE001,S110 -- best-effort housekeeping on the heartbeat
+        pass
 
 
 @worker_ready.connect

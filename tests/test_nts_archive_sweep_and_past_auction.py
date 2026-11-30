@@ -15,7 +15,7 @@ on every row. Three separate causes were confirmed:
 (A fourth — 154 of the 155 genuinely have no notice in King's only wired source — is a
 coverage ceiling, not a defect, and is deliberately NOT "fixed" anywhere.)
 """
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -196,6 +196,33 @@ def test_live_notices_are_offered_before_past_ones():
     assert "list(live) + list(past)" in src
 
 
+@pytest.mark.parametrize("recorded, sale, ok", [
+    (date(2026, 11, 9), date(2026, 9, 4), False),   # Pierce lis pendens filed after the sale
+    (date(2026, 9, 5), date(2026, 9, 4), False),    # one day after: a later event
+    (date(2026, 9, 4), date(2026, 9, 4), True),     # filed on sale day: same event possible
+    (date(2026, 6, 1), date(2026, 9, 4), True),     # the usual case: notice follows the filing
+    (None, date(2026, 9, 4), True),                 # unknown filing date: scorer decides
+    (datetime(2026, 11, 9, 8, 0), date(2026, 9, 4), False),
+])
+def test_a_past_sale_never_attaches_to_a_lead_filed_after_it(recorded, sale, ok):
+    from src.workers.nts_matcher_task import past_sale_can_describe
+
+    assert past_sale_can_describe(recorded, sale) is ok
+
+
+def test_the_filed_after_sale_rule_applies_to_past_notices_only():
+    """A live sale (still ahead) is always about the current default; only the past
+    pass needs the filing-date check, and both entry points pass the filing date."""
+    import inspect
+
+    from src.workers import nts_matcher_task as m
+
+    src = inspect.getsource(m._match_and_write)
+    assert "if not is_live:" in src and "past_sale_can_describe(" in src
+    for fn in (m.match_nts_notices, m.match_job_inline):
+        assert "date_recorded_parsed" in inspect.getsource(fn)
+
+
 # ── 3. Combined/segment CSV columns ──────────────────────────────────────────────
 
 
@@ -213,9 +240,10 @@ def test_auction_columns_are_appended_not_inserted():
     """Column order is a compatibility contract for anyone consuming these CSVs."""
     from src.utils.lead_export import OVERLAP_LEAD_COLUMNS
 
-    assert OVERLAP_LEAD_COLUMNS[-5:] == [
+    assert OVERLAP_LEAD_COLUMNS[-6:] == [
         "auction_date", "days_to_auction", "default_amount", "default_amount_type",
         "foreclosure_minimum_bid",   # appended after (2026-11-17)
+        "auction_status",            # appended after (2026-11-28)
     ]
 
 
@@ -266,6 +294,28 @@ def test_upcoming_sale_still_counts_down_positively():
         {"auction_date": today + timedelta(days=14)}, today, auction_today=today
     )
     assert sig["days_to_auction"] == 14
+
+
+@pytest.mark.parametrize("days, status", [
+    (None, ""), (14, "Upcoming"), (1, "Upcoming"), (0, "Today"), (-1, "Passed"), (-85, "Passed"),
+])
+def test_auction_status_names_the_sale_state(days, status):
+    """Owner decision 2026-11-28: a lead whose sale already ran is delivered and flagged."""
+    from src.utils.lead_export import auction_status
+
+    assert auction_status(days) == status
+
+
+def test_a_past_sale_lead_is_flagged_in_the_csv_row():
+    from src.utils.lead_export import build_lead_export_row
+
+    today = date(2026, 11, 28)
+    past = build_lead_export_row({"auction_date": date(2026, 9, 4)}, today=today, auction_today=today)
+    ahead = build_lead_export_row({"auction_date": date(2026, 12, 5)}, today=today, auction_today=today)
+    none = build_lead_export_row({}, today=today, auction_today=today)
+    assert (past["auction_status"], past["days_to_auction"]) == ("Passed", "-85")
+    assert ahead["auction_status"] == "Upcoming"
+    assert none["auction_status"] == ""
 
 
 # ── 4. Fixes from the Codex review of this change ────────────────────────────────
@@ -342,6 +392,42 @@ def test_archive_sweep_also_probes_a_slipped_issue_day():
     assert any("8-27-26" in u for u in aug26), "slipped Thursday must also be probed"
     # nominal day is tried FIRST
     assert aug26[0].endswith("8-26-26.pdf") or "8-26-26" in aug26[0]
+
+
+def test_archive_sweep_recovers_a_snohomish_issue_two_days_late():
+    """The 2026-09-23 issue was published Friday as "Legals - 9-25-26.pdf" and was never
+    cached: the sweep only reached Thursday. Friday is now probed, after Wed and Thu."""
+    from src.scrapers.sources.nts_pdf_archive import candidate_urls
+
+    groups = candidate_urls("snohomish_tribune", date(2026, 10, 7), weeks=3)
+    sep23 = groups[0]
+    friday = [i for i, u in enumerate(sep23) if u.endswith("Legals%20-%209-25-26.pdf")]
+    assert friday, "the real Friday filename must be probed"
+    assert all("9-23-26" in u or "9-24-26" in u for u in sep23[:friday[0]]), \
+        "Wednesday and Thursday spellings come first"
+    # Wednesday + 2 is Friday: the next issue's Wednesday is never in this group.
+    assert not any("9-30-26" in u for u in sep23)
+
+
+def test_archive_sweep_slip_never_probes_a_day_after_today():
+    from src.scrapers.sources.nts_pdf_archive import candidate_urls
+
+    # Today is the nominal Wednesday: Thursday and Friday have not happened yet.
+    newest = candidate_urls("snohomish_tribune", date(2026, 11, 25), weeks=1)[0]
+    assert newest and all("11-25-26" in u for u in newest)
+    # Thursday: Wednesday and Thursday only.
+    newest = candidate_urls("snohomish_tribune", date(2026, 11, 26), weeks=1)[0]
+    assert any("11-26-26" in u for u in newest)
+    assert not any("11-27-26" in u for u in newest)
+
+
+def test_archive_sweep_slip_window_for_king_is_unchanged():
+    """Only the Snohomish Tribune has been seen two days late; King keeps 0-1 days."""
+    from src.scrapers.sources.nts_pdf_archive import candidate_urls
+
+    group = candidate_urls("queen_anne_news", date(2026, 10, 7), weeks=2)[0]
+    assert any("09-30-26" in u for u in group) and any("10-01-26" in u for u in group)
+    assert not any("10-02-26" in u for u in group)
 
 
 # ── 5. Pointer repair after an archive backfill ──────────────────────────────────

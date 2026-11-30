@@ -19,6 +19,147 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-11-28 — Snohomish seven-type audit + Phase 1 reliability fixes (PR #685)
+
+**Built (branch `feat/snohomish-wa-seven-record-types-reliability`, not pushed):** plan and baseline in
+`tasks/snohomish-wa-seven.md`.
+- D1: the Tribune back-issue sweep probes up to 2 days late (Snohomish only).
+- D3: a Pacific Publishing page that keeps linking an old issue no longer feeds the cache or renews the crawl
+  heartbeat, so Auction Leads cannot report a false zero. Pre-foreclosure refuses an old issue.
+- D2: dead recorder probate class removed; migration 176 deletes the two dead rows.
+- D4: the tax file lists a bill once per taxpayer and the parser doubled those balances.
+
+**Tried / Decided:** the brief's historical problems were mostly already fixed. Missing pre-foreclosure mailing
+was closed by #275/#346 (0 of 90 rows lack one). The "silent September trustee failures" were runs from before
+`records_found` existed (migration 099), and they billed leads. Kept blocked: probate and divorce (GR 31, paid
+Odyssey, account-gated recorder), death certificate (RCW 70.58A.540), code violation (no public case data with
+owner/status), tax-foreclosure list (RCW 42.56.070(8) click-through). Rejected Codex's date-format point: 20
+"Month D, YYYY" pre-foreclosure dates are the 2026-09-15 owner decision (frozen dedup key).
+
+**Failed / caught:** the first D3 used MAX(notice issue_date), which a sale-free issue never advances (Codex R1).
+The second still ingested the stale PDF before checking it (Codex R2). Final: check the issue's own filename date
+before ingesting. The dry run of the live tax file found D4; no test or review had.
+
+**Facts learned:** prod reads need `railway run -s api` + `DATABASE_URL_MIGRATE` in a READ ONLY transaction; the
+app roles are RLS-scoped and see 0 rows. The Tribune published the 2026-09-23 issue on Friday. Every NTS runs
+twice, so that missed issue lost 0 notices.
+
+**Pending:** owner decisions O1-O3 and O5 in the plan; re-chain 176 at merge; push/PR on approval.
+
+---
+
+## 2026-11-28 — Past-sale leads flagged, not held (#689, FE #336/#337); Pierce code-enforcement sources researched
+
+**Built / Shipped:** owner decision: a lead whose matched trustee sale already ran stays delivered and is
+flagged. #689 (live edb22634): derived export column `auction_status` = Upcoming / Today / Passed (blank
+without an auction date), appended LAST in every layout (legacy, lean pre_foreclosure/trustee_sale, crm_v1
+"Auction Status" after Foreclosure Minimum Bid, segment and batch files; JSON/XLSX share it). FE #336
+(live 209ffbf): the auction chip reads "Sale passed · N days ago" on an amber tint with body text colour
+(about 14.9:1 light, 7.0:1 dark). FE #337 (open): phone lead cards keep the amount and auction date whole.
+**Cleanup:** the QA scraper "QA Pierce probate 1128" was deleted (soft delete: run history kept).
+**Pierce code violations beyond Tacoma (researched, not built):** unincorporated Pierce County's PALS portal
+has an undocumented public JSON API (cases by map box; case #, parcel, address, type, status, dates, plus
+participant name and description). Its Terms of Use modal cites RCW 42.56.070(8) and makes the user
+represent that no list of individuals will be used for commercial purposes ("contacting ... the
+individuals identified on the list"). Verdict (Claude + Codex): blocked by terms, needs counsel. The path
+worth pursuing is a county-provided, property-only export (no participant names or free text) with the
+intended investor use disclosed and confirmed in writing. Cities checked (Lakewood, Puyallup, University
+Place, Bonney Lake, Gig Harbor, Sumner, Fife, Edgewood, DuPont, Fircrest, Steilacoom, Orting, Milton): no
+public code-case data, only complaint forms, 311 apps or permit portals; Puyallup and Sumner unverified
+(Puyallup blocks automated clients; Sumner's EnerGov code module unconfirmed).
+**Caught & fixed:** Codex reviews: #689 GO (JSON/XLSX side effect intended), FE #336 GO, FE #337 GO.
+**Facts learned:** the frontend repo does not allow GitHub auto-merge; merge after checks. The scraper
+delete control is an icon that only appears on hover (title, no aria-label).
+
+---
+
+## 2026-11-28 — Past trustee sales no longer attach to later filings (#686); 8 rows repaired; Pierce live QA
+
+**Built / Shipped:** #684 merged 19:57Z (deployed 7fb47352). #686 merged 20:52Z (deployed c129f695):
+the matcher's past-sale pass skips a pre_foreclosure lead recorded after the sale day
+(`past_sale_can_describe`); `scripts/repair_nts_past_sale_before_filing.py` cleared the stored ones.
+**Repair applied (owner-approved):** 8 Pierce rows detached (2 had been delivered as new); audit copy in
+`enrichment_data.nts_detached`; dry run afterwards printed 0. Re-run the dry run after the next 11:00 UTC
+match beat: it must still print 0.
+**Found by:** responsive QA of a Pierce results page: a lis pendens filed in November carried a
+September sale and its amount from an earlier notice on the same parcel.
+**Live QA in the app (admin account, skip trace off):** Pierce probate 11/16-11/22 on the deployed
+code: 12 found, 11 new, 1 combined, 11 billed, records_found set, CSV exported, every row with parcel and
+mailing. Results page checked at 320/390/430/768/1024/1920 px (cards on phones, no overflow) and in
+dark mode.
+**Caught & fixed:** Codex NO-GO on the repair (High: --apply trusted only an env SHA; Medium: could
+detach a sale still ahead; Low: audit lacked confidence), then GO. The first commit attempt was blocked
+for carrying a real recording number, owner name and address in code and tests; replaced with
+synthetic values.
+**Facts learned:** `railway run` does not set RAILWAY_GIT_COMMIT_SHA; read the deployed commit from
+`railway deployment list --service worker --json` (meta.commitHash). `codex exec` needs `< /dev/null`
+when run without a TTY or it waits on stdin.
+**Open (owner):** a delivered lead may show a sale that already passed ("85 days ago"); hold back or
+flag such leads? Phone details card wraps long amounts. The six Pierce source/policy decisions.
+
+---
+
+## 2026-11-28 — Pierce parcel pass: no silent early stop; live verification of all 5 Pierce types
+
+**Built:** `_fetch_parcels_from_detail` (ARMS) no longer `break`s on navigation failures. Opening a
+detail view or returning to the results raises TransientScrapeError; Next uses the confirmed
+`_go_to_next_page`; a page without detail links is skipped and a coverage check after the loop raises
+if any pending row was never reached; the pass stops once every pending row was looked up.
+The old pass could also loop until the 30-minute limit when Next did not advance (found while running
+the new tests against the old code). Two weak tests tightened (real feature in the CV recovery test;
+the final-poll test now asserts which check saw page 1).
+
+**Caught & fixed:** Codex NO-GO x2 (High: raise on a page with nothing pending; Medium: no successful
+two-page test), then GO.
+
+**Live verification (local, non-persisting, counts only):** probate 10/01-11/20 = 70 records over
+3 pages, 68 parcels (21 with a leading zero), 66 property / 65 mailing; probate 11/10-11/20 = 17/17
+parcels; pre_foreclosure 11/16-11/20 = 14 records, 14 parcels, 13 addresses; Tacoma code violations
+10/28-11/27 = 29 cases, 29 parcels and addresses (owner/mailing come from the later ATIP step);
+trustee_sale after a live Tacoma Daily Index crawl = 14 candidates, 12 stored, 12 leads with parcel
+and address. The one dropped notice (26-18955) prints no sale date in the source ("will on sell"), so
+dropping it is correct; the crawler's "parser gap" wording is wrong for that case.
+
+**Facts learned:** ARMS (Aumentum Recorder, Harris) terms, read first-hand 2026-11-28: no "high
+volume, automated, electronic processes", no data mining, "not ... compiled or linked for commercial
+usage". County code-enforcement case search covers unincorporated Pierce only.
+
+---
+
+## 2026-11-27 — Pierce seven-type audit + two scraper reliability fixes (Phase 1, unpushed)
+
+**Built (branch `feat/pierce-wa-seven-record-types-reliability`, not committed/pushed):**
+- ARMS parcel pass: `_return_to_first_page` replaces a swallowed First-page click. A reset not
+  confirmed by the page dropdown now raises TransientScrapeError (job retried) instead of starting
+  the parcel pass on the last page and delivering earlier pages' rows without parcels.
+- Tacoma code violations: exhausted transient page failures raise TransientScrapeError (job retried)
+  instead of a permanent RuntimeError; ArcGIS 200 bodies with a 4xx `error.code` (not 429) are
+  permanent; backoff uses asyncio.sleep and the request runs in `asyncio.to_thread`.
+- Tests: `tests/test_pierce_arms_parcel_pass.py` (real Chromium), `tests/test_pierce_cv_retry.py`.
+  296 Pierce/qualification/scraper tests pass on a dedicated test DB; ruff clean.
+
+**Tried / Decided:** read-only prod baseline (counts only) in `tasks/pierce-wa-seven.md`. The brief's
+"historical problems" were mostly already fixed: done+NULL `records_found` runs all predate migration
+099 (2026-09-20), guarded by #598; Probate "stuck connecting" = #217 + #273. Tacoma `parcelnumber` is
+`esriFieldTypeString` (live metadata), so leading zeros are safe; no change.
+
+**Caught & fixed:** Codex NO-GO round 1: High (invalid-query error bodies promoted to job retries),
+Medium (sync request on the event loop), Low (reset landing in the final poll). Round 2: GO.
+
+**Failed / Blocked:** owner/counsel decisions needed before any new Pierce type: ARMS terms ban
+commercial/automated use (P0-4); LINX terms ban redistribution; tax_delinquent has no lawful balance
+source; death_certificate has no lawful recent source; strict qualification for non-CV types changes
+billing; ATIP reCAPTCHA solving conflicts with the no-CAPTCHA-bypass rule.
+
+**Pending / Handoff:** commit + PR on owner OK. Codex noted the parcel pass can still stop early on
+detail-entry / Back to Results / Next failures inside `_fetch_parcels_from_detail` (records still
+delivered, without parcels); not changed here. Two Low test gaps (recovery test uses an empty page).
+
+**Facts learned:** local test DBs must not use port 5432: `src/db/session.py` rewrites the sync URL
+`:5432/` -> `:6543/`. Use a container on another port.
+
+---
+
 ## 2026-11-24 — Absentee owner, part 2: punctuation, explicit units, and 47 Codex rounds (#679)
 
 **Built / Shipped:** #679 merged as `65319b8e`, deployed. Comparison-only (`address_match_key` untouched):

@@ -231,6 +231,50 @@ def test_v15_owed_is_not_the_last_column():
     assert ed["source_layout"] == "v15_2026_07"
 
 
+def test_a_bill_repeated_per_taxpayer_is_counted_once():
+    """The live file lists one bill per taxpayer (190 parcel/year pairs on 2026-11-02):
+    only the owner and mailing locality differ. Summing both lines doubled the year's
+    balance; the second line must be skipped, and an unrepeated year still adds up."""
+    second_taxpayer = FIXTURE_ROWS_V15[3].replace(
+        "|HOLZERLAND K|MONROE|WA|98272-2325|", "|HOLZERLAND J|SEATTLE|WA|98101|")
+    older_year = FIXTURE_ROWS_V15[3].replace("|2025|", "|2024|", 1)
+    records, stats = parse_tax_list(
+        FIXTURE_ROWS_V15 + [second_taxpayer, older_year], fallback_year=2099)
+    ed = _by_parcel(records)["27060100417000"].enrichment_data
+    assert ed["delinquent_amount"] == "2118.04"     # 1059.02 for 2025 + 2024, not 3177.06
+    assert ed["delinquent_years"] == [2024, 2025]
+    assert ed["total_billed"] == "4414.66"
+    assert stats["repeated_bill_lines"] == 1
+    assert stats["same_year_distinct_bills"] == 0
+
+
+def test_a_same_year_line_with_different_amounts_is_kept_and_counted():
+    """Only an exact repeat of a year's amounts is a per-taxpayer copy. A same-year line
+    whose amounts differ may be a separate bill: it is summed (the old behavior, so no
+    balance silently disappears) and counted, whatever order the lines arrive in."""
+    other_bill = FIXTURE_ROWS_V15[3].replace(
+        "|2207.33|1148.31|1059.02|2207.33", "|300.00|100.00|200.00|300.00")
+    for rows in (FIXTURE_ROWS_V15 + [other_bill], [other_bill] + FIXTURE_ROWS_V15):
+        records, stats = parse_tax_list(rows, fallback_year=2099)
+        ed = _by_parcel(records)["27060100417000"].enrichment_data
+        assert ed["delinquent_amount"] == "1259.02"
+        assert ed["total_billed"] == "2507.33"
+        assert ed["full_year_levy"] == "2507.33"
+        assert ed["delinquent_years"] == [2025]
+        assert stats["same_year_distinct_bills"] == 1
+        assert stats["repeated_bill_lines"] == 0
+
+
+def test_a_repeat_written_with_dollar_signs_and_commas_is_still_a_repeat():
+    """Amounts are compared as numbers: "$1,059.02" is the same bill as "1059.02"."""
+    formatted = FIXTURE_ROWS_V15[3].replace(
+        "|HOLZERLAND K|", "|HOLZERLAND J|").replace(
+        "|2207.33|1148.31|1059.02|2207.33", "|$2,207.33|$1,148.31|$1,059.02|$2,207.33")
+    records, stats = parse_tax_list(FIXTURE_ROWS_V15 + [formatted], fallback_year=2099)
+    assert _by_parcel(records)["27060100417000"].enrichment_data["delinquent_amount"] == "1059.02"
+    assert stats["repeated_bill_lines"] == 1 and stats["same_year_distinct_bills"] == 0
+
+
 def test_v15_has_no_mailing_address_only_a_locality():
     """v15 publishes no mailing street, so mailing_address must stay None.
 
