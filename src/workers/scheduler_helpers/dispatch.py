@@ -89,18 +89,27 @@ def _dispatch_due_jobs(db, now: datetime) -> list[str]:
     from sqlalchemy.dialects.postgresql import insert as pg_insert
 
     from src.api.schemas import ScheduleConfigDict
-    from src.db.models import Job, ScraperConfig, User
+    from src.db.models import CountyConnector, Job, ScraperConfig, User
+    from src.scrapers.registry import unavailable_record_type
 
     created: list[str] = []
     skipped_limit = 0
     configs = db.execute(
         select(ScraperConfig).where(ScraperConfig.active)
     ).scalars().all()
+    connectors = db.execute(
+        select(CountyConnector).where(CountyConnector.active)
+    ).scalars().all()
     for config in configs:
         schedule: ScheduleConfigDict = cast(ScheduleConfigDict, config.schedule or {})
         frequency = schedule.get("frequency", "manual")
 
         if frequency == "manual":
+            continue
+        # No active connector serves it: the worker would only fail the job (D1).
+        if unavailable_record_type(connectors, config.county, config.state, config.record_type):
+            _logger.info("Skipping %s: %s %s/%s has no active connector",
+                         config.id, config.record_type, config.county, config.state)
             continue
 
         # Day/time selectors. run_at_weekday/run_at_day_of_month default to

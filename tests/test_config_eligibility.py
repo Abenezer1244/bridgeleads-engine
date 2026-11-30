@@ -311,7 +311,8 @@ async def test_the_query_count_does_not_grow_with_the_list(db, connectors):
     finally:
         event.remove(engine, "before_cursor_execute", _count)
     assert six == one
-    assert six <= 2, statements
+    # Run slots, the tenant's active configs, and the active connectors (D1).
+    assert six <= 3, statements
 
 
 @pytest.mark.usefixtures("enforce")
@@ -375,6 +376,10 @@ async def _assert_parity(db, client, user, config):
         # The WHOLE body, title included, not just the fields the page shows.
         assert body == plan_limit_http(e.violation).detail
         assert (body["code"], body["message"]) == (e.violation_code, e.message)
+    elif e.code == "config_inactive":
+        # Only an unavailable record type reaches here (an inactive scraper is a
+        # 404 first): not a payment problem (D1).
+        assert (r.status_code, body) == (422, e.message)
     else:
         assert (r.status_code, body) == (402, e.message)
 
@@ -458,3 +463,36 @@ async def test_other_routes_leave_run_eligibility_uncomputed(db, connectors, cli
     )
     assert r.status_code == 200, r.text
     assert r.json()["run_eligibility"] is None
+
+
+async def test_a_record_type_no_connector_serves_cannot_run(db, connectors):
+    # D1: a saved scraper outlives its connector (King divorce's row was deleted).
+    county = _county()
+    await connectors(county, ["probate"], "manual")
+    user = await _user(db)
+    served = await _config(db, user, county)
+    orphan = await _config(db, user, county, record_type="divorce")
+    answers = await _eligibility(db, user, [served, orphan])
+    assert answers[served.id].can_run
+    e = answers[orphan.id]
+    assert (e.can_run, e.code) == (False, "config_inactive")
+    assert e.message == f"Divorce records are unavailable for {county.title()} County, WA."
+
+
+async def test_post_jobs_refuses_an_unavailable_type_with_a_422_after_the_run_slot(
+    db, connectors, client: AsyncClient,
+):
+    county = _county()
+    await connectors(county, ["probate"], "manual")
+    user = await _user(db)
+    orphan = await _config(db, user, county, record_type="divorce")
+    await _assert_parity(db, client, user, orphan)
+    assert (await _post(client, user, orphan)).status_code == 422
+
+    # A run already holding the slot is still named first (structured 409).
+    busy_user = await _user(db)
+    busy = await _config(db, busy_user, county, record_type="divorce")
+    await _job(db, busy_user, busy, status="scraping", started_at=_now())
+    e = (await _eligibility(db, busy_user, [busy]))[busy.id]
+    assert e.code == "run_in_flight"
+    await _assert_parity(db, client, busy_user, busy)

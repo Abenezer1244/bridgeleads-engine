@@ -20,6 +20,7 @@ Supported record types (subclass and set DOC_TYPE_SEARCH_TEXTS):
 """
 
 import asyncio
+import json
 import re
 from datetime import datetime
 
@@ -35,6 +36,7 @@ from src.scrapers.preforeclosure import (
     orient_pre_foreclosure_party,
 )
 from src.scrapers.probate import orient_probate_party
+from src.scrapers.reliability import TransientScrapeError
 from src.utils.logger import setup_logger
 
 _logger = setup_logger("scraper.king_wa_probate")
@@ -64,6 +66,105 @@ _SEARCH_URL = f"{_BASE_URL}/search/index"
 
 # Regex to extract parcel ID from legal description (e.g. "PID:1234567890")
 _PID_PATTERN = re.compile(r"PID[:\s]*(\d{6,12})", re.IGNORECASE)
+
+
+# GetSearchResults page size; must match `length=` in _execute_document_search.
+_PAGE_ROWS = 1000
+
+
+def _as_count(value) -> int | None:
+    """A DataTables count as an int: an int, or a string of digits (some portals send
+    counts as strings, which the truncation rules must not silently skip)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def check_not_truncated(json_data: dict) -> None:
+    """Raise when GetSearchResults may have cut the window short.
+
+    The search asks for one page of _PAGE_ROWS rows; a window with more would
+    finish DONE with the rest silently missing. Keyed on a FULL page, not on the
+    envelope counts alone: which count King fills with the search total is not
+    verified live, and recordsTotal can be the whole table. A full page with a
+    count that proves exactly that many matches is accepted. RuntimeError is
+    terminal on purpose: a retry of the same window truncates again.
+    """
+    returned = len(json_data.get("data") or [])
+    counts = [_as_count(json_data.get(k)) for k in ("recordsFiltered", "recordsTotal")]
+    filtered = counts[0]
+    if filtered is not None and filtered > returned:
+        # The search's own match count says rows are missing, whatever the page
+        # size: a server that caps a page below _PAGE_ROWS cut the window short.
+        # recordsTotal is not used here: it can be the whole table.
+        raise RuntimeError(
+            f"King LandmarkWeb: search matched {filtered} rows but returned {returned}; "
+            "the window is truncated. Shorten chunk_days in KingCountyLandmarkWebScraper.scrape."
+        )
+    if returned < _PAGE_ROWS:
+        return
+    # recordsFiltered (the search's match count) wins when present; recordsTotal
+    # alone counts only when no filtered count was sent.
+    proof = counts[0] if "recordsFiltered" in json_data else counts[1]
+    if proof is not None and proof == returned:
+        return
+    raise RuntimeError(
+        f"King LandmarkWeb: search returned a full page of {returned} rows "
+        f"(recordsFiltered={counts[0]}, recordsTotal={counts[1]}); the window may be "
+        "truncated. Shorten chunk_days in KingCountyLandmarkWebScraper.scrape."
+    )
+
+
+def check_search_status(step: str, status: int) -> None:
+    """Classify one step of the two-step search by its HTTP status.
+
+    Neither status was checked: a 429/503 surfaced as a JSON parse error on the HTML
+    error page and failed the job for good. Timeouts, throttling and any 5xx are
+    transient (bounded worker retry); any other refusal means the search did not run
+    and fails loud."""
+    if status in (408, 429) or 500 <= status < 600:
+        raise TransientScrapeError(
+            "king", "landmarkweb", f"{step} answered HTTP {status}; search not run")
+    if not 200 <= status < 300:
+        raise RuntimeError(f"King LandmarkWeb: {step} answered HTTP {status}; search not run")
+
+
+def read_search_response(results_status: int, body: str) -> dict:
+    """GetSearchResults JSON, once its status is a success; decoded exactly as before."""
+    check_search_status("GetSearchResults", results_status)
+    return json.loads(body)
+
+
+def check_search_form(form: dict, doctype: str | None, date_from: str, date_to: str) -> None:
+    """Raise unless the form about to be submitted is exactly the search asked for.
+
+    A failed category pick or date fill used to log a warning and submit anyway, with
+    the dropdown's default category or blank dates: wrong-type or wrong-window filings
+    delivered and billed as this record type. Transient (bounded worker retry): the
+    usual cause is a form that had not finished loading; a renamed category fails
+    loud once the retries are spent."""
+    def _day(value: str):
+        # Compared as dates: a datepicker may re-render 03/05/2026 as 3/5/2026.
+        try:
+            return datetime.strptime(value.strip(), "%m/%d/%Y").date()
+        except ValueError:
+            return None
+
+    got = (form.get("doctype"), form.get("beginDate") or "", form.get("endDate") or "")
+    want = (doctype, date_from, date_to)
+    same_dates = (_day(got[1]), _day(got[2])) == (_day(date_from), _day(date_to)) and _day(got[1])
+    # None = nothing was selected. An empty value the scraper DID select (an "All
+    # Categories" style option) is a real choice and must match like any other.
+    if doctype is None or got[0] is None or got[0] != doctype or not same_dates:
+        raise TransientScrapeError(
+            "king", "landmarkweb",
+            f"search form not set as requested (category/dates {got!r}, wanted {want!r}); "
+            "refusing to submit a different search",
+        )
 
 
 class KingCountyLandmarkWebScraper(BridgeScraper):
@@ -174,6 +275,10 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
         # ran 0. The loop steps by chunk_days until it reaches `end`, so the count
         # is the ceiling of the span, and a non-positive span walks nothing.
         windows = chunk_windows(start, end, chunk_days)
+        if not windows and start == end:
+            # A one-day range is one day to search, not none: LandmarkWeb's dates are
+            # inclusive. Walking nothing finished the run DONE with 0 filings.
+            windows = [(start, end)]
         total_chunks = len(windows)
 
         _logger.info(
@@ -206,10 +311,8 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                     raise
                 await asyncio.sleep(5)
 
-        # ATTEMPTED (chunk_num) and COMPLETED (chunks_done) are tracked apart. A
-        # chunk that throws is skipped below, and counting it as done would report
-        # work that produced nothing — the progress bar would reach the end while
-        # a 90-day window of leads had been silently dropped.
+        # ATTEMPTED (chunk_num) and COMPLETED (chunks_done) are tracked apart so
+        # progress only counts windows that were actually pulled.
         chunks_done = 0
         self.report_stage("searching")
         # Say how big the job is before the long silent part, AFTER the startup
@@ -231,13 +334,10 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
 
             _logger.info("Chunk %d/%d: %s to %s", chunk_num, total_chunks, cf, ct)
 
-            try:
-                records = await self._search_chunk(cf, ct)
-            except RuntimeError:
-                raise  # block/captcha/error — fail the job, don't silently skip a window
-            except Exception as exc:
-                _logger.warning("Chunk %d failed: %s — skipping", chunk_num, str(exc)[:120])
-                continue
+            # Any chunk error propagates with its own type (no skip): a skipped window
+            # finished the run DONE with 90 days of filings missing. The worker keeps
+            # its transient-vs-terminal retry rules for the original exception.
+            records = await self._search_chunk(cf, ct)
 
             new_count = 0
             for record in records:
@@ -496,7 +596,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
         # Re-inject captcha token AFTER navigation so form fields unlock
         await self._ensure_captcha_token()
         await self._fill_dates(date_from, date_to)
-        await self._submit_search()
+        await self._submit_search(date_from, date_to)
         return await self._extract_all_pages()
 
     async def _go_to_doc_type_search(self) -> None:
@@ -599,6 +699,8 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             })
         """, search_texts)
 
+        # The submit refuses any category but this one (check_search_form).
+        self._selected_doctype = result.get('value') if result.get('success') else None
         if result.get('success'):
             _logger.info("Selected '%s' (value=%s)", result.get('text'), result.get('value'))
         else:
@@ -690,7 +792,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
         except Exception as exc:
             _logger.warning("Captcha solve error: %s", str(exc)[:80])
 
-    async def _submit_search(self) -> None:
+    async def _submit_search(self, date_from: str, date_to: str) -> None:
         """Submit the search via direct AJAX fetch (bypasses form + reCAPTCHA overlay).
 
         LandmarkWeb's submit button calls announceValidationErrors() which
@@ -709,17 +811,24 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             # Read the selected doc type and dates from the form
             form_data = await self.page.evaluate("""() => {
                 return {
-                    doctype: document.querySelector('#documentCategory-DocumentType')?.value || '60',
+                    // null (not ''): no dropdown, or no option selected, must never
+                    // pass for a deliberately selected empty-valued option.
+                    doctype: (() => {
+                        const sel = document.querySelector('#documentCategory-DocumentType');
+                        return sel && sel.selectedIndex >= 0 ? sel.value : null;
+                    })(),
                     beginDate: document.querySelector('#beginDate-DocumentType')?.value || '',
                     endDate: document.querySelector('#endDate-DocumentType')?.value || '',
                 };
             }""")
+            check_search_form(
+                form_data, getattr(self, "_selected_doctype", None), date_from, date_to)
 
             json_data = await self._execute_document_search(form_data, token)
             data_rows = json_data.get("data", [])
             _logger.info(
-                "GetSearchResults: %d total, %d rows returned",
-                json_data.get("recordsTotal", 0), len(data_rows),
+                "GetSearchResults: %r total, %r filtered, %d rows returned",
+                json_data.get("recordsTotal"), json_data.get("recordsFiltered"), len(data_rows),
             )
             # Store JSON data for extraction — _extract_page reads this directly
             # without DOM parsing.
@@ -767,7 +876,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                 retry_data = await self._execute_document_search(form_data, fresh_token)
                 retry_rows = retry_data.get("data", [])
                 _logger.info(
-                    "Retry GetSearchResults: %d total, %d rows returned",
+                    "Retry GetSearchResults: %r total, %d rows returned",
                     retry_data.get("recordsTotal", 0), len(retry_rows),
                 )
                 # The retry is now the AUTHORITATIVE attempt — adopt it even if it
@@ -795,6 +904,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                     f"King LandmarkWeb: GetSearchResults returned no valid envelope "
                     f"(captcha block / error). keys={keys}"
                 )
+            check_not_truncated(json_data)
 
             _logger.info("Results page ready")
             await self.page.wait_for_timeout(2000)
@@ -803,6 +913,9 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             raise  # block/error signal — must fail the job, not return a false-0
         except Exception as exc:
             _logger.warning("Submit error: %s", str(exc)[:120])
+            from src.scrapers.reliability import is_transient_scrape_error
+            if is_transient_scrape_error(exc):
+                raise  # keep the worker's bounded transient retry (a Playwright timeout)
             raise RuntimeError(
                 f"King LandmarkWeb submit failed — search did not run: {str(exc)[:120]}"
             ) from exc
@@ -818,8 +931,8 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
         paths (no user-supplied URL → no SSRF surface).
         """
         # Step 1: POST DocumentTypeSearch (sets server state, carries captcha token)
-        await self.page.evaluate(f"""async () => {{
-            await fetch('/LandmarkWeb/Search/DocumentTypeSearch', {{
+        search_status = await self.page.evaluate(f"""async () => {{
+            const resp = await fetch('/LandmarkWeb/Search/DocumentTypeSearch', {{
                 method: 'POST',
                 headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
                 body: new URLSearchParams({{
@@ -834,18 +947,24 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                     'g-recaptcha-response': '{token}',
                 }}).toString(),
             }});
+            return resp.status;
         }}""")
+        # Before step 2: a later failure must not hide a busy answer here.
+        check_search_status("DocumentTypeSearch", search_status)
 
         # Step 2: POST GetSearchResults (DataTables JSON data source) — the REAL
         # data endpoint that returns JSON with all records.
-        return await self.page.evaluate("""async () => {
+        results = await self.page.evaluate("""async () => {
             const resp = await fetch('/LandmarkWeb/Search/GetSearchResults', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: 'draw=1&start=0&length=1000',
+                body: 'draw=1&start=0&length=1000',  // = _PAGE_ROWS
             });
-            return await resp.json();
+            // Body only on success: a dropped error body must not hide its status.
+            if (!resp.ok) return {status: resp.status, body: ''};
+            return {status: resp.status, body: await resp.text()};
         }""")
+        return read_search_response(results["status"], results["body"])
 
     # ─── Extraction ──────────────────────────────────────────────────────────
 
@@ -856,6 +975,9 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
         page_num = 0
         max_pages = 50
 
+        # The JSON envelope is the whole window (one request for _PAGE_ROWS rows,
+        # checked by check_not_truncated): no DOM paging after it, which re-read rows.
+        json_window = getattr(self, "_json_results", None) is not None
         while page_num < max_pages:
             page_num += 1
 
@@ -870,6 +992,8 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                     new_count += 1
 
             _logger.info("Page %d — %d records with PID (total: %d)", page_num, new_count, len(all_records))
+            if json_window:
+                break
 
             if new_count == 0 and page_num > 1:
                 break
@@ -889,7 +1013,9 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
         """
         # Fast path: parse from JSON if available (Railway direct AJAX)
         json_data = getattr(self, "_json_results", None)
-        if json_data:
+        # `is not None`: an empty list is the search's authoritative "no rows", never
+        # a reason to read whatever table is on the page (another window's).
+        if json_data is not None:
             self._json_results = None  # consume once
             return self._parse_json_results(json_data)
 
@@ -923,13 +1049,13 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             doc_type = strip_html(row.get("8", ""))
             rec_num = strip_html(row.get("12", ""))
 
-            # Search ALL cells for legal/PID
-            legal = ""
-            for i in range(10, 25):
-                val = strip_html(row.get(str(i), ""))
-                if "PID" in val or "SUB:" in val or "LOT" in val or "SEC" in val:
-                    legal = val
-                    break
+            # Search ALL cells for legal/PID. A cell carrying a PID wins over an
+            # earlier LOT/SEC-only cell: stopping at the first legal-looking cell
+            # lost a PID printed in a later one, and the filing was dropped (R6).
+            cells = [strip_html(row.get(str(i), "")) for i in range(10, 25)]
+            legal = next((v for v in cells if _PID_PATTERN.search(v)), "") or next(
+                (v for v in cells
+                 if "PID" in v or "SUB:" in v or "LOT" in v or "SEC" in v), "")
 
             # Extract PID from legal
             pid_match = _PID_PATTERN.search(legal)
@@ -959,7 +1085,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                 if oriented is None:
                     continue
                 grantor, grantee = oriented
-            elif self._record_type == "probate":
+            elif self._record_type in ("probate", "death_certificate"):  # same filing (R5)
                 # Death certs are indexed with the issuing agency (WA Dept of
                 # Health) as grantor and the DECEDENT as grantee; promote the
                 # decedent and strip "Estate of" captions. No-op when the grantor
@@ -1035,14 +1161,17 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                         const docType = get(COL.docType);
                         const recNum = get(COL.recNum);
                         // Search ALL cells for legal/PID (column varies by county)
+                        // A PID-bearing cell wins over an earlier LOT/SEC-only one (R6).
                         let legal = '';
+                        let legalish = '';
                         for (let i = 10; i < cells.length; i++) {
                             const txt = cells[i].textContent.trim();
-                            if (txt.includes('PID') || txt.includes('SUB:') || txt.includes('LOT') || txt.includes('SEC')) {
-                                legal = txt;
-                                break;
+                            if (/PID[:\\s]*\\d{6,12}/i.test(txt)) { legal = txt; break; }
+                            if (!legalish && (txt.includes('PID') || txt.includes('SUB:') || txt.includes('LOT') || txt.includes('SEC'))) {
+                                legalish = txt;
                             }
                         }
+                        if (!legal) legal = legalish;
 
                         // Skip rows without meaningful data
                         if (!grantor && !dateStr) continue;
@@ -1128,7 +1257,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                     if oriented is None:
                         continue
                     grantor, grantee = oriented
-                elif self._record_type == "probate":
+                elif self._record_type in ("probate", "death_certificate"):  # same filing (R5)
                     # Promote the decedent over the issuing agency/filing state;
                     # strip "Estate of" captions. No-op when grantor is the decedent.
                     grantor, grantee = orient_probate_party(grantor, grantee, doc_type)

@@ -180,6 +180,12 @@ def dispatch_batch_run(run_id: str) -> None:
                     run.completed_at = datetime.now(UTC)
                     db.commit()
                 else:
+                    from src.db.models import CountyConnector
+                    from src.scrapers.registry import unavailable_record_type
+
+                    _connectors = db.execute(
+                        select(CountyConnector).where(CountyConnector.active)
+                    ).scalars().all()
                     blocked_children = []
                     for c in configs:
                         # A downgrade-paused child never runs. config_run_violation
@@ -216,6 +222,39 @@ def dispatch_batch_run(run_id: str) -> None:
                                 "record_type": c.record_type,
                                 "reason": "plan limit",
                             })
+                            continue
+                        # After the plan checks (a plan block stays a plan block). No
+                        # active connector serves this child: no Job, and the batch
+                        # summary carries the reason instead of a bare "failed" (D1).
+                        _unavailable = unavailable_record_type(
+                            _connectors, c.county, c.state, c.record_type)
+                        if _unavailable:
+                            # Terminal either way: an unavailable child never gets a Job.
+                            # Its run still holding the slot is reported as the run-slot
+                            # rules would ("still stopping" / "already running", with
+                            # that job), not as a failed scrape.
+                            holder = db.execute(
+                                select(Job.id, Job.status).where(
+                                    Job.scraper_config_id == c.id,
+                                    Job.user_id == c.user_id,
+                                    Job.holds_run_slot(),
+                                ).limit(1)
+                            ).first()
+                            entry = {
+                                "config_id": str(c.id),
+                                "county": c.county,
+                                "record_type": c.record_type,
+                            }
+                            if holder is not None:
+                                entry["reason"] = ("still stopping" if holder.status == "cancelled"
+                                                   else "already running")
+                                entry["job_id"] = str(holder.id)
+                            else:
+                                entry["reason"] = _unavailable
+                                # Counted as a failed scrape in the batch rollup (it used
+                                # to be a failed job); plan-limit blocks are not.
+                                entry["code"] = "type_unavailable"
+                            blocked_children.append(entry)
                             continue
                         job = Job(
                             id=str(uuid.uuid4()),

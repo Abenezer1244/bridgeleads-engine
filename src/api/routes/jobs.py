@@ -364,6 +364,7 @@ async def enqueue_scrape_job(
     GET /scrapers reports, so Run now cannot disagree with this gate. In order:
       * 409 run_in_flight: a config with an active job, or one cancelled mid-run
         whose worker has not stopped yet (see Job.holds_run_slot);
+      * 422 when no active connector serves the scraper's record type (D1);
       * 402 entitlement (structured), when the plan does not include this
         record type or county — audit-logged only while ENTITLEMENT_ENFORCEMENT
         is off. An existing config can outlive a downgrade, so this re-validates
@@ -390,6 +391,11 @@ async def enqueue_scrape_job(
                 "message": eligibility.message,
             },
         )
+    if eligibility.code == "config_inactive":
+        # Reached only for an ACTIVE scraper whose record type no connector serves
+        # (an inactive one is a 404 above): not a payment problem, so not a 402 (D1).
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=eligibility.message)
     # Raises the structured 402 when enforcing; audit-logs otherwise.
     enforce_runnable_http(eligibility.violation, user=current_user, context="create_job")
     if not eligibility.can_run:

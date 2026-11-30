@@ -827,6 +827,7 @@ def _crawl_pacific_publishing_pdf(
 
     blocks: list[str] = []
     current_upserted = 0
+    current_errored = 0
     issue_read = False
     if pdf_url:
         try:
@@ -865,6 +866,9 @@ def _crawl_pacific_publishing_pdf(
                 parse_fn=parse_fn, today=today, summary=summary,
             )
             summary["upserted"] += current_upserted
+            # The current issue's own lost notices, before the archive adds its own:
+            # save failures, and real sales (ts number) whose auction date was unreadable.
+            current_errored = summary["errored"] + summary.get("dropped_undated", 0)
             db.commit()
 
         # Recovery pass. The current-issue fetch above was historically the ONLY writer
@@ -896,7 +900,10 @@ def _crawl_pacific_publishing_pdf(
         db.commit()
         # Read AND parsed: a real issue whose trustee-sale notices all failed to parse
         # is parser drift, and must not look like a fresh cache with no sales.
-        parsed_ok = not blocks or current_upserted > 0
+        # ...and every notice saved: one good block used to mark a cache fresh while
+        # the rest of the issue's sales had failed and were missing (T1). A stale
+        # linked issue never renews freshness either (main).
+        parsed_ok = not blocks or (current_upserted > 0 and current_errored == 0)
         if issue_read and parsed_ok and not stale_issue:
             _record_crawl_heartbeat(db, county)
 
@@ -907,7 +914,9 @@ def _crawl_pacific_publishing_pdf(
     # archive's recoveries into `upserted` would let a healthy back-catalogue hide the
     # exact failure this alert exists to catch: today's issue downloaded and split into
     # blocks, but every block failing to parse — i.e. the paper changed layout.
-    _alert_if_crawl_barren(source, discovered=summary["blocks"], upserted=current_upserted)
+    # Opt-in: errored here counts notices of the CURRENT issue that failed to save.
+    _alert_if_crawl_barren(source, discovered=summary["blocks"], upserted=current_upserted,
+                           errored=current_errored, alert_on_partial=True)
     return summary
 
 
@@ -1175,7 +1184,8 @@ def _resweep_null_amount_notices(
 
 
 def _barren_alert_reason(
-    discovered: int, upserted: int, alert_on_zero_upserts: bool = True, errored: int = 0
+    discovered: int, upserted: int, alert_on_zero_upserts: bool = True, errored: int = 0,
+    alert_on_partial: bool = False,
 ) -> str | None:
     """Pure decision: the reason string to alert on a barren crawl, or None if healthy.
 
@@ -1192,6 +1202,11 @@ def _barren_alert_reason(
         return "0 notices discovered. Listing/PDF discovery may have broken"
     if alert_on_zero_upserts and upserted == 0:
         return f"{discovered} notices discovered but 0 upserted. The parser may have broken"
+    if alert_on_partial and errored:
+        return (
+            f"{discovered} notices discovered but {errored} failed to save. Those sales are "
+            "missing and the cache is not marked fresh"
+        )
     if not alert_on_zero_upserts and upserted == 0 and errored >= discovered:
         return (
             f"{discovered} ads discovered but all {errored} detail fetches failed. "
@@ -1233,7 +1248,7 @@ def _note_undated_drop(summary: dict, parsed: dict, source: str) -> bool:
 
 def _alert_if_crawl_barren(
     source: str, *, discovered: int, upserted: int, alert_on_zero_upserts: bool = True,
-    errored: int = 0,
+    errored: int = 0, alert_on_partial: bool = False,
 ) -> None:
     """OPS alert when a crawl run produced no usable notices.
 
@@ -1247,7 +1262,8 @@ def _alert_if_crawl_barren(
     No-op unless OPS_ALERT_EMAIL is configured; send_ops_alert carries its own cooldown
     and never raises. A healthy run (upserted > 0) sends nothing.
     """
-    reason = _barren_alert_reason(discovered, upserted, alert_on_zero_upserts, errored)
+    reason = _barren_alert_reason(discovered, upserted, alert_on_zero_upserts, errored,
+                                  alert_on_partial)
     if reason is None:
         return
     from src.workers.ops_alerts import send_ops_alert

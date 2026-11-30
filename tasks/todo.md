@@ -1,3 +1,96 @@
+# King County WA: seven-record-type reliability audit (branch feat/king-wa-seven-record-types-reliability, this worktree)
+
+Started 2026-11-27. NOTHING pushed/deployed. Owner approval needed before each phase.
+
+## Audit findings (code read 2026-11-27, origin/main 5dfd8a98)
+Most historical defects A-G were already fixed (journal 06-15 .. 11-07):
+- A tax fields: balance/oldest year #52/#56, owner via eRealProperty #80-#83/#298/#303/#512, mailing via RPAcct #88. Date blank BY DESIGN (receivable roll has no event date).
+- B eRealProperty breaker: fixed repeatedly (#83/#302/#518/#529). No record of the "~153 deferred" figure.
+- C CV party name: complaint label removed #299 (1,782 rows repaired). "PUBLIC" was a probate placeholder, fixed in Test 7.
+- D trustee_sale NULL counts: pre-migration-099 rows; guard + alert #598, 0 NULL since.
+- E prefc auction/principal: source-bound (no permitted King NTS source beyond Queen Anne News); NULL by design.
+- F dedup: per-account claims (delivered_records UNIQUE(user_id, dedup_hash)).
+- G batch: leases + 90-min force finalize (#24, #503/#504).
+
+Confirmed OPEN defects (verified by reading the code):
+1. king_wa_probate.py:236-240 a chunk that raises a non-RuntimeError is skipped with a warning; the job still finishes DONE with a 90-day window missing (silent partial). Affects probate, pre_foreclosure, death_certificate.
+2. king_wa_probate.py:717-726 GetSearchResults asks for length=1000 and never compares recordsTotal to rows returned: a chunk over 1000 rows truncates silently.
+3. scheduler_helpers/batch.py:48-55 parent finalize picks LIMIT 20 running parents with no ORDER BY and filters readiness after the limit: ready parents can starve. A finalize that keeps raising retries forever with only a log line.
+4. Deferred mailing/owner/property rows: phase-1 failures rotate without charging an attempt; no age cap or backlog-age alert (mailing_recovery.py:367-373).
+
+OWNER DECISIONS (billing/product semantics, not changed without approval):
+5. Tax leads are delivered + billed with no owner name while owner_lookup_deferred (owner_recovery.py header: 22,009 of 22,855 unnamed on 10-12). The brief requires a verified owner before delivery. Fix = extend the CV hold+late-delivery gate to King tax. Changes billing.
+6. dedup_hash = sha256(parcel|address), not scoped by record type (FROZEN billing signature, property_identity.py:64). A property delivered as probate hides it from that user's later tax run.
+
+BLOCKED / SOURCE-LIMITED:
+- divorce: no King source; Superior Court (KC Script) needs research on permitted automation. Connector row deleted in migration 010.
+- death_certificate: is the Recorder "death cert" recorded instrument, not a vital record. Classification honest only if labelled so.
+- trustee_sale: Queen Anne News only; DJC (main venue) is paid.
+- Baseline metrics: production DB reads are blocked for Claude. Owner runs scripts/data_quality_report.py (read-only) or a King baseline query I prepare.
+
+## Codex Review A (2026-11-27, codex-cli 0.166.0) and reconciliation
+Codex could not read the edited todo.md (sandbox access denied) but verified the code itself.
+- Agrees defect 1 is P1. Change: propagate the ORIGINAL exception (delete the except/continue), do not wrap in RuntimeError, so transient Playwright errors keep their 2 bounded whole-job retries. Adopted.
+- Pagination does not prove exhaustion (supports defect 2). Truncation is deterministic, so a terminal fail-loud raise is right (a retry would truncate again and pay 2Captcha again).
+- Batch: 90-min force finalize can overtake a pending child retry; that is existing design, documented, not changed in Phase 1.
+- New P2s added to Phase 2: trustee_sale ships a non-empty scrape from a stale NTS cache with only a log warning (trustee_sale.py:357) and its source-gap check always returns None (:393); a failed CV jurisdiction yields a done child whose warning never reaches the batch summary (king_wa_code_violation.py:243, batch_export.py:769); King tax treats a transient Socrata outage as terminal (king_wa_tax_delinquent.py:478).
+
+## Phase 1 (code, <=5 files) - owner approved 2026-11-27
+- [x] Fix 1: chunk failure propagates with its own type (transient keeps the worker's bounded retry), no silent skip
+- [x] Fix 2: a full 1000-row page without an exact count (recordsFiltered, else recordsTotal) raises; partial pages pass
+- [x] Fix 3: completion sweep has no LIMIT on selection, orders least-recently-claimed first, finalizes at most 20; a failing finalize keeps its lease; batch runs stuck running > 3h alert (health.py)
+- [x] Fix 3b (Codex round 2/3): recovery sweep and watchdog leave a child in retry backoff alone (next_retry_at NULL or due)
+- [x] Tests: tests/test_king_landmark_completeness.py (6), tests/test_batch_finalize_order.py (6); each failed against the reverted code
+- [x] Suites: 76 passed (new + batch_recovery + king_probate_rows + workers); targeted 67-file run 1049 passed + 2 db_canary timing flakes (pass 20/20 alone on main and branch); ruff clean
+- [x] Codex review: rounds 1-3 NO-GO, all findings fixed; round 4 GO (no Critical/High/Medium)
+
+### Phase 1 review
+- Files: src/scrapers/king_wa_probate.py, src/workers/scheduler_helpers/batch.py, src/workers/scheduler_helpers/health.py, 2 new test files.
+- Behaviour change: a King recorder run with a failed or possibly truncated window now FAILS instead of finishing DONE short. More visible failures are expected; that is the point.
+- Not verified live: LandmarkWeb's recordsTotal/recordsFiltered semantics (no prod access). The full-page rule is safe either way; if counts are absent, a window with exactly 1000 rows raises and chunk_days must shrink.
+- Not committed upstream: local commit only, no push.
+
+## Phase 2 - after Phase 1 (owner approved 2026-11-28)
+### Phase 2a (local commit, not pushed)
+- [x] Fix 4: deferred-backlog age alert: watchdog, at most once a day (Redis NX gate before the scan, 60s statement timeout, 1h retry on failure). Counts only rows the owner/property sweeps would still pick up, by reusing their own _ELIGIBLE_ROW; mailing counts unfilled flagged rows. No behaviour change.
+- [x] Codex P2: King tax Socrata outage that outlasts page retries -> TransientScrapeError (worker re-runs the job, bounded: 2 retries); 4xx stays terminal; message reports the real attempt count
+- [x] Codex P2: trustee_sale stale cache with records -> customer job-log warning "Some upcoming trustee sales may be missing from these results..."
+- [x] Tests: tests/test_king_phase2_reliability.py (5); each fix fails against reverted code; mutants on the gate and each spliced predicate fail
+- [x] Codex: rounds 1-4 NO-GO (test touched live gate/alert routes; duplicates; over_quota; King-confirmed absent PIN), round 5 GO
+- Note: tests/test_done_without_count_alert.py is order-sensitive (counts every ops_alert row of the last minute; fails right after test_workers.py, passes alone). Pre-existing, not changed.
+### Per-type Codex reviews (2026-11-28, read-only, HEAD 3eb67333; raw output in session scratchpad)
+Verdicts: probate NOT READY, pre_foreclosure NOT READY, death_certificate NOT READY, trustee_sale NOT READY, tax_delinquent NOT READY, code_violation NOT READY, divorce READY WITH CAVEATS (stays unavailable).
+Verified against code by Claude (all pre-existing):
+- [x] R1 recorder: same-day range walks 0 windows -> DONE 0 (king_wa_probate.py:206, base_scraper.py:113)
+- [x] R2 recorder: category select / date fill failure only warns; submit falls back to doctype '60' / blank dates (:627-662, :734-743)
+- [x] R3 recorder: DocumentTypeSearch status ignored; 429/5xx HTML -> resp.json() error -> terminal (:849-877)
+- [x] R4 recorder: page with recordsFiltered > rows returned passes (Phase 1 only checks full pages) (:73-96)
+- [x] R5 death_certificate: no party orientation (agency as party_name, decedent as heirs) (:991)
+- [x] R6 recorder: PID scan stops at first LOT/SEC cell; later PID cell lost, row dropped (:955-965)
+- [x] T1 trustee crawl: heartbeat counts an issue fresh if ANY block upserted while others errored (nts_crawler.py:705-722, :877-879)
+- [x] X1 tax: an unreadable charge line is skipped while the parcel still emits a short balance (king_wa_tax_delinquent.py:292-296)
+- [x] X2 tax: sync HTTP inside asyncio.wait_for; 30-min scrape timeout cannot fire (tasks.py:993) - Celery 60-min limit still applies
+- [x] A1 Phase 2a alert body says "delivered" but counts held no_address rows too (health.py) - wording
+- [x] D1 divorce: a saved King divorce config can still enqueue; worker fails it as unsupported (config_eligibility.py, dispatch.py)
+Codex-reported, not yet verified by Claude: CV survivor election can keep the unqualified twin (dedup.py:377,820); Bellevue stale-mirror fallback; CV/Seattle/Bellevue/Burien drop malformed rows silently; trustee UTC vs Pacific expiry; parcel-only APN key collapses two sales; 40-page PDF cap; CSV labels (Principal Owing, case number as legal description, certified-mail date as Date Recorded); batch force-finalize race marking a DONE child timed out.
+Rejected: "Tracerfy reachable for King types" - skip trace is the paid, opt-in customer feature (global flag + token + plan + config); not a defect. The brief's "do not trigger paid lookups" binds the agent, not the product.
+Owner/legal items: King recorder solves reCAPTCHA via 2Captcha (king_wa_probate.py:328-367) - existing production design, needs a source-policy decision; cross-type dedup (decision 6) confirmed by 4 reviews.
+
+Batch 2c-b notes: T1 heartbeat needs a fully saved issue (partial alert opt-in, PDF path only; shared with Snohomish's Pacific Publishing crawl). X1 quarantine is window-aware and an all-quarantined empty scan fails loud. X2 25-min scan deadline also bounds the body read (safe_get deadline=, opt-in). Open by decision (Codex Medium): a gzip body decoding to nothing between receives can hold read1 past the deadline; Celery 60-min hard limit bounds it.
+
+D1 notes: one rule (registry.unavailable_record_type = the worker's pick_connector) gates Run now (422 with the sentence; run slot named first), the scheduler (skip + log) and batch fan-out (no Job; failed_children reason + code type_unavailable, counted in children_failed; plan blocks and in-flight children keep their own reasons). Eligibility reports it under the existing config_inactive code, so the API Literal and frontend are unchanged. Files: 5 src + 3 test (over the 5-file phase cap; one logical change).
+
+### Adversarial review (2026-11-29)
+- Round 1 DO NOT SHIP (7 High, 4 Medium, 1 Low; most pre-existing or needs-live-check). Fixed: JSON result is the whole window, null readback, string counts, lease stamp, undated sale = lost, tax customer warning, oldest-run alert key (af9a9ef8). Merged origin/main (7651b718, nts_crawler conflict kept both rules).
+- Round 3 verdict SHIP (against main 37e1bd98). Open items and live checks: see docs/BUILD_JOURNAL.md 2026-11-29.
+
+### Phase 2b (needs owner OK: API/FE change)
+- [ ] Codex P2: a failed CV jurisdiction (partial scrape) reaches the batch summary, not only the child job log
+- [ ] Items 5, 6 only on owner decision
+- [ ] Per-type Codex reviews (7) + final adversarial review
+- [ ] Playwright QA on local stack
+
+
 # Benton County WA: audit 2 live types + investigate 5 new (branch feat/benton-wa-seven-record-types, worktree C:/Users/micha/bl-wt/benton-7)
 
 Started 2026-11-12. NOTHING pushed/deployed. Owner approval needed before each phase.

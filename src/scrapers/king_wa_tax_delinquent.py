@@ -42,6 +42,7 @@ from src.api.middleware.security import add_scrape_domain
 from src.api.tax_filters import TAX_CAP_EXEMPT_SOURCES, tax_cap_min_year
 from src.config import settings
 from src.scrapers.base_scraper import BridgeScraper, ScrapedRecord
+from src.scrapers.reliability import TransientScrapeError
 from src.utils.logger import setup_logger
 from src.utils.safe_http import safe_get
 
@@ -134,6 +135,9 @@ _CANARY_MIN_ROWS = 100
 # Per-page fetch retries for transient Socrata failures (read timeout / 429 /
 # 5xx). Backoff seconds, indexed by attempt; jittered to desync shared-IP retries.
 _RETRY_BACKOFF = (1, 3, 7)
+# Whole-scan budget, under the worker's 30-minute scrape timeout (tasks.py), which
+# cannot fire while a synchronous fetch blocks the event loop.
+_SCAN_BUDGET_S = 25 * 60
 _RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
@@ -156,7 +160,10 @@ def is_parse_break(stats: dict, n_emitted: int) -> bool:
         return False
     aggregated = stats.get("aggregated_parcels", 0)
     all_overflowed = aggregated > 0 and stats.get("overflow", 0) == aggregated
-    return aggregated == 0 or all_overflowed
+    # Nothing emitted while amounts were unreadable: a decode/format break that a
+    # business filter does not explain (X1).
+    unreadable = stats.get("quarantined_amount_parcels", 0) > 0
+    return aggregated == 0 or all_overflowed or unreadable
 
 
 def _page_params(where: str, offset: int) -> dict:
@@ -262,7 +269,12 @@ def aggregate_delinquent_rows(
         # window. Its rows were still read (they are what makes the totals of an
         # in-window parcel correct), it simply is not a lead for this job.
         "out_of_window": 0,
+        # Parcels with an included charge line whose amount could not be read: never
+        # emitted, since its balance would be short by that line (X1).
+        "quarantined_amount_parcels": 0,
     }
+    bad_amount_parcels: set[str] = set()
+    bad_in_window: set[str] = set()  # ...with an unreadable line inside the window
 
     for item in rows:
         stats["total_rows"] += 1
@@ -293,6 +305,10 @@ def aggregate_delinquent_rows(
         paid = _parse_cents(item.get("paid_amount"))
         if billed is None or paid is None:
             stats["skipped_malformed_acct"] += 1
+            if rtype in _CHARGE_TYPES_INCLUDED:
+                bad_amount_parcels.add(acct[:_PARCEL_LEN])
+                if year >= start_year:
+                    bad_in_window.add(acct[:_PARCEL_LEN])
             continue
         owed_cents = billed - paid
 
@@ -354,11 +370,20 @@ def aggregate_delinquent_rows(
     )
 
     records: list[ScrapedRecord] = []
+    # Parcels whose ONLY included lines were unreadable never reached `agg`. One
+    # with an unreadable line inside the window may be a lead we cannot price, so it
+    # is quarantined; one whose unreadable lines all predate the window could never
+    # qualify and is ignored, so it cannot fail a legitimate empty scan.
+    stats["quarantined_amount_parcels"] = len(bad_in_window - agg.keys())
     for parcel, entry in agg.items():
         # SELECTION, in two steps, so the lead set is EXACTLY what it was before
         # the full-history change — only the reported balance and oldest year move.
         # 1. No in-window charge line at all: the parcel was read only so that an
         #    in-window parcel's total could be correct. Never a lead here.
+        # An unreadable IN-window line may be the very charge that selects it.
+        if parcel in bad_in_window:
+            stats["quarantined_amount_parcels"] += 1
+            continue
         if not entry["in_window_lines"]:
             stats["out_of_window"] += 1
             continue
@@ -368,6 +393,12 @@ def aggregate_delinquent_rows(
         #    window the user asked about.
         if entry["in_window_cents"] <= 0:
             stats["net_zero_parcels"] += 1
+            continue
+        # Selected by readable in-window charges, but an older line is unreadable:
+        # its balance would be short, so it is held back (after selection, so a
+        # parcel that is square for the window stays a legitimate empty).
+        if parcel in bad_amount_parcels:
+            stats["quarantined_amount_parcels"] += 1
             continue
         # Floor at the PARCEL total (not per line) — preserves partial-payment /
         # credit math within the parcel before clamping. Pre-window credits can
@@ -457,6 +488,9 @@ class KingWATaxDelinquentScraper(BridgeScraper):
 
     def __init__(self, record_type: str = "tax_delinquent"):
         super().__init__()
+        # Monotonic deadline for the whole scan, set by scrape(). The fetches are
+        # synchronous, so the worker's asyncio.wait_for cannot interrupt them (X2).
+        self._deadline: float | None = None
 
     def _fetch_page(self, params: dict, offset: int, page_num: int) -> list:
         """Fetch one Socrata page with bounded retries on transient failures.
@@ -469,12 +503,14 @@ class KingWATaxDelinquentScraper(BridgeScraper):
         """
         last_exc: Exception | None = None
         for attempt in range(1, settings.MAX_RETRIES + 1):
+            remaining = self._remaining(offset, page_num, last_exc)
             try:
                 # S4: safe_http (SSRF defense-in-depth) — re-validates the fixed
                 # HTTPS Socrata endpoint each attempt, disables ambient proxy,
                 # refuses redirect-to-internal.
                 resp = safe_get(_API_URL, params=params, headers=_HEADERS,
-                                timeout=settings.DEFAULT_TIMEOUT)
+                                timeout=min(settings.DEFAULT_TIMEOUT, remaining),
+                                deadline=self._deadline)
                 resp.raise_for_status()
                 return resp.json()
             except Exception as exc:
@@ -489,12 +525,39 @@ class KingWATaxDelinquentScraper(BridgeScraper):
                     offset, page_num + 1, attempt, settings.MAX_RETRIES,
                     str(exc)[:120], wait,
                 )
-                time.sleep(wait)
-        raise RuntimeError(
+                time.sleep(min(wait, self._remaining(offset, page_num, last_exc)))
+        msg = (
             f"King tax delinquent: API page fetch failed at offset {offset} "
-            f"(page {page_num + 1}) after {settings.MAX_RETRIES} attempt(s) — "
+            f"(page {page_num + 1}) after {attempt} attempt(s) — "
             f"aborting to avoid a truncated result: {str(last_exc)[:120]}"
-        ) from last_exc
+        )
+        if _is_retryable(last_exc):
+            # A Socrata outage (timeout / 429 / 502-504) usually clears within minutes:
+            # let the worker re-run the whole job (bounded), never ship a partial set.
+            raise TransientScrapeError(
+                "king", "socrata", msg, record_type="tax_delinquent") from last_exc
+        raise RuntimeError(msg) from last_exc
+
+    def _remaining(self, offset: int, page_num: int,
+                   last_exc: Exception | None = None) -> float:
+        """Seconds left in the scan budget; raises once it is spent. No deadline
+        (a direct call outside scrape) means the request timeout alone applies.
+        Spent while retrying a Socrata outage, it stays transient like the outage's
+        own final attempt; otherwise it is terminal."""
+        if self._deadline is None:
+            return float(settings.DEFAULT_TIMEOUT)
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            msg = (
+                f"King tax delinquent: scan exceeded its {_SCAN_BUDGET_S // 60}-minute "
+                f"budget at offset {offset} (page {page_num + 1}); aborting rather than "
+                "ship a partial parcel set"
+            )
+            if last_exc is not None and _is_retryable(last_exc):
+                raise TransientScrapeError(
+                    "king", "socrata", msg, record_type="tax_delinquent") from last_exc
+            raise RuntimeError(msg)
+        return left
 
     def _iter_api_rows(self, where: str):
         """Yield rows across all Socrata pages — a parcel's lines may span pages."""
@@ -517,6 +580,9 @@ class KingWATaxDelinquentScraper(BridgeScraper):
 
     async def scrape(self, date_from: str, date_to: str) -> list[ScrapedRecord]:
         self.report_stage("searching")
+        self._deadline = time.monotonic() + _SCAN_BUDGET_S
+        # Published by the worker as job-log warnings (enrich._run_scraper).
+        self.scrape_warnings: list[str] = []
         start_year = datetime.strptime(date_from, "%m/%d/%Y").year
         end_year = datetime.strptime(date_to, "%m/%d/%Y").year
 
@@ -584,6 +650,19 @@ class KingWATaxDelinquentScraper(BridgeScraper):
             stats["capped_out"], cap_min_year,
         )
         # Alerts (not silent): these signal a possible parse/decode/source change.
+        if stats["quarantined_amount_parcels"]:
+            n = stats["quarantined_amount_parcels"]
+            self.scrape_warnings.append(
+                f"{n:,} {'property was' if n == 1 else 'properties were'} left out of "
+                "these results: the county's tax data for "
+                f"{'it' if n == 1 else 'them'} could not be read, so the balance "
+                "would have been wrong."
+            )
+            _logger.warning(
+                "King tax delinquent: %d parcel(s) held back: a charge line's amount "
+                "could not be read, so their balance would be short",
+                stats["quarantined_amount_parcels"],
+            )
         if stats["unknown_type_rows"]:
             _logger.warning(
                 "King tax delinquent: %d rows with UNKNOWN receivable_type %s were "
@@ -613,7 +692,8 @@ class KingWATaxDelinquentScraper(BridgeScraper):
             raise RuntimeError(
                 f"King tax delinquent scanned {stats['total_rows']} rows but "
                 f"produced {stats['aggregated_parcels']} candidate parcels "
-                f"(overflow={stats['overflow']}) — likely a parse/gate bug or "
+                f"(overflow={stats['overflow']}, unreadable amounts="
+                f"{stats['quarantined_amount_parcels']}) — likely a parse/gate bug or "
                 f"source-format change"
             )
         if not records and stats["total_rows"] >= _CANARY_MIN_ROWS:
