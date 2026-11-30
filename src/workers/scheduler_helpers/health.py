@@ -423,7 +423,7 @@ def _alert_stuck_batch_runs(now: datetime) -> list[str]:
                 text(
                     "SELECT id, COALESCE(running_at, created_at) AS since FROM batch_runs "
                     "WHERE status = 'running' AND COALESCE(running_at, created_at) < :cutoff "
-                    "ORDER BY 2"
+                    "ORDER BY 2, id"
                 ),
                 {"cutoff": now - _BATCH_STUCK_AFTER},
             ).all()
@@ -435,10 +435,11 @@ def _alert_stuck_batch_runs(now: datetime) -> list[str]:
     from src.workers.ops_alerts import send_ops_alert
 
     listed = "\n".join(f"{r.id}  running since {r.since:%Y-%m-%d %H:%M}Z" for r in rows[-20:])  # newest 20
-    # Cooldown keyed on the NEWEST stuck run: a newly stuck batch alerts at once
-    # instead of hiding inside an earlier incident's cooldown.
+    # Cooldown keyed on the OLDEST stuck run: one alert per cooldown while one outage
+    # lasts (a newest-run key re-alerted every tick as more batches aged); a new
+    # incident after it clears has a new oldest run and alerts at once.
     send_ops_alert(
-        "batch_run_stuck", f"batch_runs:{rows[-1].id}",
+        "batch_run_stuck", f"batch_runs:{rows[0].id}",
         f"{len(rows)} batch run(s) stuck running",
         "These batch runs are past the force-finalize deadline and still 'running': "
         "finalize keeps failing or the completion sweep is not reaching them (look "

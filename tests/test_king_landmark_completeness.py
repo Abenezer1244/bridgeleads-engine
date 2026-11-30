@@ -167,3 +167,53 @@ def test_two_ok_steps_return_the_results_envelope():
     s.page = _FakePage(200, {"status": 200, "body": '{"recordsTotal": 0, "data": []}'})
     form = {"doctype": "7", "beginDate": "03/01/2026", "endDate": "03/31/2026"}
     assert asyncio.run(s._execute_document_search(form, "token"))["data"] == []
+
+
+# ─── Adversarial review fixes ────────────────────────────────────────────────
+
+def test_an_empty_valued_category_the_scraper_selected_is_accepted():
+    from src.scrapers.king_wa_probate import check_search_form
+    from src.scrapers.reliability import TransientScrapeError
+
+    check_search_form(_form(doctype=""), "", "03/01/2026", "03/31/2026")  # "All Categories"
+    with pytest.raises(TransientScrapeError):
+        check_search_form(_form(doctype=""), None, "03/01/2026", "03/31/2026")  # none picked
+    # The form reads null when the dropdown is missing or nothing is selected: that is
+    # never the selected empty option.
+    with pytest.raises(TransientScrapeError):
+        check_search_form(_form(doctype=None), "", "03/01/2026", "03/31/2026")
+    with pytest.raises(RuntimeError):  # a non-ASCII digit count is not a count
+        check_not_truncated({"recordsFiltered": "١٢", "data": [{}] * 1000})
+
+
+def test_counts_sent_as_strings_are_still_checked():
+    with pytest.raises(RuntimeError, match="matched 750 rows but returned 500"):
+        check_not_truncated({"recordsFiltered": "750", "data": [{}] * 500})
+    check_not_truncated({"recordsFiltered": "500", "data": [{}] * 500})
+
+
+class _JsonWindow(KingCountyLandmarkWebScraper):
+    """The real page loop; the DOM must never be read after a JSON search."""
+
+    def __init__(self, rows):
+        super().__init__(record_type="probate")
+        self._json_results = rows
+
+    async def _extract_page_dom(self):
+        raise AssertionError("DOM read after an authoritative JSON result")
+
+    async def _go_next_page(self):
+        raise AssertionError("paged the DOM after an authoritative JSON result")
+
+
+def test_an_empty_json_result_is_authoritative():
+    assert asyncio.run(_JsonWindow([])._extract_all_pages()) == []
+
+
+def test_a_json_result_is_the_whole_window():
+    from tests.test_king_probate_rows import _row
+
+    row = _row(**{"5": "BANEZ MATILDE UMIPIG", "6": "BANEZ JOSELITO U",
+                  "14": "PID: 3424049092 QTR: NW SEC: 34 TWP: 24 RGE: 4"})
+    (rec,) = asyncio.run(_JsonWindow([row])._extract_all_pages())
+    assert rec.parcel_id == "3424049092"

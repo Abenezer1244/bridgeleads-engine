@@ -107,7 +107,9 @@ def _batch_completion_sweep_impl() -> None:
                     BatchRun.status == "running",
                     or_(BatchRun.claimed_at.is_(None), BatchRun.claimed_at < lease_cutoff),
                 )
-                .values(claimed_at=now, claim_token=token)
+                # Stamped when THIS claim happens (DB clock), not when the sweep
+                # began: a sweep that ran long must not hand out a short lease.
+                .values(claimed_at=func.clock_timestamp(), claim_token=token)
             ).rowcount
             db.commit()
             if not claimed:

@@ -34,10 +34,11 @@ def crawl(monkeypatch):
                       {"k": nts_crawl_heartbeat_key(_COUNTY)})
             s.commit()
 
-    def run(failed: int) -> dict:
+    def run(failed: int, undated: int = 0) -> dict:
         def _ingest(db, model, blocks, *, summary, **_k):
             summary["errored"] += failed
-            return len(blocks) - failed
+            summary["dropped_undated"] = summary.get("dropped_undated", 0) + undated
+            return len(blocks) - failed - undated
 
         monkeypatch.setattr(nts_crawler, "_ingest_pdf_blocks", _ingest)
         monkeypatch.setattr(nts_crawler, "_alert_if_crawl_barren",
@@ -296,3 +297,31 @@ def test_a_stalled_read_keeps_the_requests_exception_type():
     resp.raw = _Stalled()
     with pytest.raises(requests.exceptions.ConnectionError):
         _read_capped(resp, 1024, deadline=time.monotonic() + 60)
+
+
+
+def test_an_issue_with_an_undated_real_sale_is_not_fresh(crawl):
+    # A notice with a trustee-sale number but an unreadable date is a lost sale.
+    run, sent = crawl
+    summary = run(failed=0, undated=1)
+    assert summary["heartbeat"] is False
+    assert sent[-1] and "1 failed to save" in sent[-1]
+
+
+def test_quarantined_parcels_warn_the_customer(monkeypatch):
+    import asyncio
+
+    from src.scrapers import king_wa_tax_delinquent as king_tax
+
+    rows = [
+        _tax_row("012345678900", 2025, "R", "0000100000", "0000000000"),
+        _tax_row("022222222200", 2025, "R", "garbled", "0000000000"),
+    ]
+    s = king_tax.KingWATaxDelinquentScraper()
+    monkeypatch.setattr(s, "_iter_api_rows", lambda _where: iter(rows))  # Socrata is external
+    records = asyncio.run(s.scrape("01/01/2025", "12/31/2025"))
+    assert [r.parcel_id for r in records] == ["0123456789"]
+    assert s.scrape_warnings == [
+        "1 property was left out of these results: the county's tax data for it "
+        "could not be read, so the balance would have been wrong."
+    ]

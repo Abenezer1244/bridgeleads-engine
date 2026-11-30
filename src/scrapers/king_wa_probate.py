@@ -72,6 +72,18 @@ _PID_PATTERN = re.compile(r"PID[:\s]*(\d{6,12})", re.IGNORECASE)
 _PAGE_ROWS = 1000
 
 
+def _as_count(value) -> int | None:
+    """A DataTables count as an int: an int, or a string of digits (some portals send
+    counts as strings, which the truncation rules must not silently skip)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 def check_not_truncated(json_data: dict) -> None:
     """Raise when GetSearchResults may have cut the window short.
 
@@ -83,9 +95,9 @@ def check_not_truncated(json_data: dict) -> None:
     terminal on purpose: a retry of the same window truncates again.
     """
     returned = len(json_data.get("data") or [])
-    counts = [json_data.get(k) for k in ("recordsFiltered", "recordsTotal")]
+    counts = [_as_count(json_data.get(k)) for k in ("recordsFiltered", "recordsTotal")]
     filtered = counts[0]
-    if isinstance(filtered, int) and not isinstance(filtered, bool) and filtered > returned:
+    if filtered is not None and filtered > returned:
         # The search's own match count says rows are missing, whatever the page
         # size: a server that caps a page below _PAGE_ROWS cut the window short.
         # recordsTotal is not used here: it can be the whole table.
@@ -98,7 +110,7 @@ def check_not_truncated(json_data: dict) -> None:
     # recordsFiltered (the search's match count) wins when present; recordsTotal
     # alone counts only when no filtered count was sent.
     proof = counts[0] if "recordsFiltered" in json_data else counts[1]
-    if isinstance(proof, int) and not isinstance(proof, bool) and proof == returned:
+    if proof is not None and proof == returned:
         return
     raise RuntimeError(
         f"King LandmarkWeb: search returned a full page of {returned} rows "
@@ -142,10 +154,12 @@ def check_search_form(form: dict, doctype: str | None, date_from: str, date_to: 
         except ValueError:
             return None
 
-    got = (form.get("doctype") or "", form.get("beginDate") or "", form.get("endDate") or "")
-    want = (doctype or "", date_from, date_to)
+    got = (form.get("doctype"), form.get("beginDate") or "", form.get("endDate") or "")
+    want = (doctype, date_from, date_to)
     same_dates = (_day(got[1]), _day(got[2])) == (_day(date_from), _day(date_to)) and _day(got[1])
-    if not doctype or got[0] != doctype or not same_dates:
+    # None = nothing was selected. An empty value the scraper DID select (an "All
+    # Categories" style option) is a real choice and must match like any other.
+    if doctype is None or got[0] is None or got[0] != doctype or not same_dates:
         raise TransientScrapeError(
             "king", "landmarkweb",
             f"search form not set as requested (category/dates {got!r}, wanted {want!r}); "
@@ -797,7 +811,12 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             # Read the selected doc type and dates from the form
             form_data = await self.page.evaluate("""() => {
                 return {
-                    doctype: document.querySelector('#documentCategory-DocumentType')?.value || '',
+                    // null (not ''): no dropdown, or no option selected, must never
+                    // pass for a deliberately selected empty-valued option.
+                    doctype: (() => {
+                        const sel = document.querySelector('#documentCategory-DocumentType');
+                        return sel && sel.selectedIndex >= 0 ? sel.value : null;
+                    })(),
                     beginDate: document.querySelector('#beginDate-DocumentType')?.value || '',
                     endDate: document.querySelector('#endDate-DocumentType')?.value || '',
                 };
@@ -808,7 +827,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             json_data = await self._execute_document_search(form_data, token)
             data_rows = json_data.get("data", [])
             _logger.info(
-                "GetSearchResults: %s total, %s filtered, %d rows returned",
+                "GetSearchResults: %r total, %r filtered, %d rows returned",
                 json_data.get("recordsTotal"), json_data.get("recordsFiltered"), len(data_rows),
             )
             # Store JSON data for extraction — _extract_page reads this directly
@@ -857,7 +876,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                 retry_data = await self._execute_document_search(form_data, fresh_token)
                 retry_rows = retry_data.get("data", [])
                 _logger.info(
-                    "Retry GetSearchResults: %d total, %d rows returned",
+                    "Retry GetSearchResults: %r total, %d rows returned",
                     retry_data.get("recordsTotal", 0), len(retry_rows),
                 )
                 # The retry is now the AUTHORITATIVE attempt — adopt it even if it
@@ -956,6 +975,9 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
         page_num = 0
         max_pages = 50
 
+        # The JSON envelope is the whole window (one request for _PAGE_ROWS rows,
+        # checked by check_not_truncated): no DOM paging after it, which re-read rows.
+        json_window = getattr(self, "_json_results", None) is not None
         while page_num < max_pages:
             page_num += 1
 
@@ -970,6 +992,8 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                     new_count += 1
 
             _logger.info("Page %d — %d records with PID (total: %d)", page_num, new_count, len(all_records))
+            if json_window:
+                break
 
             if new_count == 0 and page_num > 1:
                 break
@@ -989,7 +1013,9 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
         """
         # Fast path: parse from JSON if available (Railway direct AJAX)
         json_data = getattr(self, "_json_results", None)
-        if json_data:
+        # `is not None`: an empty list is the search's authoritative "no rows", never
+        # a reason to read whatever table is on the page (another window's).
+        if json_data is not None:
             self._json_results = None  # consume once
             return self._parse_json_results(json_data)
 

@@ -581,6 +581,8 @@ class KingWATaxDelinquentScraper(BridgeScraper):
     async def scrape(self, date_from: str, date_to: str) -> list[ScrapedRecord]:
         self.report_stage("searching")
         self._deadline = time.monotonic() + _SCAN_BUDGET_S
+        # Published by the worker as job-log warnings (enrich._run_scraper).
+        self.scrape_warnings: list[str] = []
         start_year = datetime.strptime(date_from, "%m/%d/%Y").year
         end_year = datetime.strptime(date_to, "%m/%d/%Y").year
 
@@ -649,6 +651,13 @@ class KingWATaxDelinquentScraper(BridgeScraper):
         )
         # Alerts (not silent): these signal a possible parse/decode/source change.
         if stats["quarantined_amount_parcels"]:
+            n = stats["quarantined_amount_parcels"]
+            self.scrape_warnings.append(
+                f"{n:,} {'property was' if n == 1 else 'properties were'} left out of "
+                "these results: the county's tax data for "
+                f"{'it' if n == 1 else 'them'} could not be read, so the balance "
+                "would have been wrong."
+            )
             _logger.warning(
                 "King tax delinquent: %d parcel(s) held back: a charge line's amount "
                 "could not be read, so their balance would be short",

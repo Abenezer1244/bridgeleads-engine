@@ -217,3 +217,34 @@ def test_watchdog_respects_retry_backoff_but_recovers_an_overdue_retry(monkeypat
         for jid in (waiting_id, overdue_id):
             db.get(Job, jid).status = "cancelled"
         db.commit()
+
+
+def test_stuck_alert_key_stays_put_while_more_batches_age(monkeypatch):
+    # One outage, one cooldown bucket: keyed on the OLDEST stuck run, so batches that
+    # keep aging into "stuck" do not open a fresh alert every watchdog tick.
+    from src.workers import ops_alerts
+    from src.workers.scheduler_helpers.health import _alert_stuck_batch_runs
+
+    keys = []
+    monkeypatch.setattr(ops_alerts, "send_ops_alert",
+                        lambda kind, key, subject, body, **_kw: keys.append(key))
+    now = datetime.now(UTC)
+    with SyncSessionLocal() as db:
+        db.execute(update(BatchRun).where(BatchRun.status == "running").values(status="cancelled"))
+        db.commit()
+        user = _user(db)
+        oldest = _run(db, user.id, "done", now - timedelta(hours=5))
+        db.commit()
+        oldest_id, ids = oldest.id, [oldest.id]
+
+    _alert_stuck_batch_runs(now)
+    with SyncSessionLocal() as db:
+        newer = _run(db, _user(db).id, "done", now - timedelta(hours=4))
+        db.commit()
+        ids.append(newer.id)
+    _alert_stuck_batch_runs(now)
+
+    assert keys == [f"batch_runs:{oldest_id}"] * 2
+    with SyncSessionLocal() as db:
+        db.execute(update(BatchRun).where(BatchRun.id.in_(ids)).values(status="cancelled"))
+        db.commit()

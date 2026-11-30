@@ -846,8 +846,9 @@ def _crawl_pacific_publishing_pdf(
                 parse_fn=parse_fn, today=today, summary=summary,
             )
             summary["upserted"] += current_upserted
-            # The current issue's own notice failures, before the archive adds its own.
-            current_errored = summary["errored"]
+            # The current issue's own lost notices, before the archive adds its own:
+            # save failures, and real sales (ts number) whose auction date was unreadable.
+            current_errored = summary["errored"] + summary.get("dropped_undated", 0)
             db.commit()
 
         # Recovery pass. The current-issue fetch above was historically the ONLY writer
