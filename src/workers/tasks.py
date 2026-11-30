@@ -1453,56 +1453,16 @@ def run_scrape_job(self, job_id: str) -> None:
             _logger.info("Job %s: dedup step 2 — INSERT delivered_records", job_id)
             # Step 2: single batched upsert into delivered_records.
             # ON CONFLICT DO NOTHING is the atomic "claim first delivery"
-            # primitive — the unique (user_id, dedup_hash) constraint
+            # primitive — the claim's unique key (claim_scope.conflict_target)
             # guarantees exactly one winner per lead per user.
             # RETURNING tells us which hashes were actually inserted
             # (the "first delivery" ones) so we can derive duplicates
             # via set difference.
-            insert_payload = [
-                {
-                    "id": str(_uuid.uuid4()),
-                    "user_id": str(job.user_id),
-                    "dedup_hash": row.dedup_hash,
-                    "first_result_id": str(row.id),
-                    "first_job_id": job_id,
-                    "parcel_id": row.parcel_id,
-                    "property_address": row.property_address,
-                }
-                for row in fresh_rows
-            ]
-            # Batch in groups of 500 to keep the SQL statement reasonable
-            claimed_hashes: set[str] = set()
-            for j in range(0, len(insert_payload), 500):
-                chunk = insert_payload[j:j + 500]
-                values_sql = ",".join(
-                    f"(:id_{k}, :user_id_{k}, :dedup_hash_{k}, :first_result_id_{k}, "
-                    f":first_job_id_{k}, :parcel_id_{k}, :property_address_{k}, NOW())"
-                    for k in range(len(chunk))
-                )
-                params = {}
-                for k, c in enumerate(chunk):
-                    params[f"id_{k}"] = c["id"]
-                    params[f"user_id_{k}"] = c["user_id"]
-                    params[f"dedup_hash_{k}"] = c["dedup_hash"]
-                    params[f"first_result_id_{k}"] = c["first_result_id"]
-                    params[f"first_job_id_{k}"] = c["first_job_id"]
-                    params[f"parcel_id_{k}"] = c["parcel_id"]
-                    params[f"property_address_{k}"] = c["property_address"]
-
-                result = db.execute(
-                    sa_text(f"""
-                        INSERT INTO delivered_records
-                            (id, user_id, dedup_hash, first_result_id,
-                             first_job_id, parcel_id, property_address,
-                             first_delivered_at)
-                        VALUES {values_sql}
-                        ON CONFLICT (user_id, dedup_hash) DO NOTHING
-                        RETURNING dedup_hash
-                    """),
-                    params,
-                )
-                for row in result.fetchall():
-                    claimed_hashes.add(row.dedup_hash)
+            from src.workers.tasks_helpers import claim_scope
+            claimed_hashes = claim_scope.insert_claims(
+                db, job_id=job_id, user_id=str(job.user_id),
+                record_type=config.record_type, rows=fresh_rows,
+            )
             _logger.info("Job %s: dedup step 2 INSERT done — committing", job_id)
             db.commit()
             _logger.info("Job %s: dedup step 2 committed — %d claimed", job_id, len(claimed_hashes))
@@ -1559,11 +1519,12 @@ def run_scrape_job(self, job_id: str) -> None:
                             "LEFT JOIN delivered_records dr "
                             "  ON dr.user_id = CAST(:uid AS uuid) "
                             " AND dr.dedup_hash = src.dedup_hash "
+                            f" AND {claim_scope.applies_sql('dr')} "
                             "WHERE r.id = src.id "
                             "  AND r.user_id = CAST(:uid AS uuid) "
                             "  AND src.id = ANY(CAST(:ids AS uuid[]))"
                         ),
-                        {"ids": chunk, "uid": str(job.user_id)},
+                        {"ids": chunk, "uid": str(job.user_id), "rt": config.record_type},
                     )
                 db.commit()
 
