@@ -325,3 +325,22 @@ release (2d). To be decided with Codex before any 2b code.
 - Codex R3: deadline and cold retry verified; (Medium) the boot-time warm child could still linger -> reaped on
   Celery's heartbeat_sent in the worker parent (production start.sh does not pass --without-heartbeat).
 - Codex R4: GO. Its Low (the reap test did not prove a reap) fixed.
+
+## 2b-i: snohomish_v1 policy twins (2026-11-30, branch feat/snohomish-2b-policy, committed locally)
+
+- `src/api/lead_qualification.py`: `POLICY_SNOHOMISH`, `policy_of`, `stamp_snohomish` (+ record type), `snohomish_pin`,
+  `party_fingerprint`, `_snohomish_reasons`, states (owner_pending / mailing -> enrichment_pending; owner conflict ->
+  needs_review; else not_qualified), SQL twin `_snohomish_checks_sql` dispatched by policy in `qualified_sql`.
+  Qualified = 14-digit parcel, usable party, CURRENT verified evidence (owner roll, same pin, same party_fp), property
+  + mailing, event (NTS: ts_number + auction_date; tax: finite amount > 0, bill year, account number).
+- `src/workers/snohomish_owner_evidence.py`: shared pin rule, `party_fp`, `published_only` (run path) resolver.
+- Not wired: nothing stamps snohomish_v1 yet, so production behaviour is unchanged.
+- Codex R1 NO-GO (High NaN parity; Medium jsonb cast, collation, parcel rule) -> fixed; found a JSON-number pin that
+  verified in SQL only -> every evidence field must be a JSON string. R2 no High (collation, stored-row parity) ->
+  fixed. R3 GO; its Medium (tax account number) fixed. Accepted, fail-safe: `\u0000` json strings and out-of-range
+  numbers can abort a read or the evidence merge (row stays pending/held, never billed; same as the CV twin).
+- Deferred by Codex to 2b-ii: write evidence BEFORE the claim transfer (transfer filters on actionability); freeze
+  reasons with auction_date / delinquent_amount / delinquent_bill_year in the hold RETURNING; scope sibling holds per
+  policy; verify held rows stay out of billing, export and paid trace.
+- Deferred to 2c: schemas reason vocabulary (owner_pending, owner_not_on_record), jobs _shown_reasons by row policy,
+  run_breakdown vs results_category agreement, Snohomish-scoped quality monitoring; 2d: release.

@@ -28,8 +28,10 @@ constants and the caller's trusted alias.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import Boolean, literal_column
@@ -45,6 +47,17 @@ _TRIM_SQL = "E' \\t\\r\\n'"
 
 POLICY_KEY = "qualification_policy"
 POLICY_CODE_VIOLATION = "code_violation_v1"
+# Snohomish pre_foreclosure / trustee_sale / tax_delinquent (tasks/snohomish-wa-seven.md,
+# phase 2b). Stamped only while settings.SNOHOMISH_STRICT_QUALIFICATION is on.
+POLICY_SNOHOMISH = "snohomish_v1"
+POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH)
+# The record type a Snohomish row was stamped for: its event fields depend on it.
+POLICY_RECORD_TYPE_KEY = "qualification_record_type"
+SNOHOMISH_NTS_TYPES = ("pre_foreclosure", "trustee_sale")
+SNOHOMISH_TAX_TYPE = "tax_delinquent"
+# Owner-of-record evidence written by src/workers/snohomish_owner_evidence.py.
+EVIDENCE_KEY = "owner_evidence"
+EVIDENCE_SOURCE = "snohomish_owner_roll"
 PLACEHOLDER = "(enrichment unavailable)"
 
 # Mirrors of king_parcel_locate.OWNER_SOURCE / pierce_atip_owner.OWNER_SOURCE (a test pins
@@ -75,6 +88,9 @@ MISSING_PROPERTY_ADDRESS = "missing_property_address"
 MAILING_UNRESOLVED = "mailing_unresolved"
 INVALID_CASE_DATA = "invalid_case_data"
 UNSUPPORTED_SOURCE = "unsupported_source"
+# Snohomish owner-of-record reasons (snohomish_v1).
+OWNER_PENDING = "owner_pending"             # no current evidence yet: retryable
+OWNER_NOT_ON_RECORD = "owner_not_on_record"  # the roll lists no owner for the parcel
 
 # States the API shows. Derived on read, never stored: a stored state goes stale the moment
 # a sweep writes a field.
@@ -92,18 +108,36 @@ _ALIAS_RE = re.compile(r"[a-z_][a-z0-9_]*")
 # of any other shape is not a parcel, which also rejects a placeholder or a PIN that lost
 # its leading zero.
 _PARCEL_RE = re.compile(r"[0-9]{10}")
+# A Snohomish parcel is 14 digits (leading zeros kept).
+_SNOHOMISH_PIN_RE = re.compile(r"[0-9]{14}")
 _HAS_ALNUM = re.compile(r"[A-Za-z0-9]")
 
 
+def policy_of(enrichment_data: Any) -> str | None:
+    """The qualification policy the row was stamped with, or None."""
+    if not isinstance(enrichment_data, dict):
+        return None
+    policy = enrichment_data.get(POLICY_KEY)
+    return policy if policy in POLICIES else None
+
+
 def is_subject(enrichment_data: Any) -> bool:
-    """True when the row was stamped for qualification at insert."""
-    return isinstance(enrichment_data, dict) and enrichment_data.get(POLICY_KEY) == POLICY_CODE_VIOLATION
+    """True when the row was stamped for qualification (any policy)."""
+    return policy_of(enrichment_data) is not None
 
 
 def stamp(enrichment_data: Any) -> dict:
     """enrichment_data with the code-violation policy stamped (a new dict)."""
     out = dict(enrichment_data) if isinstance(enrichment_data, dict) else {}
     out[POLICY_KEY] = POLICY_CODE_VIOLATION
+    return out
+
+
+def stamp_snohomish(enrichment_data: Any, record_type: str) -> dict:
+    """enrichment_data with the Snohomish policy and its record type stamped (a new dict)."""
+    out = dict(enrichment_data) if isinstance(enrichment_data, dict) else {}
+    out[POLICY_KEY] = POLICY_SNOHOMISH
+    out[POLICY_RECORD_TYPE_KEY] = record_type
     return out
 
 
@@ -163,11 +197,76 @@ def shown_parcel(row: Any) -> str | None:
     return pin
 
 
+def snohomish_pin(parcel_id: Any) -> str | None:
+    """A Snohomish parcel as its 14 digits (dashes and spaces dropped), else None.
+
+    The one normalisation the evidence writer, the Python twin and the SQL twin share."""
+    if not isinstance(parcel_id, str):
+        return None
+    pin = parcel_id.strip(_TRIM).replace("-", "").replace(" ", "")
+    return pin if pin.isascii() and _SNOHOMISH_PIN_RE.fullmatch(pin) else None
+
+
+def party_fingerprint(party_name: Any) -> str | None:
+    """sha256 hex of the party name exactly as stored: evidence is valid only for it."""
+    if not isinstance(party_name, str):
+        return None
+    return hashlib.sha256(party_name.encode("utf-8")).hexdigest()
+
+
+def _snohomish_reasons(row: Any, ed: dict) -> list[str]:
+    reasons: list[str] = []
+    pin = snohomish_pin(_field(row, "parcel_id"))
+    if pin is None:
+        reasons.append(PARCEL_UNRESOLVED)
+    party = _str(_field(row, "party_name"))
+    if not _usable(party):
+        reasons.append(MISSING_OWNER)
+    if pin is not None and _usable(party):
+        evidence = ed.get(EVIDENCE_KEY)
+        evidence = evidence if isinstance(evidence, dict) else {}
+        current = (evidence.get("source") == EVIDENCE_SOURCE
+                   and evidence.get("pin") == pin
+                   and evidence.get("party_fp") == party_fingerprint(party))
+        match = evidence.get("match") if current else None
+        if match in ("review", "mismatch"):
+            reasons.append(OWNER_CONFLICT)
+        elif match in ("absent", "no_parcel"):
+            reasons.append(OWNER_NOT_ON_RECORD)
+        elif match != "verified":
+            reasons.append(OWNER_PENDING)   # none yet, unavailable, or for another party/parcel
+    if not _usable(_str(_field(row, "property_address"))):
+        reasons.append(MISSING_PROPERTY_ADDRESS)
+    if not _usable(_str(_field(row, "mailing_address"))):
+        reasons.append(MAILING_UNRESOLVED)
+    record_type = ed.get(POLICY_RECORD_TYPE_KEY)
+    if record_type in SNOHOMISH_NTS_TYPES:
+        nts = ed.get("nts_source") if isinstance(ed.get("nts_source"), dict) else {}
+        has_event = (_usable(_str(ed.get("ts_number"))) or _usable(_str(nts.get("ts_number"))))
+        has_event = has_event and _field(row, "auction_date") is not None
+    elif record_type == SNOHOMISH_TAX_TYPE:
+        amount = _field(row, "delinquent_amount")
+        # numeric accepts NaN, and Postgres ranks it above every number: never an amount.
+        amount = amount if isinstance(amount, Decimal) else (
+            Decimal(str(amount)) if isinstance(amount, (int, float)) else None)
+        has_event = (amount is not None and amount.is_finite() and amount > 0
+                     and _field(row, "delinquent_bill_year") is not None
+                     and _usable(_str(ed.get("account_number"))))
+    else:
+        has_event = False
+    if not has_event:
+        reasons.append(INVALID_CASE_DATA)
+    return reasons
+
+
 def qualification_reasons(row: Any) -> list[str]:
     """Why a subject row is not a deliverable lead; [] when it qualifies or is not subject."""
     ed = _field(row, "enrichment_data")
-    if not is_subject(ed):
+    policy = policy_of(ed)
+    if policy is None:
         return []
+    if policy == POLICY_SNOHOMISH:
+        return _snohomish_reasons(row, ed)
     reasons: list[str] = []
     expected_owner_source = OWNER_SOURCE_BY_SOURCE.get(_str(ed.get("source")) or "")
     if expected_owner_source is None:
@@ -213,7 +312,8 @@ HOLD_KEY = "qualification_hold"
 
 def hold_record(row: Any) -> dict:
     """The value the hold step freezes under HOLD_KEY for a held row."""
-    return {"reasons": qualification_reasons(row), "policy": POLICY_CODE_VIOLATION}
+    return {"reasons": qualification_reasons(row),
+            "policy": policy_of(_field(row, "enrichment_data")) or POLICY_CODE_VIOLATION}
 
 
 def qualification_state(row: Any) -> str | None:
@@ -224,13 +324,18 @@ def qualification_state(row: Any) -> str | None:
     needs_review: the location is ambiguous or the owner does not tie to the parcel.
     """
     ed = _field(row, "enrichment_data")
-    if not is_subject(ed):
+    policy = policy_of(ed)
+    if policy is None:
         return None
     reasons = qualification_reasons(row)
     if not reasons:
         return QUALIFIED
     if ADDRESS_AMBIGUOUS in reasons or OWNER_CONFLICT in reasons:
         return NEEDS_REVIEW
+    if policy == POLICY_SNOHOMISH:
+        # Evidence still to come (or a mailing the recovery sweep can find): retryable.
+        return (ENRICHMENT_PENDING if set(reasons) <= {OWNER_PENDING, MAILING_UNRESOLVED}
+                else NOT_QUALIFIED_STATE)
     retryable = {MISSING_OWNER, MAILING_UNRESOLVED}
     owner_settled = _str(ed.get("cv_owner_recovery_outcome")) in ("not_on_record", "gave_up")
     if set(reasons) <= retryable and not owner_settled:
@@ -253,6 +358,52 @@ def _btrim(col: str) -> str:
 
 def _usable_sql(col: str) -> str:
     return f"({_btrim(col)} <> '{PLACEHOLDER}' AND {_btrim(col)} ~ '[A-Za-z0-9]')"
+
+
+def _snohomish_checks_sql(alias: str) -> str:
+    """The snohomish_v1 checks over ``alias``, all of which must hold (the SQL twin of
+    _snohomish_reasons returning []).
+
+    Reads only the fields it needs with ``json`` operators: casting the whole document to
+    jsonb can throw on an unrelated out-of-range number (Codex). Every evidence field must
+    be a JSON string, as Python compares strings (``->>`` would turn the number
+    30061400301600 into matching text). Digits are judged under the C collation, like
+    Python's ASCII check. No regex braces: callers run this through str.format."""
+    ed = f"{alias}.enrichment_data"
+    raw_pin = f"replace(replace({_btrim(f'{alias}.parcel_id')}, '-', ''), ' ', '')"
+    pin_ok = f"(length({raw_pin}) = 14 AND {raw_pin} COLLATE \"C\" ~ '^[0-9]+$')"
+    ev = f"({ed} -> '{EVIDENCE_KEY}')"
+
+    def ev_str(field: str) -> str:
+        # Exact, byte-wise equality like Python's, whatever collation the column inherits.
+        return f"(json_typeof({ev}->'{field}') = 'string' AND {ev}->>'{field}' COLLATE \"C\""
+
+    rt = f"(({ed}->>'{POLICY_RECORD_TYPE_KEY}') COLLATE \"C\")"
+    nts_types = ", ".join(f"'{t}'" for t in SNOHOMISH_NTS_TYPES)
+    top_ts = f"({ed}->>'ts_number')"
+    nested_ts = f"({ed}->'nts_source'->>'ts_number')"
+    ts_ok = (f"((json_typeof({ed}->'ts_number') = 'string' AND {_usable_sql(top_ts)}) OR "
+             f"(json_typeof({ed}->'nts_source'->'ts_number') = 'string' AND {_usable_sql(nested_ts)}))")
+    amount = f"{alias}.delinquent_amount"
+    account = f"({ed}->>'account_number')"
+    event_ok = (
+        f"(({rt} IN ({nts_types}) AND {ts_ok} AND {alias}.auction_date IS NOT NULL) OR "
+        f"({rt} = '{SNOHOMISH_TAX_TYPE}' AND {amount} <> 'NaN'::numeric AND {amount} > 0 "
+        f"AND {alias}.delinquent_bill_year IS NOT NULL "
+        f"AND json_typeof({ed}->'account_number') = 'string' AND {_usable_sql(account)}))"
+    )
+    return " AND ".join((
+        pin_ok,
+        _usable_sql(f"{alias}.party_name"),
+        f"json_typeof({ev}) = 'object'",
+        f"{ev_str('source')} = '{EVIDENCE_SOURCE}')",
+        f"{ev_str('pin')} = {raw_pin})",
+        f"{ev_str('party_fp')} = encode(sha256(convert_to({alias}.party_name, 'UTF8')), 'hex'))",
+        f"{ev_str('match')} = 'verified')",
+        _usable_sql(f"{alias}.property_address"),
+        _usable_sql(f"{alias}.mailing_address"),
+        event_ok,
+    ))
 
 
 def qualified_sql(alias: str) -> str:
@@ -287,8 +438,11 @@ def qualified_sql(alias: str) -> str:
     ))
     # COALESCE to false: a missing parcel makes the owner_pin comparison NULL, and a NULL
     # here would make NOT qualified NULL too, so the hold step would skip the row.
-    return (f"(COALESCE({ed}->>'{POLICY_KEY}', '') <> '{POLICY_CODE_VIOLATION}' "
-            f"OR COALESCE(({checks}), false))")
+    policy = f"COALESCE({ed}->>'{POLICY_KEY}', '')"
+    policies = ", ".join(f"'{p}'" for p in POLICIES)
+    return (f"({policy} NOT IN ({policies}) "
+            f"OR ({policy} = '{POLICY_CODE_VIOLATION}' AND COALESCE(({checks}), false)) "
+            f"OR ({policy} = '{POLICY_SNOHOMISH}' AND COALESCE(({_snohomish_checks_sql(alias)}), false)))")
 
 
 def qualified_condition():

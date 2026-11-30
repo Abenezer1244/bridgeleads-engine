@@ -21,11 +21,16 @@ party is hashed with the same key just for the comparison.
 from __future__ import annotations
 
 import json
-import re
 from datetime import UTC, datetime
 
 from sqlalchemy import text
 
+from src.api.lead_qualification import (
+    EVIDENCE_KEY,
+    EVIDENCE_SOURCE,
+    party_fingerprint,
+    snohomish_pin,
+)
 from src.utils.logger import setup_logger
 from src.utils.owner_name_match import match_parties, parse_parties
 
@@ -33,13 +38,10 @@ _logger = setup_logger("worker.snohomish_owner_evidence")
 
 COUNTY = "snohomish"
 RECORD_TYPES = frozenset({"pre_foreclosure", "trustee_sale", "tax_delinquent"})
-EVIDENCE_KEY = "owner_evidence"
-SOURCE = "snohomish_owner_roll"
+SOURCE = EVIDENCE_SOURCE
 ABSENT = "absent"
 UNAVAILABLE = "unavailable"
 NO_PARCEL = "no_parcel"
-
-_PARCEL = re.compile(r"[0-9]{14}")
 
 # One statement for the whole job. A row is written only if its parcel and party are still
 # the ones the evidence was computed from, and only if enrichment_data is an object or
@@ -64,17 +66,21 @@ def applies(county: str | None, record_type: str | None) -> bool:
     return (county or "").strip().lower() == COUNTY and record_type in RECORD_TYPES
 
 
-def _pin(parcel_id: str | None) -> str | None:
-    """The 14-digit parcel, dashes and spaces removed; None for anything else."""
-    digits = re.sub(r"[-\s]", "", parcel_id or "")
-    return digits if _PARCEL.fullmatch(digits) else None
-
-
-def record_owner_evidence(db, job_id: str, user_id: str) -> dict[str, int]:
+def record_owner_evidence(db, job_id: str, user_id: str, *, published_only: bool = False
+                          ) -> dict[str, int]:
     """Write owner evidence on every row of ``job_id`` owned by ``user_id``; return counts
     per match outcome. Filtered by user_id as well as RLS (belt and suspenders). The caller
-    commits."""
+    commits.
+
+    ``published_only`` is the run path (strict qualification, before the hold step): it
+    reads only the already published owner index within its time budget and never
+    downloads or builds (snohomish_owner_roll.resolve_owners_published). The backfill
+    task after DONE may build. Each record names the parcel (``pin``, the policy's own
+    normalisation) and the exact party (``party_fp``) it was computed for, so evidence
+    for another parcel or a later-renamed party never counts."""
     from src.scrapers.enrichment import snohomish_owner_roll as owners
+
+    resolve = owners.resolve_owners_published if published_only else owners.resolve_owners
 
     rows = db.execute(
         text("SELECT id::text, parcel_id, party_name FROM results "
@@ -83,8 +89,8 @@ def record_owner_evidence(db, job_id: str, user_id: str) -> dict[str, int]:
     ).all()
     if not rows:
         return {}
-    pins = {r[0]: _pin(r[1]) for r in rows}
-    answers = owners.resolve_owners(sorted({p for p in pins.values() if p}))
+    pins = {r[0]: snohomish_pin(r[1]) for r in rows}
+    answers = resolve(sorted({p for p in pins.values() if p}))
     h = owners.hasher()
     now = datetime.now(UTC).isoformat()
     counts: dict[str, int] = {}
@@ -104,7 +110,8 @@ def record_owner_evidence(db, job_id: str, user_id: str) -> dict[str, int]:
         payload.append({
             "id": row_id, "parcel_id": parcel_id or "", "party_name": party or "",
             "evidence": {"source": SOURCE, "revision": revision, "pin": pin,
-                         "match": match, "checked_at": now},
+                         "party_fp": party_fingerprint(party), "match": match,
+                         "checked_at": now},
         })
         counts[match] = counts.get(match, 0) + 1
     db.execute(_WRITE_SQL, {"key": EVIDENCE_KEY, "rows": json.dumps(payload),
