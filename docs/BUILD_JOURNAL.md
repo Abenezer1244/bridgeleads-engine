@@ -19,6 +19,56 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-11-29 — King seven-type audit: recorder, batch, tax, notice-crawl and run-gate reliability
+
+**Built (branch `feat/king-wa-seven-record-types-reliability`, local commits only, not pushed):** plan and
+findings in `tasks/todo.md` (King section).
+- Phase 1 `b64820dc`: a failed King LandmarkWeb 90-day window fails the run (was skipped, DONE short); a full
+  1000-row page needs a count that proves it complete. Batch completion sweep: no LIMIT on selection, ordered
+  least-recently-claimed, finalizes 20; a failing finalize keeps its lease; recovery sweep + watchdog respect
+  `next_retry_at`; stuck-running batch alert (>3h).
+- Phase 2a `3eb67333`: King tax Socrata outage after page retries is transient (bounded worker retry); stale
+  trustee cache with sales warns the customer; daily deferred-lookup backlog alert (reuses the owner/property
+  sweeps' own `_ELIGIBLE_ROW`).
+- Phase 2c `329be372`, `af4da154`, `0b3901d5`: recorder one-day range, form readback before submit, 408/429/5xx
+  retried, short page vs recordsFiltered, death-certificate party orientation, PID in a later cell; notice issue
+  fresh only when every notice saved; unreadable tax charge quarantines its parcel (window-aware, canary);
+  25-min tax scan deadline incl. an opt-in `safe_get(deadline=)`; saved scrapers for a type no connector serves
+  are refused on Run now (422), skipped by the scheduler, and blocked at batch fan-out with the reason.
+- Adversarial `af9a9ef8` + merge `7651b718` (origin/main 37e1bd98; conflict in nts_crawler.py keeps main's
+  stale-issue rule and this branch's lost-notice rule).
+
+**Tried / Decided:** per-type Codex reviews returned NOT READY for six types; 11 defects were verified in code
+and fixed one by one. Rejected "Tracerfy reachable for King" (skip trace is the opt-in paid customer feature).
+Kept on purpose: a notice that fails every week keeps the cache not-fresh (honest; alerts). D1 reports an
+unavailable type under the existing `config_inactive` eligibility code so the API Literal and frontend did not
+change.
+
+**Failed / caught:** Codex rounds caught, among others: test fixtures touching the live Redis gate and alert
+routes; backlog alert counting rows the sweeps skip by design (fixed by reusing their predicates instead of
+hand-copying rules four rounds running); a 402 for an unavailable type; plan-block and run-slot precedence in
+batch fan-out; tax quarantine failing a legitimate empty scan; a dripping or late-EOF body overrunning the scan
+deadline. My own mistakes: scripted edits that turned `
+` escapes into literal newlines (twice), a JS regex
+inside a non-raw Python string (SyntaxWarning), gate EXPECTs written as regex when they are literal, and a
+`codex exec` that hung 2h reading stdin (always pass `< /dev/null`).
+
+**Pending / Handoff (owner):** live checks before relying on R2/R4: LandmarkWeb `#documentCategory` option
+values, date readback and what `recordsFiltered` counts (first live run logs both counts). Phase 2b (CV failed
+jurisdiction in the batch summary). Owner decisions: hold+late-bill King tax leads without an owner; dedup scope
+by record type; 2Captcha on the King recorder vs the brief's CAPTCHA rule. Open Codex items (not regressions
+except as noted): worker claim ignores `next_retry_at` on duplicate delivery; 90-min parent cutoff vs child
+retries and the forced-finalize race; batch sweep now scans every running parent each minute and a failed
+finalize waits for lease expiry (new cost/latency); backlog scan DB cost (needs EXPLAIN on a replica); a
+scheduled run for an unavailable type is skipped with a log line only (was a visible failed job); gzip/header
+trickle can still overrun the tax deadline. Playwright QA not run. Production baseline report not run (Claude
+cannot read prod).
+
+**Facts learned:** King recorder production path is always the JSON fetch (submit sets `_json_results` or
+raises); DOM extraction only ran after it by accident. `ClarkWaProbateScraper` (king_wa_probate.py) is not the
+live Clark recorder (`clark_wa.py` is, per migration 082) - confirm in `county_connectors` before deleting it.
+`ops_alerts` writes an audit row for every call, so tests must count rows written after their own start.
+
 ## 2026-11-28 — Snohomish seven-type audit + Phase 1 reliability fixes (PR #685)
 
 **Built (branch `feat/snohomish-wa-seven-record-types-reliability`, not pushed):** plan and baseline in

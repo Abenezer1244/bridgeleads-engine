@@ -80,6 +80,10 @@ Batch 2c-b notes: T1 heartbeat needs a fully saved issue (partial alert opt-in, 
 
 D1 notes: one rule (registry.unavailable_record_type = the worker's pick_connector) gates Run now (422 with the sentence; run slot named first), the scheduler (skip + log) and batch fan-out (no Job; failed_children reason + code type_unavailable, counted in children_failed; plan blocks and in-flight children keep their own reasons). Eligibility reports it under the existing config_inactive code, so the API Literal and frontend are unchanged. Files: 5 src + 3 test (over the 5-file phase cap; one logical change).
 
+### Adversarial review (2026-11-29)
+- Round 1 DO NOT SHIP (7 High, 4 Medium, 1 Low; most pre-existing or needs-live-check). Fixed: JSON result is the whole window, null readback, string counts, lease stamp, undated sale = lost, tax customer warning, oldest-run alert key (af9a9ef8). Merged origin/main (7651b718, nts_crawler conflict kept both rules).
+- Round 3 verdict SHIP (against main 37e1bd98). Open items and live checks: see docs/BUILD_JOURNAL.md 2026-11-29.
+
 ### Phase 2b (needs owner OK: API/FE change)
 - [ ] Codex P2: a failed CV jurisdiction (partial scrape) reaches the batch summary, not only the child job log
 - [ ] Items 5, 6 only on owner decision
