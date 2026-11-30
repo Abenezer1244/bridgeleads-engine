@@ -433,6 +433,20 @@ def warm() -> bool:
         return False
 
 
+def ensure_spawn_importable() -> None:
+    """Put the project root on sys.path so a SPAWNED child can import ``src``.
+
+    A spawned child imports its target's module afresh with the parent's sys.path.
+    Celery puts the app directory on sys.path only while it loads `-A src.workers`, then
+    removes it, so in production the warm child died with "No module named 'src'"
+    (2026-11-30) and the index was never warmed."""
+    import sys
+
+    root = str(Path(__file__).resolve().parents[3])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+
+
 def warm_in_background() -> None:
     """Start ``warm`` in a separate SPAWNED process, so worker boot never waits on the
     download, and the build's memory and CPU stay out of the Celery parent: a thread
@@ -440,6 +454,7 @@ def warm_in_background() -> None:
     replacement child (Codex). The OS build lock keeps it from racing a backfill."""
     import multiprocessing
 
+    ensure_spawn_importable()
     # Reaps an earlier, finished warm (else it stays a zombie entry until the worker
     # exits; at most one per container start).
     multiprocessing.active_children()
