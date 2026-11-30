@@ -12,6 +12,7 @@ from src.config.constants import (
     ZOMBIE_UNSTARTED_MINUTES,
 )
 from src.utils.logger import setup_logger
+from src.workers.scheduler_helpers.batch import BATCH_HARD_FORCE_MINUTES, BATCH_LEASE_MINUTES
 
 _logger = setup_logger("worker.scheduler")
 
@@ -409,9 +410,10 @@ def _watchdog_stuck_jobs_impl() -> None:
     _alert_deferred_backlog(now)
 
 
-# Past the 90-min force-finalize plus a full 30-min lease plus slack, a 'running'
-# batch means finalize itself keeps failing (it only logs and retries).
-_BATCH_STUCK_AFTER = timedelta(hours=3)
+# Past the hard force-finalize (BATCH_HARD_FORCE_MINUTES) plus a full 30-min lease
+# plus slack, a 'running' batch means finalize itself keeps failing (it only logs and
+# retries). Before that a batch may still be waiting out a child's retries.
+_BATCH_STUCK_AFTER = timedelta(minutes=BATCH_HARD_FORCE_MINUTES + BATCH_LEASE_MINUTES + 15)
 
 
 def _alert_stuck_batch_runs(now: datetime) -> list[str]:
