@@ -19,6 +19,33 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-11-30 — Pierce: CAPTCHA kept, dead name-reading lookup removed (#694), strict-rule trial, last source checks
+
+**Owner decisions:** keep CAPTCHA solving for the live Pierce ATIP address fallback (it supplied an address
+for 105 Pierce rows since July, 20 delivered; last needed 2026-11-04). `CAPTCHA_ENABLED` is shared with
+Asotin's live lis pendens scraper, so a global off switch would break Asotin.
+**Shipped:** #694 (live d18a9233) deleted `src/scrapers/enrichment/parcel.py::enrich_parcel`, which had no
+caller and held a second ATIP path that solved a reCAPTCHA and read the taxpayer name (outside the
+RCW 42.56.070(8) clearance, which covers Tacoma code-violation owner naming only) plus an unused Regrid call.
+**Strict-rule trial:** `scripts/strict_lite_report.py` (read-only, counts and row ids only) measures a
+stricter rule for probate / pre_foreclosure / divorce / trustee_sale: parcel + property + mailing + date +
+party, no assessor owner. Pierce, last 90 days: 1 of 1,473 delivered leads newly held (a pre_foreclosure
+lead with no mailing address). No-address leads are already held and unbilled (verified per job: billed =
+non-duplicate - no-address). All counties (parcel + property + mailing): Kitsap 38/38, Okanogan 10/10,
+Island 6/6 would lose every lead. Recommendation (Claude + Codex): keep the strict policy for code
+violations only; the code-violation "verified owner" element is not available for these types without counsel.
+**Caught & fixed:** the first trial run counted 5 complete Pierce auction leads as parcel-less: their
+notices print the parcel with dashes (kept as printed since #184). The report now judges the digits. Codex
+NO-GO x2 on the report (tenant join on scraper_configs; withheld and privacy-suppressed rows counted), then GO.
+**Crawler wording:** an undated NTS drop no longer says "parser gap, lead lost": a notice can also print no
+sale date (Tacoma 26-18955, "will on sell"). Behaviour and the `dropped_undated` counter are unchanged.
+**Sources checked by hand:** Puyallup's permit portal sits behind a bot-protection challenge (not bypassed;
+blocked for us, like Spokane). Sumner's EnerGov public search has no code-case module (permit, plan,
+inspection, request, project only). Neither city is a code-violation source.
+**Past-sale repair re-check:** 0 rows after the 2026-11-29 and 2026-11-30 match beats.
+
+---
+
 ## 2026-11-29 — King seven-type audit: recorder, batch, tax, notice-crawl and run-gate reliability
 
 **Built (branch `feat/king-wa-seven-record-types-reliability`, local commits only, not pushed):** plan and
