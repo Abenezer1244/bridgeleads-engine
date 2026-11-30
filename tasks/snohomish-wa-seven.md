@@ -368,3 +368,21 @@ release (2d). To be decided with Codex before any 2b code.
   lookup (2 s cooperative budget); a missed heartbeat retries next tick, far below the watchdog threshold.
 - Switch stays OFF in production until 2c (readers: reason vocabulary, jobs shown reasons by row policy, quality
   monitoring) and 2d (owner retry + policy-aware late release).
+
+### 2b shipped (2026-11-30)
+- PR #698 merged 15:25:56 UTC (3e6480a1); api/worker/beat deployed SUCCESS 15:25:58. Verified read-only: switch unset
+  (settings False in the worker), prepare_run present in the container, owner index rebuilt 15:26 (rev 1796040465000,
+  315,725 parcels, coverage 0.9971, 0700/0600), alembic 176, 0 snohomish_v1-stamped rows, worker logs clean.
+
+## 2c: readers (2026-11-30, branch feat/snohomish-2c-readers)
+- [x] API reason codes owner_pending / owner_not_on_record (schemas + schema/openapi.json regenerated).
+- [x] jobs._shown_reasons: frozen hold reasons only when the hold's policy is the row's policy.
+- [x] Held back list also lists an unqualified snohomish_v1 prior-run copy without a no_address hold (CASE-guarded);
+  agrees with run_breakdown and shown_condition. Held/no-address/late tab counts are 0 until the run delivered.
+- [x] qualification_quality: unheld_unqualified / outbound_held / released_without_charge cover Snohomish strict
+  runs (outbound also catches unqualified strict copies, live); yield, reasons and unstamped stay CV-only.
+- Tests: tests/test_snohomish_results_api.py (real GET /results), Snohomish cases in test_qualification_quality.py.
+  Regression set 1308 passed. Codex consult adopted; review r1 NO-GO (4 Medium), r2 GO.
+- Open Lows: FE deep-link redirect on a zero count mid-run; frozen-snapshot GET breakdown test; skip the count
+  aggregate before done. FE (bridgeleads-web lib/held-reasons.ts) needs labels for the two codes and honest
+  enrichment_pending copy before the switch flips. Switch stays OFF until 2d (owner retry + late release).

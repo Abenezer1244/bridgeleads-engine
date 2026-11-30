@@ -53,7 +53,7 @@ def test_the_api_vocabulary_is_the_policy_vocabulary():
     assert set(QualificationReason.__args__) == {
         lq.MISSING_OWNER, lq.OWNER_CONFLICT, lq.PARCEL_UNRESOLVED, lq.ADDRESS_AMBIGUOUS,
         lq.MISSING_PROPERTY_ADDRESS, lq.MAILING_UNRESOLVED, lq.INVALID_CASE_DATA,
-        lq.UNSUPPORTED_SOURCE}
+        lq.UNSUPPORTED_SOURCE, lq.OWNER_PENDING, lq.OWNER_NOT_ON_RECORD}
 
 
 @pytest.mark.asyncio

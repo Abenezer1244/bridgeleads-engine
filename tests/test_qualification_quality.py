@@ -458,3 +458,66 @@ async def test_a_hold_released_without_a_late_charge_is_a_breach(db, business_us
     found = _mine(_measure(qq.gate_invariants), job)
     assert found["released_without_charge"] == {job: 1}
     assert found["unheld_unqualified"] == {}
+
+
+# ── Snohomish strict runs (snohomish_v1, phase 2c) ───────────────────────────
+
+def _snoho(match: str | None) -> dict:
+    from decimal import Decimal
+
+    from src.api.lead_qualification import party_fingerprint, stamp_snohomish
+
+    pin = f"{90_000_000_000_000 + uuid.uuid4().int % 9_000_000_000_000:014d}"
+    ed = stamp_snohomish({"account_number": pin}, "tax_delinquent")
+    if match is not None:
+        ed["owner_evidence"] = {"source": "snohomish_owner_roll", "pin": pin,
+                                "party_fp": party_fingerprint("JANE DOE"), "match": match}
+    return {"party_name": "JANE DOE", "parcel_id": pin,
+            "property_address": "1 STRICT AVE, EVERETT, WA 98201",
+            "mailing_address": "PO BOX 1, EVERETT, WA 98201",
+            "delinquent_amount": Decimal("1059.02"), "delinquent_bill_year": 2025,
+            "enrichment_data": ed}
+
+
+@pytest.mark.asyncio
+async def test_a_snohomish_strict_row_left_unheld_is_a_breach_and_unstamped_is_not(db, business_user):
+    cfg = await _config(db, business_user, record_type="tax_delinquent")
+    await db.execute(text("UPDATE scraper_configs SET county = ' Snohomish ' WHERE id = :i"),
+                     {"i": cfg.id})
+    await db.commit()
+    job = await _job(db, business_user, cfg)
+    uid = business_user.id
+    await _row(db, job, uid, _snoho("mismatch"))                                  # breach
+    await _row(db, job, uid, _snoho("absent"), mark=NOT_QUALIFIED)                # held: fine
+    await _row(db, job, uid, _snoho("verified"))                                  # qualified: fine
+    await _row(db, job, uid, _snoho("absent"),                                    # released, never charged
+               hold={"reasons": ["owner_not_on_record"], "policy": "snohomish_v1"})
+    legacy = _snoho(None)
+    legacy["enrichment_data"] = {"account_number": legacy["parcel_id"]}           # switch off: unstamped
+    await _row(db, job, uid, legacy)
+    found = _mine(_measure(qq.gate_invariants), job)
+    assert found["unheld_unqualified"] == {job: 2}
+    assert found["released_without_charge"] == {job: 1}
+    assert found["unstamped"] == {} and found["outbound_held"] == {}
+
+
+@pytest.mark.asyncio
+async def test_outbound_work_on_an_unqualified_snohomish_copy_is_a_breach(db, business_user, starter_user):
+    cfg = await _config(db, business_user, record_type="tax_delinquent")
+    await db.execute(text("UPDATE scraper_configs SET county = 'snohomish' WHERE id = :i"),
+                     {"i": cfg.id})
+    await db.commit()
+    job = await _job(db, business_user, cfg)
+    uid = business_user.id
+    copy = {"is_duplicate": True, "duplicate_reason": "prior_run"}
+    bad = await _row(db, job, uid, _snoho("mismatch"), **copy)
+    traced = await _row(db, job, uid, _snoho("absent"), **copy)
+    fine = await _row(db, job, uid, _snoho("verified"), **copy)
+    foreign = await _row(db, job, uid, _snoho("mismatch"), **copy)
+    for rid, user_id in ((bad, uid), (fine, uid), (foreign, starter_user.id)):
+        db.add(DialerDelivery(id=str(uuid.uuid4()), job_id=job, result_id=rid, user_id=user_id,
+                              scraper_config_id=cfg.id, vendor_id="phoneburner", status="delivered"))
+    db.add(PendingSkipTraceRow(id=str(uuid.uuid4()), job_id=job, result_id=traced, user_id=uid,
+                               property_address="1 STRICT AVE", status="submitted"))
+    await db.commit()
+    assert _mine(_measure(qq.gate_invariants), job)["outbound_held"] == {job: 2}

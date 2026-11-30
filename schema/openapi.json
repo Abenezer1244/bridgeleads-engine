@@ -4930,7 +4930,9 @@
                     "missing_property_address",
                     "mailing_unresolved",
                     "invalid_case_data",
-                    "unsupported_source"
+                    "unsupported_source",
+                    "owner_pending",
+                    "owner_not_on_record"
                   ],
                   "type": "string"
                 },

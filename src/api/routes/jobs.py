@@ -53,8 +53,8 @@ from src.api.lead_actionability import (
 )
 from src.api.lead_qualification import (
     HOLD_KEY,
-    POLICY_CODE_VIOLATION,
     is_subject,
+    policy_of,
     qualification_reasons,
     qualification_state,
 )
@@ -895,6 +895,11 @@ async def get_results(
                 tax_cap_condition(today),
             )
         )).one()
+        if not _run_delivered(job):
+            # The three lists list nothing until the run delivered (N-03 above), so their
+            # tab numbers say nothing either: a strict row is stamped while saving, before
+            # the run decides it (Codex 2c).
+            no_address_count = not_qualified_count = late_delivered_count = 0
         delivered_buckets = {
             bucket: getattr(counts_row, f"delivered_{bucket}") for bucket, _ in _CONTACT_BUCKETS
         }
@@ -1152,7 +1157,7 @@ _REASON_CODES = frozenset(get_args(QualificationReason))
 
 
 def _shown_reasons(row: Result) -> list[str]:
-    """Why a code violation is not delivered. For a row this run held, the reasons the
+    """Why a lead under a qualification policy is not delivered. For a row this run held, the reasons the
     hold step froze with the mark (#547): why it WAS held, even after a later sweep or
     run changed the row. State stays live, so a row completed since reads "qualified"
     with the reasons it was held for. Live reasons instead when there is no usable
@@ -1160,7 +1165,9 @@ def _shown_reasons(row: Result) -> list[str]:
     (Codex). Only known codes are echoed, so a malformed record can never fail the page."""
     ed = row.enrichment_data
     hold = ed.get(HOLD_KEY) if isinstance(ed, dict) and ed.get(DELIVERY_EXCLUDED_KEY) == NOT_QUALIFIED else None
-    if isinstance(hold, dict) and hold.get("policy") == POLICY_CODE_VIOLATION:
+    # Only a record frozen under the row's own policy (code_violation_v1 or snohomish_v1).
+    policy = policy_of(ed)
+    if policy is not None and isinstance(hold, dict) and hold.get("policy") == policy:
         frozen = hold.get("reasons")
         known = [r for r in frozen if isinstance(r, str) and r in _REASON_CODES] if isinstance(frozen, list) else []
         if known:
