@@ -66,7 +66,7 @@ pillow==13.0.0
 tzdata==2026.5
 
 # Storage (Cloudflare R2 / S3-compatible)
-boto3==1.43.60               # service-model churn only for our S3-compatible R2 use (upload + presigned GET)
+boto3==1.44.12               # service-model churn only for our S3-compatible R2 use (upload + presigned GET)
 
 # Email
 resend==2.7.0
