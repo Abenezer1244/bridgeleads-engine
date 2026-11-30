@@ -50,8 +50,12 @@ from src.api.lead_actionability import delivery_excluded_sql, not_qualified_excl
 from src.api.lead_qualification import (
     HOLD_KEY,
     OWNER_SOURCE_BY_SOURCE,
+    POLICIES,
     POLICY_CODE_VIOLATION,
     POLICY_KEY,
+    POLICY_SNOHOMISH,
+    SNOHOMISH_NTS_TYPES,
+    SNOHOMISH_TAX_TYPE,
     qualified_sql,
 )
 from src.utils.logger import setup_logger
@@ -88,6 +92,25 @@ _SUBJECT = f"(r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}')"
 # reaches results through its job_id index; nothing scans results across record types.
 _CV_JOBS = ("JOIN jobs j ON j.id = r.job_id "
             "JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.record_type = 'code_violation'")
+# The held-row invariants cover every policy's runs: code violations, and Snohomish's
+# strict types (the same county normalisation and types as the writer,
+# snohomish_owner_evidence.applies). Yield, reasons and `unstamped` stay code-violation
+# only: a Snohomish run is legitimately unstamped while its switch is off.
+_POLICY_SUBJECT = (f"(r.enrichment_data->>'{POLICY_KEY}' IN "
+                   f"({', '.join(repr(p) for p in POLICIES)}))")
+_SNOHOMISH_TYPES = ", ".join(repr(t) for t in (*SNOHOMISH_NTS_TYPES, SNOHOMISH_TAX_TYPE))
+_POLICY_JOBS = ("JOIN jobs j ON j.id = r.job_id "
+                "JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND "
+                "(sc.record_type = 'code_violation' OR (lower(btrim(sc.county)) = 'snohomish' "
+                f"AND sc.record_type IN ({_SNOHOMISH_TYPES})))")
+# Held at delivery: the hold mark, or (live) an unqualified snohomish_v1 prior-run copy,
+# which the hold step never marks but the Held back tab lists (Codex 2c).
+_HELD_OR_STRICT_COPY = (
+    f"({not_qualified_excluded_sql('r')} OR (r.is_duplicate IS TRUE "
+    "AND COALESCE(r.duplicate_reason, 'prior_run') = 'prior_run' "
+    f"AND r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
+    f"AND NOT {qualified_sql('r')}))"
+)
 _POST_GATE_DONE = ("j.status = 'done' AND j.started_at >= :boundary AND j.finished_at >= :since "
                    "AND r.user_id = j.user_id")
 # Held AT THE GATE: still marked, or delivered later by src/workers/cv_late_delivery.py (which
@@ -98,8 +121,8 @@ _HELD_AT_GATE = (f"({not_qualified_excluded_sql('r')} "
 
 _UNHELD_UNQUALIFIED_SQL = f"""
 SELECT r.job_id::text AS job_id, count(*) AS n
-FROM results r {_CV_JOBS}
-WHERE {_POST_GATE_DONE} AND r.is_duplicate = false AND {_SUBJECT}
+FROM results r {_POLICY_JOBS}
+WHERE {_POST_GATE_DONE} AND r.is_duplicate = false AND {_POLICY_SUBJECT}
   AND NOT ({delivery_excluded_sql('r')}) AND NOT {qualified_sql('r')}
 GROUP BY r.job_id ORDER BY n DESC
 """  # noqa: S608 -- splices only module constants; every value is bound
@@ -109,15 +132,15 @@ SELECT job_id, sum(n)::bigint AS n FROM (
   SELECT r.job_id::text AS job_id, count(*) AS n
   FROM dialer_deliveries d
   JOIN results r ON r.id = d.result_id AND r.user_id = d.user_id
-  {_CV_JOBS}
-  WHERE d.status = 'delivered' AND {_POST_GATE_DONE} AND {_SUBJECT} AND {not_qualified_excluded_sql('r')}
+  {_POLICY_JOBS}
+  WHERE d.status = 'delivered' AND {_POST_GATE_DONE} AND {_POLICY_SUBJECT} AND {_HELD_OR_STRICT_COPY}
   GROUP BY r.job_id
   UNION ALL
   SELECT r.job_id::text AS job_id, count(*) AS n
   FROM pending_skip_trace_rows p
   JOIN results r ON r.id = p.result_id AND r.user_id = p.user_id
-  {_CV_JOBS}
-  WHERE p.status = ANY(:sent) AND {_POST_GATE_DONE} AND {_SUBJECT} AND {not_qualified_excluded_sql('r')}
+  {_POLICY_JOBS}
+  WHERE p.status = ANY(:sent) AND {_POST_GATE_DONE} AND {_POLICY_SUBJECT} AND {_HELD_OR_STRICT_COPY}
   GROUP BY r.job_id
 ) t GROUP BY job_id ORDER BY n DESC
 """  # noqa: S608 -- splices only module constants; every value is bound
@@ -135,8 +158,8 @@ GROUP BY r.job_id ORDER BY n DESC
 # only ever written with the mark, and a watchdog re-run clears both together).
 _RELEASED_WITHOUT_CHARGE_SQL = f"""
 SELECT r.job_id::text AS job_id, count(*) AS n
-FROM results r {_CV_JOBS}
-WHERE {_POST_GATE_DONE} AND r.is_duplicate = false AND {_SUBJECT}
+FROM results r {_POLICY_JOBS}
+WHERE {_POST_GATE_DONE} AND r.is_duplicate = false AND {_POLICY_SUBJECT}
   AND NOT ({delivery_excluded_sql('r')})
   AND (r.enrichment_data->'{HOLD_KEY}') IS NOT NULL
   AND (r.enrichment_data->'{LATE_KEY}') IS NULL
@@ -146,8 +169,8 @@ GROUP BY r.job_id ORDER BY n DESC
 INVARIANTS = {
     "unheld_unqualified": (
         _UNHELD_UNQUALIFIED_SQL,
-        "code violations that fail the qualification policy are not held",
-        "The hold step marks every failing code violation before billing, and after the run only "
+        "leads that fail their qualification policy are not held",
+        "The hold step marks every failing lead (code violations; Snohomish strict runs) before billing, and after the run only "
         "late delivery removes a mark, once the row qualifies. These rows carry no mark and fail "
         "the policy now: the hold step missed them, a late delivery released an incomplete row, "
         "or a delivered lead lost its owner, parcel or address afterwards and dropped out of its "
@@ -155,9 +178,10 @@ INVARIANTS = {
     ),
     "outbound_held": (
         _OUTBOUND_HELD_SQL,
-        "held code violations were sent to a dialer or a paid skip trace",
+        "held leads were sent to a dialer or a paid skip trace",
         "These rows were held back by the qualification gate, yet a dialer delivered them or a "
-        "Tracerfy lookup was submitted for them. The mark is written before anything can send, "
+        "Tracerfy lookup was submitted for them (for Snohomish, also an unqualified prior-run copy, "
+        "checked live). The mark is written before anything can send, "
         "so the delivery or spend path bypassed the gate.",
     ),
     "unstamped": (
@@ -170,7 +194,7 @@ INVARIANTS = {
     ),
     "released_without_charge": (
         _RELEASED_WITHOUT_CHARGE_SQL,
-        "held code violations were released without a late-delivery charge",
+        "held leads were released without a late-delivery charge",
         "These rows carry the qualification hold record but no hold mark and no late_delivery "
         "stamp: something other than src/workers/cv_late_delivery.py released them, so they are "
         "listed and downloadable without having been charged.",

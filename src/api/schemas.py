@@ -2120,6 +2120,7 @@ QualificationState = Literal["qualified", "enrichment_pending", "needs_review", 
 QualificationReason = Literal[
     "missing_owner", "owner_conflict", "parcel_unresolved", "address_ambiguous",
     "missing_property_address", "mailing_unresolved", "invalid_case_data", "unsupported_source",
+    "owner_pending", "owner_not_on_record",
 ]
 # Fields an already-delivered copy may show from the lead its earlier run delivered.
 OriginalField = Literal["party_name", "parcel_id", "property_address", "mailing_address"]
