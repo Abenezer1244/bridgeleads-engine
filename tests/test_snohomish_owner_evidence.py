@@ -395,8 +395,12 @@ def test_the_warm_runs_in_a_spawned_process_not_the_worker_parent(monkeypatch):
 
     monkeypatch.setattr(multiprocessing, "get_context", lambda method: (
         _Ctx() if method == "spawn" else pytest.fail(f"unexpected start method {method}")))
+    made_importable = []
+    monkeypatch.setattr(owner_roll, "ensure_spawn_importable",
+                        lambda: made_importable.append(len(started)))
     owner_roll.warm_in_background()
     assert started == [(owner_roll.warm, True)]
+    assert made_importable == [0], "the import path is fixed BEFORE the child is spawned"
 
 
 def test_an_answer_assembled_after_the_deadline_is_unavailable(owner_index, monkeypatch):
@@ -426,3 +430,35 @@ def test_a_cold_cache_retries_sooner_than_a_warm_one(
     monkeypatch.setattr(owner_roll.roll, "_remote_revision", lambda: asked.append(1))
     owner_roll._ensure_index()
     assert bool(asked) is refreshes
+
+
+def _spawn_exitcode(target) -> int:
+    import multiprocessing
+
+    proc = multiprocessing.get_context("spawn").Process(target=target)
+    proc.start()
+    proc.join(60)
+    if proc.exitcode is None:          # never let a hung child pass either assertion
+        proc.terminate()
+        proc.join(10)
+        pytest.fail("spawned child did not finish")
+    return proc.exitcode
+
+
+def test_a_spawned_child_can_import_src_after_celery_drops_the_app_dir(tmp_path, monkeypatch):
+    """Production 2026-11-30: Celery keeps the app dir on sys.path only while loading
+    `-A src.workers`, so the spawned warm child died with "No module named 'src'".
+    Reproduce that parent state (root off sys.path, cwd elsewhere), then spawn for real."""
+    import os
+    import sys
+    from pathlib import Path
+
+    root = str(Path(owner_roll.__file__).resolve().parents[3])
+    monkeypatch.setattr(sys, "path", [p for p in sys.path
+                                      if p not in ("", ".", root) and os.path.abspath(p) != root])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", "")
+    assert _spawn_exitcode(owner_roll.key_fingerprint) != 0, \
+        "control: without the fix the child cannot import src, as in production"
+    owner_roll.ensure_spawn_importable()
+    assert _spawn_exitcode(owner_roll.key_fingerprint) == 0
