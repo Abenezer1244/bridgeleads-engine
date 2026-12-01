@@ -2910,7 +2910,7 @@ def settle_charged_unanswered(db, user_id, rows: list) -> tuple[list, int]:
 
     delivered_before = [rec for rec in rows if rec.is_duplicate and rec.dedup_hash]
     fresh = [rec for rec in rows if not rec.is_duplicate and rec.dedup_hash]
-    if claim_scope.scoped() and fresh:
+    if fresh:
         # Scoped by record type, a lead whose property this account holds under ANOTHER
         # concrete type arrives NEW, where it used to be a duplicate: it keeps that
         # protection, so the unanswered lookup is not bought again. Only that case
