@@ -1344,10 +1344,11 @@ class Result(Base):
 
 
 class DeliveredRecord(Base):
-    """Append-only log of (user_id, dedup_hash) pairs (Sprint 6.4).
+    """Append-only log of (user_id, dedup_hash, record_type) claims (Sprint 6.4).
 
-    Unique constraint on (user_id, dedup_hash) — the first successful
-    INSERT for a given hash wins. Subsequent scrape runs that produce
+    Unique on (user_id, dedup_hash, record_type) since migration 180 (each record type
+    is its own lead; claim_scope) — the first successful INSERT for a given hash and
+    type wins. Subsequent scrape runs that produce
     the same parcel_id + property_address hash get an ON CONFLICT and
     the worker flags the new Result as is_duplicate=true.
 
@@ -1358,7 +1359,8 @@ class DeliveredRecord(Base):
 
     __tablename__ = "delivered_records"
     __table_args__ = (
-        UniqueConstraint("user_id", "dedup_hash", name="uq_delivered_records_user_hash"),
+        UniqueConstraint("user_id", "dedup_hash", "record_type",
+                         name="uq_delivered_records_user_hash_type"),
     )
 
     id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
@@ -1375,10 +1377,9 @@ class DeliveredRecord(Base):
         nullable=True,
     )
     first_job_id = Column(UUID(as_uuid=False), nullable=True)
-    # Migration 179: the record type this claim was made for ('*' = a legacy claim no
-    # route could type, which blocks every type). Not read yet; the claim stays unique
-    # on (user_id, dedup_hash) until the record-type cutover.
-    record_type = Column(String(64), nullable=True)
+    # Migration 179/180: the record type this claim was made for ('*' = a legacy claim no
+    # route could type, which blocks every type). Part of the claim's unique key.
+    record_type = Column(String(64), nullable=False)
     parcel_id = Column(String(64), nullable=True)
     property_address = Column(String(512), nullable=True)
     first_delivered_at = Column(

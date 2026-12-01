@@ -384,11 +384,6 @@ class Settings(BaseSettings):
     # Kill switch for that hold only: a King tax lead held for having no address is
     # governed by NO_ADDRESS_LATE_DELIVERY_ENABLED (and still waits for its owner).
     KING_TAX_LATE_DELIVERY_ENABLED: bool = True
-    # Billing dedup per record type (owner, 2026-11-30; tasks_helpers/claim_scope.py): on,
-    # a property delivered as probate is still a new lead in a tax run. Keep False until
-    # the cutover migration has typed every claim and built the composite unique key;
-    # turned on before that, every claim insert fails (no matching ON CONFLICT key).
-    DEDUP_SCOPE_BY_RECORD_TYPE: bool = False
     # Same module, third hold: a Snohomish row snohomish_v1 held is delivered and billed once
     # it qualifies (tasks/snohomish-wa-seven.md, phase 2d). OFF until the owner switches it
     # on. Kill switch: False delivers and bills none.

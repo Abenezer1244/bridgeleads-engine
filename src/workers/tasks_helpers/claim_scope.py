@@ -1,23 +1,22 @@
 """Which billing claims a run's lead is checked against: the record-type scope.
 
-A claim (delivered_records) records the record type it was made for (migration 179).
-With DEDUP_SCOPE_BY_RECORD_TYPE off (today) a claim of ANY type blocks the same property
-for that user, exactly as before: the unique key is (user_id, dedup_hash). With it on
-(owner decision 2026-11-30, only after the cutover migration builds the composite key),
-each record type is its own lead: a claim blocks only its own type, plus every legacy
-claim (scope '*', a claim made before the change that no route could type), so nothing
-billed before the change bills twice.
+A claim (delivered_records) records the record type it was made for (migration 179) and
+is unique per (user_id, dedup_hash, record_type) since the cutover (migration 180; owner
+decision 2026-11-30): each record type is its own lead. A claim blocks only its own type,
+plus every legacy claim (scope '*', a claim made before the change that no route could
+type), so nothing billed before the change bills twice.
 
-Every claim writer stamps the run's type in BOTH modes, so the cutover only has to type
-claims written before this code shipped.
+There is no switch back: the old (user_id, dedup_hash) key no longer exists, so code from
+before the cutover cannot run against this schema (its claim insert fails with 42P10).
 """
-from src.config.settings import settings
 
 LEGACY_SCOPE = "*"
 
 
 def scoped() -> bool:
-    return bool(settings.DEDUP_SCOPE_BY_RECORD_TYPE)
+    """Always True since the cutover (migration 180). Kept until its callers' dead
+    switch-off branches are removed (follow-up)."""
+    return True
 
 
 def conflict_target() -> str:
