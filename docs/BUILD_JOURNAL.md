@@ -19,6 +19,31 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-01 — Marketing width rails (bridgeleads-web #357, #359)
+
+Follow-up to the 2026-11-30 landing entry below, which stopped at #355.
+
+**Built / Shipped:** on the landing, /pricing, /about and /compare/propstream, sections now sit on one of three
+width rails instead of one 1320px column: 1320 for section intros, 1440 for dense grids (record types, plan cards, the /pricing
+comparison table), 1520 for visual bands (hero screen, coverage map, the dated-run figures). The FAQ and
+the About page's essay rows are 1120 wide, set to the right edge of the 1320 column. The closing call to
+action is narrow and centered on every page that has it. #357 (e269cab) did the landing with opt-in props;
+#359 (a716f08) made those layouts the defaults and extended them to /pricing, /about and
+/compare/propstream (its side-by-side table is a 1120 band inside the 760 prose).
+**Tried / Decided:** Codex proposed the rails and which pages to leave alone: /coverage, /guides and the
+county pages stay at 1320 (their label-plus-text rows only spread apart when wider); guide articles (760) and
+/privacy, /terms (609) keep their reading widths. /pricing's billing toggle follows the 1320 intro, so above
+~1416px it sits slightly inside the 1440 cards' edge (intended split).
+**Failed / Blocked:** none.
+**Caught & fixed:** Codex review GO on both PRs; its nits (indentation of the new wrappers) fixed before merge.
+**Pending / Handoff:** real Safari on a Mac/iPhone is still untested (owner, needs an Apple device).
+Playwright WebKit and Firefox pass the 8 routes tested live after #359.
+**Facts learned:** the `centered`, `wide` and `offset` props from #357 no longer exist; FinalCta, Pricing and
+Faq layouts are the defaults. On WebKit the same headline renders a little narrower (font metrics), so width
+checks should compare edges, not exact text widths, across engines.
+
+---
+
 ## 2026-11-30 — Landing (bridgeleads-web): restructure, 3D hero, trim, motion system, mobile speed, layout
 
 All frontend (bridgeleads-web). Each PR merged after CI, and its production deploy confirmed Ready and
