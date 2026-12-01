@@ -9,16 +9,16 @@ Built CONCURRENTLY in an autocommit block so the jobs table is never locked for
 writes, dropping a dead INVALID leftover from an interrupted earlier build first
 (same pattern as 130).
 
-Revision ID: 177
-Revises: 176 (re-chain onto the current head at merge time; verify a single head
-before deploy)
+Revision ID: 178
+Revises: 176 (re-chain onto the current head at merge time: 177 is taken by the
+in-flight feat/dedup-by-record-type branch; verify a single head before deploy)
 Create Date: 2026-11-30
 """
 
 from alembic import op
 from sqlalchemy import text
 
-revision = "177"
+revision = "178"
 down_revision = "176"
 branch_labels = None
 depends_on = None

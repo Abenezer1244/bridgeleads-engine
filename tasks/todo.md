@@ -4,7 +4,7 @@ The dashboard's "Scrapes completed today" counts done jobs in GET /jobs, which r
 only the newest 100, so a busy day undercounts (the card says "newest 100 jobs only").
 Owner decision 2026-11-30: "today" is the viewer's browser day.
 
-Phase A (index, commit 1): migration 177 + model Index + env.py CONCURRENT_INDEXES + test.
+Phase A (index, commit 1): migration 178 + model Index + env.py CONCURRENT_INDEXES + test.
 Phase B (endpoint, commit 2): route + schemas + rate-limit zone + tests + openapi.json.
 
 - [x] `GET /jobs/completed-count?start=&end=` -> `{"count": n}`: the caller's runs with
@@ -15,7 +15,7 @@ Phase B (endpoint, commit 2): route + schemas + rate-limit zone + tests + openap
 - [x] Per-user `dashboard_read` zone (120/min, fails open, 1 s stall guard). The read-only
       transaction is committed before the limiter wait, so a Redis stall holds no
       Postgres connection; after_begin re-binds RLS for the count.
-- [x] Migration 177: CONCURRENTLY (user_id, status, finished_at), invalid-leftover rebuild
+- [x] Migration 178: CONCURRENTLY (user_id, status, finished_at), invalid-leftover rebuild
       as in 130; model + CONCURRENT_INDEXES updated.
 - [x] Tests: tenant/status/NULL/half-open/batch-child counting, offsets (Z, -08:00, +14:00,
       fractional), every refusal 422 + no-store + no echo, stalled limiter holds no

@@ -1,4 +1,4 @@
-"""Migration 177: jobs (user_id, status, finished_at) for GET /jobs/completed-count.
+"""Migration 178: jobs (user_id, status, finished_at) for GET /jobs/completed-count.
 
 Driven through the migration's own upgrade()/downgrade() on the suite's GUARDED
 test connection (as tests/test_pending_skip_trace_frontier_index.py does); CI's
@@ -15,9 +15,9 @@ from src.db.session import sync_engine
 _ROOT = Path(__file__).resolve().parents[1]
 
 
-def _mig177():
-    path = _ROOT / "alembic" / "versions" / "177_jobs_user_status_finished_index.py"
-    spec = importlib.util.spec_from_file_location("_mig177", path)
+def _mig178():
+    path = _ROOT / "alembic" / "versions" / "178_jobs_user_status_finished_index.py"
+    spec = importlib.util.spec_from_file_location("_mig178", path)
     mig = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mig)
     return mig
@@ -27,7 +27,7 @@ def _run(step: str) -> None:
     from alembic.operations import Operations
     from alembic.runtime.migration import MigrationContext
 
-    mig = _mig177()
+    mig = _mig178()
     with sync_engine.connect() as conn:
         ctx = MigrationContext.configure(conn)
         # Inside Alembic's outer transaction, as env.py runs it; autocommit_block()
@@ -48,7 +48,7 @@ def _index(name: str):
 
 
 def test_upgrade_downgrade_and_replay_converge_on_one_valid_index():
-    mig = _mig177()
+    mig = _mig178()
     try:
         for step in ("downgrade", "upgrade", "downgrade", "upgrade", "upgrade"):
             _run(step)

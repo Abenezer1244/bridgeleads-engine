@@ -91,7 +91,7 @@ CONCURRENT_INDEXES = {
     "ix_pending_skip_trace_spent",   # migration 102, CONCURRENTLY
     "ix_pending_skip_trace_queued_frontier",  # migration 103, CONCURRENTLY
     "ix_pending_skip_trace_account_spent",    # migration 105, CONCURRENTLY
-    "ix_jobs_user_status_finished",           # migration 177, CONCURRENTLY
+    "ix_jobs_user_status_finished",           # migration 178, CONCURRENTLY
 }
 
 

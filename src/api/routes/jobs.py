@@ -312,7 +312,7 @@ async def list_jobs(
 
 
 # A calendar day is 23 to 25 hours across a DST change; the cap keeps this a
-# "one day" count. Migration 177's (user_id, status, finished_at) index bounds the scan.
+# "one day" count. Migration 178's (user_id, status, finished_at) index bounds the scan.
 COMPLETED_COUNT_MAX_SPAN = timedelta(hours=26)
 _COMPLETED_COUNT_BAD_WINDOW = (
     "start and end must be ISO 8601 times with a UTC offset, end after start and at "
