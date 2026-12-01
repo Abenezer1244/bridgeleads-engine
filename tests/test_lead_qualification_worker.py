@@ -403,7 +403,7 @@ async def test_next_run_takes_the_claim_of_a_held_lead(db, business_user):
     held = await _row(db, old_job, business_user.id, bellevue(mailing_address=None), dedup_hash=h,
                       enrichment_data={**spec["enrichment_data"], DELIVERY_EXCLUDED_KEY: NOT_QUALIFIED})
     db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=business_user.id, dedup_hash=h,
-                           first_result_id=held, first_job_id=old_job,
+                           first_result_id=held, first_job_id=old_job, record_type=cfg.record_type,
                            parcel_id=spec["parcel_id"], property_address=spec["property_address"]))
     await db.commit()
     # A sweep names the mailing later: the finished run still does not deliver it.
@@ -436,7 +436,7 @@ async def test_an_unqualified_copy_does_not_take_the_claim(db, business_user):
     held = await _row(db, old_job, business_user.id, spec, dedup_hash=h,
                       enrichment_data={**spec["enrichment_data"], DELIVERY_EXCLUDED_KEY: NOT_QUALIFIED})
     db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=business_user.id, dedup_hash=h,
-                           first_result_id=held, first_job_id=old_job,
+                           first_result_id=held, first_job_id=old_job, record_type=cfg.record_type,
                            parcel_id=spec["parcel_id"], property_address=spec["property_address"]))
     await db.commit()
     new_job = await _job(db, business_user, cfg)

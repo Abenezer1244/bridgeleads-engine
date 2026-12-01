@@ -63,11 +63,14 @@ async def _row(db, job_id, user_id, dedup_hash, **kw) -> str:
 
 
 async def _claim(db, user_id, dedup_hash, first_result_id, first_job_id,
-                 parcel=PARCEL, address=None) -> str:
+                 parcel=PARCEL, address=None, record_type="probate") -> str:
+    """``record_type``: the type of the run that made the claim (every config here is
+    probate, so the default fits every caller)."""
     cid = str(uuid.uuid4())
     db.add(DeliveredRecord(id=cid, user_id=user_id, dedup_hash=dedup_hash,
                            first_result_id=first_result_id, first_job_id=first_job_id,
-                           parcel_id=parcel, property_address=address))
+                           parcel_id=parcel, property_address=address,
+                           record_type=record_type))
     await db.commit()
     return cid
 

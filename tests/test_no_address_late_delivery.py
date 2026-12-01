@@ -56,8 +56,13 @@ async def _held_row(db, user, job, *, parcel=None, claim=True, ed=None, **kw) ->
                   enrichment_data={DELIVERY_EXCLUDED_KEY: NO_ADDRESS, **(ed or {})}, **kw))
     await db.commit()
     if claim:
+        rt = (await db.execute(text(
+            "SELECT sc.record_type FROM jobs j JOIN scraper_configs sc "
+            "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id WHERE j.id = :j"),
+            {"j": job})).scalar_one()                     # the claiming run's type
         db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=user.id, dedup_hash=h,
-                               first_result_id=rid, first_job_id=job, parcel_id=parcel))
+                               first_result_id=rid, first_job_id=job, parcel_id=parcel,
+                               record_type=rt))
         await db.commit()
     return rid
 

@@ -432,10 +432,11 @@ async def test_another_accounts_claim_never_makes_my_lead_already_delivered(db, 
     Production, 2026-09-17: 210 of the 227 screenshot hashes are also held by other
     accounts, and every one of the 227 has its own account's claim."""
     shared = uuid.uuid4().hex
+    # Every claim here is a probate run's (this module's configs are all probate).
     claim = sa_text(
-        "INSERT INTO delivered_records (id, user_id, dedup_hash, first_delivered_at) "
-        "VALUES (CAST(:i AS uuid), CAST(:u AS uuid), :h, NOW()) "
-        "ON CONFLICT (user_id, dedup_hash) DO NOTHING RETURNING dedup_hash"
+        "INSERT INTO delivered_records (id, user_id, dedup_hash, first_delivered_at, "
+        "record_type) VALUES (CAST(:i AS uuid), CAST(:u AS uuid), :h, NOW(), 'probate') "
+        "ON CONFLICT (user_id, dedup_hash, record_type) DO NOTHING RETURNING dedup_hash"
     )
     a = await db.execute(claim, {"i": str(uuid.uuid4()), "u": business_user.id, "h": shared})
     assert a.scalar_one_or_none() == shared

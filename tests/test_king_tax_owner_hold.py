@@ -94,7 +94,8 @@ async def _add(db, user, job, *, party=None, situs=SITUS, stamped=True, claim=Tr
     await db.commit()
     if claim:
         db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=user.id, dedup_hash=h,
-                               first_result_id=rid, first_job_id=job, parcel_id=parcel))
+                               first_result_id=rid, first_job_id=job, parcel_id=parcel,
+                               record_type="tax_delinquent"))     # every _config's type
         await db.commit()
     return rid
 

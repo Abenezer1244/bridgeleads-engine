@@ -153,8 +153,9 @@ def _seed(conn, uid: str) -> dict[str, str]:
            VALUES (:u, 'probate', 'k1'), (:u, 'probate', 'k2')""",
         """INSERT INTO dialer_deliveries (id, job_id, result_id, user_id, scraper_config_id,
                vendor_id) VALUES (gen_random_uuid(), :job, :r1, :u, :config, 'v')""",
-        """INSERT INTO delivered_records (id, user_id, dedup_hash, parcel_id, property_address)
-           VALUES (gen_random_uuid(), :u, 'd-' || :u, 'P-1', '1 Main St')""",
+        """INSERT INTO delivered_records (id, user_id, dedup_hash, parcel_id, property_address,
+               record_type)
+           VALUES (gen_random_uuid(), :u, 'd-' || :u, 'P-1', '1 Main St', 'probate')""",
         "INSERT INTO user_sessions (id, user_id) VALUES (left(replace(:u, '-', ''), 32), :u)",
         "INSERT INTO user_avatars (user_id, version) VALUES (:u, 'v1')",
         """INSERT INTO pending_email_changes (id, user_id, new_email, new_email_hmac, expires_at)
@@ -583,8 +584,9 @@ def test_fence_refuses_inserts_and_pins_scrubbed_columns_once_purging(conn) -> N
     assert late == {uid: None, bystander: "free text"}
     assert conn.execute(text("SELECT count(*) FROM audit_events WHERE user_id = :u "
                              "AND detail IS NOT NULL"), {"u": uid}).scalar() == 0
-    assert _sqlstate(conn, "INSERT INTO delivered_records (id, user_id, dedup_hash) "
-                           "VALUES (gen_random_uuid(), :u, 'late')", {"u": uid}) == "BLD20"
+    assert _sqlstate(conn, "INSERT INTO delivered_records (id, user_id, dedup_hash, "
+                           "record_type) VALUES (gen_random_uuid(), :u, 'late', 'probate')",
+                     {"u": uid}) == "BLD20"
     assert _sqlstate(conn, "INSERT INTO user_sessions (id, user_id) VALUES ('late', :u)",
                      {"u": uid}) == "BLD20"
     # job_logs has no user_id: the owner is resolved through jobs.
