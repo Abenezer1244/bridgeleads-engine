@@ -104,3 +104,23 @@ def insert_claims(db, *, job_id: str, user_id: str, record_type: str, rows) -> s
         )
         claimed.update(r.dedup_hash for r in result.fetchall())
     return claimed
+
+
+def resolved_type_sql(alias: str) -> str:
+    """The record type claim ``alias`` was made for, read from its provenance: its first
+    job's config, else its first result's job's config, each on the claim's OWN user
+    (another tenant never lends its type); '*' (legacy) when neither route answers.
+
+    The cutover (migration 179) types every claim with exactly this rule; a test keeps
+    the two texts identical."""
+    return (
+        "COALESCE("  # noqa: S608 - callers pass an alias, never a value
+        "(SELECT sc.record_type FROM jobs j JOIN scraper_configs sc "
+        "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id "
+        f"WHERE j.id = {alias}.first_job_id AND j.user_id = {alias}.user_id), "
+        "(SELECT sc.record_type FROM results r JOIN jobs j "
+        "ON j.id = r.job_id AND j.user_id = r.user_id JOIN scraper_configs sc "
+        "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id "
+        f"WHERE r.id = {alias}.first_result_id AND r.user_id = {alias}.user_id), "
+        f"'{LEGACY_SCOPE}')"
+    )

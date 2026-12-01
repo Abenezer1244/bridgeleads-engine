@@ -92,7 +92,8 @@ def _blocking(uid, record_type):
 
 @pytest.fixture
 def scoped_schema(monkeypatch):
-    """The post-cutover key: UNIQUE(user_id, dedup_hash, record_type), old key dropped."""
+    """The post-cutover key: UNIQUE(user_id, dedup_hash, record_type), old key dropped.
+    Built for the test and restored after it (the cutover migration builds it)."""
     with system_sync_session() as db:
         db.execute(text("ALTER TABLE delivered_records DROP CONSTRAINT uq_delivered_records_user_hash"))
         db.execute(text("CREATE UNIQUE INDEX uq_delivered_records_user_hash_type "
@@ -582,3 +583,70 @@ def test_switch_off_release_refuses_when_any_type_delivered(account, tmp_path, m
         assert "refusing" in (_release_dry_run(account, "probate", tmp_path, monkeypatch) or "")
     finally:
         _cleanup_full()
+
+
+
+# ── Phase 5: the read-only impact query ──────────────────────────────────────
+
+def test_the_impact_query_counts_what_the_switch_would_change(account):
+    """Switch off (production before the cutover), one read-only snapshot: a tax copy
+    hidden by a probate claim, twice over (two runs), is two rows but ONE property."""
+    try:
+        _orphaned_tax_copy(account)                        # probate claim + one tax copy
+        _lead(account, "tax_delinquent", duplicate=True)   # a second run's copy
+        with system_sync_session() as db:
+            db.execute(text("UPDATE results SET duplicate_reason = 'prior_run' "
+                            "WHERE user_id = CAST(:u AS uuid) AND is_duplicate"), {"u": account})
+            db.commit()
+        mod = _script("diag_dedup_scope_impact")
+        with system_sync_session() as db:
+            db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            before = mod.report(db).copy()
+            db.rollback()
+        with system_sync_session() as db:
+            db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            mine = db.execute(text(mod.HIDDEN_SQL.replace(
+                "WHERE r.is_duplicate IS TRUE",
+                "WHERE r.user_id = CAST(:u AS uuid) AND r.is_duplicate IS TRUE")),
+                {"u": account}).one()
+            db.rollback()
+        assert (mine.rows_all_time, mine.properties_all_time, mine.accounts) == (2, 1, 1)
+        assert (mine.rows_30_days, mine.properties_30_days) == (2, 1)
+        assert any(row.resolved == "probate" for row in before["claims"])
+    finally:
+        _cleanup_full()
+
+
+
+def test_the_resolve_rule_falls_back_to_the_result_then_to_legacy(account):
+    """first job's config, else first result's job's config, else '*'; never a type
+    borrowed from another account's job or result."""
+    from src.api.auth import hash_password
+    from src.db.models import User
+
+    other = str(uuid.uuid4())
+    with system_sync_session() as db:
+        db.add(User(id=other, email=f"test_{other[:8]}@test.bridgeleads.io",
+                    password_hash=hash_password("TestPass123!"), plan="business",
+                    records_used=0, records_limit=5000))
+        db.commit()
+    try:
+        probate_job, _ = _run(account, "probate")
+        _, tax_row = _run(account, "tax_delinquent")
+        foreign_job, foreign_row = _run(other, "divorce")
+        cases = {"job": (probate_job, None), "result": (None, tax_row.id),
+                 "foreign": (foreign_job, foreign_row.id), "none": (None, None)}
+        with system_sync_session() as db:
+            got = {}
+            for name, (job, rid) in cases.items():
+                got[name] = db.execute(text(
+                    "SELECT " + claim_scope.resolved_type_sql("d") + " FROM (SELECT "
+                    "CAST(:u AS uuid) AS user_id, CAST(:j AS uuid) AS first_job_id, "
+                    "CAST(:r AS uuid) AS first_result_id) d"),
+                    {"u": account, "j": job, "r": rid}).scalar()
+            db.rollback()
+        assert got == {"job": "probate", "result": "tax_delinquent", "foreign": "*", "none": "*"}
+    finally:
+        with system_sync_session() as db:
+            db.execute(text("DELETE FROM users WHERE id = CAST(:u AS uuid)"), {"u": other})
+            db.commit()
