@@ -1,3 +1,20 @@
+# King follow-ups (branch fix/king-open-gaps, from main bab27e79) - 2026-11-30
+
+Owner: "do these 1 by 1 with codex in the loop; i dont accept any gap". Local only until the owner approves a push.
+Owner decisions 2026-11-30: hold King tax leads until an owner is found, then deliver + bill; dedup scoped by record type; keep 2Captcha (approved source-access method).
+
+- [x] Gap 1: worker claim honors next_retry_at; watchdog keys a lost countdown on due time (4fe99a5c, Codex GO)
+- [x] Gap 2: batch force-finalize never cuts off a child that can still finish; hard cap 360 min; cancel-before-read (ade4a120, Codex GO)
+- [x] Gap 3: safe_get(deadline=) bounds the whole request (DeadlineGuard, DNS, redirect drain) (a6d57c34, Codex GO)
+- [x] Gap 4: unavailable-type scheduled run is a visible failed job + notice (3deb2d59, Codex GO)
+- [ ] Decision: King tax hold + late bill (billing change)
+- [ ] Decision: dedup_hash scoped by record type (billing signature, migration)
+- [ ] Decision: 2Captcha kept - record in journal
+- [ ] Phase 2b: CV failed jurisdiction in batch summary (API; FE repo)
+- [ ] Playwright QA of King in the app
+- [ ] Baseline report query for the owner
+- [ ] Journal entry (incl. 11-30 prod failure + hotfix #696, canary RECOVERED 14:29 UTC)
+
 # King County WA: seven-record-type reliability audit (branch feat/king-wa-seven-record-types-reliability, this worktree)
 
 Started 2026-11-27. NOTHING pushed/deployed. Owner approval needed before each phase.

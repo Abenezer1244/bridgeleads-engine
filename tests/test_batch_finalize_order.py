@@ -101,7 +101,7 @@ def test_stuck_running_batch_alerts_once(monkeypatch):
         db.execute(update(BatchRun).where(BatchRun.status == "running").values(status="cancelled"))
         db.commit()
         user = _user(db)
-        stuck = _run(db, user.id, "done", now - timedelta(hours=4))
+        stuck = _run(db, user.id, "done", now - timedelta(hours=8))
         fresh = _run(db, user.id, "running", now - timedelta(minutes=10))
         db.commit()
         stuck_id, fresh_id = stuck.id, fresh.id
@@ -233,13 +233,13 @@ def test_stuck_alert_key_stays_put_while_more_batches_age(monkeypatch):
         db.execute(update(BatchRun).where(BatchRun.status == "running").values(status="cancelled"))
         db.commit()
         user = _user(db)
-        oldest = _run(db, user.id, "done", now - timedelta(hours=5))
+        oldest = _run(db, user.id, "done", now - timedelta(hours=9))
         db.commit()
         oldest_id, ids = oldest.id, [oldest.id]
 
     _alert_stuck_batch_runs(now)
     with SyncSessionLocal() as db:
-        newer = _run(db, _user(db).id, "done", now - timedelta(hours=4))
+        newer = _run(db, _user(db).id, "done", now - timedelta(hours=8))
         db.commit()
         ids.append(newer.id)
     _alert_stuck_batch_runs(now)
