@@ -223,6 +223,38 @@ async def test_sql_and_python_twins_agree_on_postgres(db, business_user):
          "party_trailing_space_ok"])
 
 
+
+@pytest.mark.asyncio
+async def test_the_owner_retry_selection_is_exactly_owner_only_reasons(db, business_user):
+    """snohomish_owner_retryable_sql (the owner retry's selection, phase 2d-ii) holds exactly
+    when the Python reasons are non-empty and all owner reasons: the row would qualify if
+    its owner were verified, and nothing else could change by retrying the owner."""
+    from src.api.lead_qualification import snohomish_owner_retryable_sql
+
+    job_id = await _job(db, business_user)
+    ids = {}
+    for label, row in _cases():
+        rid = str(uuid.uuid4())
+        db.add(Result(id=rid, job_id=job_id, user_id=business_user.id,
+                      dedup_hash=uuid.uuid4().hex, is_duplicate=False, **row))
+        ids[label] = rid
+    await db.commit()
+    got = dict((await db.execute(text(
+        f"SELECT r.id::text, {snohomish_owner_retryable_sql('r')} FROM results r "  # noqa: S608
+        "WHERE r.job_id = :j"), {"j": job_id})).all())
+    stored = {str(r.id): r for r in (await db.execute(
+        select(Result).where(Result.job_id == job_id))).scalars()}
+    owner = {OWNER_PENDING, OWNER_CONFLICT, OWNER_NOT_ON_RECORD}
+    for label, _row in _cases():
+        reasons = set(qualification_reasons(stored[ids[label]]))
+        assert got[ids[label]] is bool(reasons and reasons <= owner), label
+    assert sorted(label for label, _row in _cases() if got[ids[label]]) == sorted(
+        ["no_evidence", "unavailable", "review", "mismatch", "absent", "other_pin",
+         "renamed_party", "other_source", "evidence_is_array", "match_is_true",
+         "pin_is_number", "match_is_number", "source_is_array", "party_trailing_space_stale",
+         "pin_is_14_digit_number"])
+
+
 @pytest.mark.asyncio
 async def test_an_out_of_range_number_elsewhere_in_the_document_does_not_throw(db, business_user):
     """The column is json, which keeps any number text; a jsonb cast of the whole document

@@ -360,9 +360,10 @@ def _usable_sql(col: str) -> str:
     return f"({_btrim(col)} <> '{PLACEHOLDER}' AND {_btrim(col)} ~ '[A-Za-z0-9]')"
 
 
-def _snohomish_checks_sql(alias: str) -> str:
+def _snohomish_checks_sql(alias: str, *, owner: bool = True) -> str:
     """The snohomish_v1 checks over ``alias``, all of which must hold (the SQL twin of
-    _snohomish_reasons returning []).
+    _snohomish_reasons returning []). ``owner=False`` leaves out the owner-of-record
+    evidence checks only (snohomish_owner_retryable_sql).
 
     Reads only the fields it needs with ``json`` operators: casting the whole document to
     jsonb can throw on an unrelated out-of-range number (Codex). Every evidence field must
@@ -392,18 +393,34 @@ def _snohomish_checks_sql(alias: str) -> str:
         f"AND {alias}.delinquent_bill_year IS NOT NULL "
         f"AND json_typeof({ed}->'account_number') = 'string' AND {_usable_sql(account)}))"
     )
-    return " AND ".join((
-        pin_ok,
-        _usable_sql(f"{alias}.party_name"),
+    owner_checks = (
         f"json_typeof({ev}) = 'object'",
         f"{ev_str('source')} = '{EVIDENCE_SOURCE}')",
         f"{ev_str('pin')} = {raw_pin})",
         f"{ev_str('party_fp')} = encode(sha256(convert_to({alias}.party_name, 'UTF8')), 'hex'))",
         f"{ev_str('match')} = 'verified')",
+    ) if owner else ()
+    return " AND ".join((
+        pin_ok,
+        _usable_sql(f"{alias}.party_name"),
+        *owner_checks,
         _usable_sql(f"{alias}.property_address"),
         _usable_sql(f"{alias}.mailing_address"),
         event_ok,
     ))
+
+
+def snohomish_owner_retryable_sql(alias: str) -> str:
+    """A snohomish_v1 row that does not qualify and would if its owner of record were
+    verified: every other check holds (parcel, party, both addresses, event), so its
+    reasons are owner reasons only (owner_pending / owner_conflict / owner_not_on_record).
+    The owner retry's selection (src/workers/snohomish_owner_evidence.py)."""
+    if not _ALIAS_RE.fullmatch(alias):
+        raise ValueError(f"snohomish_owner_retryable_sql needs a table alias, got {alias!r}")
+    policy = f"COALESCE({alias}.enrichment_data->>'{POLICY_KEY}', '')"
+    return (f"({policy} = '{POLICY_SNOHOMISH}' "
+            f"AND COALESCE(({_snohomish_checks_sql(alias, owner=False)}), false) "
+            f"AND NOT COALESCE(({_snohomish_checks_sql(alias)}), false))")
 
 
 def qualified_sql(alias: str) -> str:

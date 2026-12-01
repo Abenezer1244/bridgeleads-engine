@@ -407,3 +407,17 @@ automatic-delivery promise for snohomish_v1, isHeldBack mirrors not_qualified_co
   Codex consult + r1-r5 NO-GO (all fixed), r6 GO.
 - Next 2d-ii: owner retry for held rows (owner_pending daily; review/mismatch/absent on a new roll revision or
   daily within 30 days), resolve before locking, recheck under the row lock, never overwrite a newer answer.
+
+## 2d-ii: owner retry (2026-11-30, branch feat/snohomish-2d-owner-retry, stacked on 2d-i)
+- [x] snohomish_owner_evidence.retry_held_owner_evidence + beat retry-held-snohomish-owners (:04/:24/:44, a
+  minute before each late-delivery tick), behind SNOHOMISH_LATE_DELIVERY_ENABLED.
+- [x] Selection: held snohomish_v1 original, not late, still holding its claim, done run within 30 days, and
+  lead_qualification.snohomish_owner_retryable_sql (only the owner keeps it held; twin test vs Python reasons);
+  due when checked_at is missing, not the writer's ISO shape, older than 24h or more than 24h ahead.
+- [x] Owners resolved before any write (local index, build-capable path); one single-row UPDATE per row that
+  repeats every rule and compares the observed evidence, so an overlapping tick, a late delivery, a lost
+  claim or a lost detail wins. Every json read guarded by pg_input_is_valid.
+- Tests: tests/test_snohomish_owner_retry.py (19, real owner index, no network), twin test in
+  test_snohomish_qualification.py. Related suites 771 passed. Codex r1 NO-GO (2 High, 2 Medium, 1 Low),
+  r2 NO-GO (1 Medium), r3 GO.
+- Before the switches flip: FE PR (bridgeleads-web feat/snohomish-held-reasons) and this backend PR merged.

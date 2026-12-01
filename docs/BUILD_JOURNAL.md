@@ -19,6 +19,31 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-11-30 — Snohomish strict qualification: FE labels, late release (2d-i), owner retry (2d-ii)
+
+**Built (local, not pushed):** bridgeleads-web `feat/snohomish-held-reasons` (1c3f4a7): words for the
+new reason codes owner_pending / owner_not_on_record, policy-aware Held back copy, no automatic-delivery
+promise for snohomish_v1 rows, `isHeldBack` mirrors the backend's Held back list. Backend
+`feat/snohomish-2d-owner-retry` (stacked on 2d-i 732c02de): late release of snohomish_v1 holds behind
+`SNOHOMISH_LATE_DELIVERY_ENABLED` (default off), and an owner retry (`retry_held_owner_evidence`, beat
+:04/:24/:44) that re-checks rows held only for their owner against the local owner index, daily for 30 days.
+**Tried / Decided:** one switch gates both the retry and the release; the retry selects rows with an SQL
+predicate (`snohomish_owner_retryable_sql`: every other check holds, the owner check fails), pinned to the
+Python reasons by a twin test, so rows that cannot change never take a slot.
+**Caught & fixed (Codex, many rounds):** claim transfer could take the claim of a row late delivery already
+billed once it read as non-actionable (pre-existing for every late-delivery type; now a late_delivery proof
+counts as delivered). A `\u0000` escape anywhere in a json document makes `->`/`->>` raise, even on a row
+another filter would drop in a seq scan; it would have aborted the late-delivery tick for everyone. Every
+late-delivery and retry WHERE read is now under `pg_input_is_valid(doc, 'jsonb')` (Postgres 16+, prod 17.6).
+SQL NULL documents keep their old behavior. Retry: checked_at compared as a parsed timestamp of the writer's
+exact ISO shape (Postgres would also accept 'now'); the write is a single-row compare-and-set on the observed
+evidence plus every eligibility rule. A "future timestamp" rule first used the tick's own start time, which
+would have let an overlapping tick's fresh write be overwritten; the test caught it.
+**Pending / Handoff:** push and PRs need owner approval (FE PR, backend 2d PR). Before the switches flip:
+FE shipped, 2d shipped; then `SNOHOMISH_STRICT_QUALIFICATION` and `SNOHOMISH_LATE_DELIVERY_ENABLED` on.
+**Facts learned:** Postgres json operators de-escape the whole document; `json_typeof` and
+`pg_input_is_valid` do not raise. CASE is the only reliable way to order a guard before a json read.
+
 ## 2026-11-30 — Pierce: CAPTCHA kept, dead name-reading lookup removed (#694), strict-rule trial, last source checks
 
 **Owner decisions:** keep CAPTCHA solving for the live Pierce ATIP address fallback (it supplied an address
