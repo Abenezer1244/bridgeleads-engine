@@ -41,6 +41,8 @@ from src.api.lead_qualification import (
 from src.db.models import Job, Result, ScraperConfig
 
 PARTY = "JANE A DOE"
+# "UNKNOWN" spelled with a Kelvin sign: not the word, in either twin (ASCII folding only).
+KELVIN_UNKNOWN = "UN" + chr(0x212A) + "NOWN"
 PIN = "00437860401300"
 
 
@@ -196,6 +198,16 @@ def _cases():
         ("party_trailing_space_stale", snoho(party_name="JANE A DOE ")),
         ("tax_no_account", snoho("tax_delinquent", ed={"account_number": None})),
         ("tax_numeric_account", snoho("tax_delinquent", ed={"account_number": 437860401300})),
+        # The tax roll's situs for a parcel with no street address (owner, 2026-12-01).
+        ("unknown_property", snoho("tax_delinquent", property_address="UNKNOWN UNKNOWN")),
+        ("unknown_lower", snoho(property_address=" unknown ")),
+        ("unknown_punct_mailing", snoho(mailing_address="UNKNOWN, UNKNOWN.")),
+        ("unknown_street_ok", snoho(property_address="1 UNKNOWN RD, EVERETT, WA 98201")),
+        ("kelvin_unknown_ok", snoho(property_address=KELVIN_UNKNOWN)),
+        # Pinned on purpose (Codex): run-together words, and a non-ASCII character after the
+        # word, are still only UNKNOWN in both twins.
+        ("unknown_run_together", snoho(property_address="UNKNOWNUNKNOWN")),
+        ("unknown_non_ascii_tail", snoho(property_address="UNKNOWN" + chr(0x0661))),
     ]
 
 
@@ -220,7 +232,7 @@ async def test_sql_and_python_twins_agree_on_postgres(db, business_user):
         assert got[ids[label]] is is_qualified(stored[ids[label]]), label
     assert sorted(label for label, row in _cases() if got[ids[label]]) == sorted(
         ["nts_ok", "auction_ok", "tax_ok", "dashed_ok", "padded_pin_ok", "nested_ts_ok",
-         "party_trailing_space_ok"])
+         "party_trailing_space_ok", "unknown_street_ok", "kelvin_unknown_ok"])
 
 
 
@@ -283,3 +295,25 @@ def test_the_sql_twin_carries_no_format_braces():
     """Callers run qualified_sql through str.format (segments.py)."""
     sql = qualified_sql("r")
     assert "{" not in sql and "}" not in sql
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("property_address", "UNKNOWN UNKNOWN", MISSING_PROPERTY_ADDRESS),
+    ("property_address", "Unknown", MISSING_PROPERTY_ADDRESS),
+    ("mailing_address", "UNKNOWN, UNKNOWN", MAILING_UNRESOLVED),
+])
+def test_an_unknown_address_is_a_missing_one(field, value, reason):
+    """The Snohomish tax roll gives "UNKNOWN UNKNOWN" for a parcel with no street address:
+    no address an investor can use, so the lead is held (owner, 2026-12-01)."""
+    row = snoho("tax_delinquent", **{field: value})
+    assert qualification_reasons(row) == [reason]
+    assert not is_qualified(row)
+    assert qualification_state(row) == (ENRICHMENT_PENDING if reason == MAILING_UNRESOLVED
+                                        else NOT_QUALIFIED_STATE)
+
+
+def test_an_unknown_address_rule_applies_to_snohomish_only():
+    """Code violations keep their own address rule."""
+    from src.api.lead_qualification import _usable
+
+    assert _usable("UNKNOWN UNKNOWN")      # the shared rule is unchanged
