@@ -379,6 +379,10 @@ class Settings(BaseSettings):
     # (plan_cap.mark_no_address_rows) is delivered and billed once when a sweep gives it a
     # property or mailing address (owner, 2026-11-15). Kill switch: False delivers and bills none.
     NO_ADDRESS_LATE_DELIVERY_ENABLED: bool = True
+    # Same module, third hold: a Snohomish row snohomish_v1 held is delivered and billed once
+    # it qualifies (tasks/snohomish-wa-seven.md, phase 2d). OFF until the owner switches it
+    # on. Kill switch: False delivers and bills none.
+    SNOHOMISH_LATE_DELIVERY_ENABLED: bool = False
     # Background sweep that fills King property addresses a job could not look up
     # (src/workers/property_recovery.py): condo extract first, then eRealProperty under the
     # shared lease. Kill switch: False stops it before any request.
