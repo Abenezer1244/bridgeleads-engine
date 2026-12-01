@@ -76,6 +76,7 @@ Owner decisions 2026-11-30: hold King tax leads until an owner is found, then de
 - [ ] Decision: King tax hold + late bill (billing change)
 - [x] Decision: dedup_hash scoped by record type: phases 1-5 in PR #703 (switch off); cutover P6 pending
 - [ ] Decision: 2Captcha kept - record in journal
+- [ ] Follow-up: King tax runs in qualification_quality's held-row invariants. Needs every invariant JSON read guarded first (pg_input_is_valid CASE), or one malformed legacy row aborts the whole monitoring tick (Codex P1 on #701's merge; widening backed out).
 - [ ] Phase 2b: CV failed jurisdiction in batch summary (API; FE repo)
 - [ ] Playwright QA of King in the app
 - [ ] Baseline report query for the owner

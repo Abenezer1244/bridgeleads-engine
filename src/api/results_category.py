@@ -80,7 +80,10 @@ def not_qualified_condition():
     Only meaningful once the run delivered (the route gates every list on that)."""
     held = and_(
         func.coalesce(Result.enrichment_data.op("->>")(DELIVERY_EXCLUDED_KEY), "") == NOT_QUALIFIED,
-        or_(Result.is_duplicate.is_(False), Result.duplicate_reason == "superseded"),
+        # A prior-run copy carries the mark only when the lead it repeats was itself
+        # still held (King tax, plan_cap._hold_copies_of_held_sql), as the breakdown counts it.
+        or_(Result.is_duplicate.is_(False),
+            func.coalesce(Result.duplicate_reason, "prior_run").in_(("superseded", "prior_run"))),
     )
     # The policy evaluator runs only on a snohomish_v1 prior-run copy without a no_address
     # hold (CASE: Postgres does not order AND operands), so the tab count of any other run

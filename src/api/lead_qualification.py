@@ -47,10 +47,14 @@ _TRIM_SQL = "E' \\t\\r\\n'"
 
 POLICY_KEY = "qualification_policy"
 POLICY_CODE_VIOLATION = "code_violation_v1"
+# Owner decision 2026-11-30: a King tax-delinquent lead is not delivered or billed until the
+# owner is named (King's bulk tax extract redacts owners; the owner sweep names them later).
+# It qualifies once it names an owner; a row with no address is held as no_address first.
+POLICY_KING_TAX_OWNER = "king_tax_owner_v1"
 # Snohomish pre_foreclosure / trustee_sale / tax_delinquent (tasks/snohomish-wa-seven.md,
 # phase 2b). Stamped only while settings.SNOHOMISH_STRICT_QUALIFICATION is on.
 POLICY_SNOHOMISH = "snohomish_v1"
-POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH)
+POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER)
 # The record type a Snohomish row was stamped for: its event fields depend on it.
 POLICY_RECORD_TYPE_KEY = "qualification_record_type"
 SNOHOMISH_NTS_TYPES = ("pre_foreclosure", "trustee_sale")
@@ -126,10 +130,10 @@ def is_subject(enrichment_data: Any) -> bool:
     return policy_of(enrichment_data) is not None
 
 
-def stamp(enrichment_data: Any) -> dict:
-    """enrichment_data with the code-violation policy stamped (a new dict)."""
+def stamp(enrichment_data: Any, policy: str = POLICY_CODE_VIOLATION) -> dict:
+    """enrichment_data with ``policy`` stamped (a new dict)."""
     out = dict(enrichment_data) if isinstance(enrichment_data, dict) else {}
-    out[POLICY_KEY] = POLICY_CODE_VIOLATION
+    out[POLICY_KEY] = policy
     return out
 
 
@@ -265,6 +269,8 @@ def qualification_reasons(row: Any) -> list[str]:
     policy = policy_of(ed)
     if policy is None:
         return []
+    if policy == POLICY_KING_TAX_OWNER:
+        return [] if _usable(_str(_field(row, "party_name"))) else [MISSING_OWNER]
     if policy == POLICY_SNOHOMISH:
         return _snohomish_reasons(row, ed)
     reasons: list[str] = []
@@ -330,6 +336,13 @@ def qualification_state(row: Any) -> str | None:
     reasons = qualification_reasons(row)
     if not reasons:
         return QUALIFIED
+    if policy == POLICY_KING_TAX_OWNER:
+        # Pending exactly while the owner sweep still looks the parcel up (the rule the
+        # Results page already shows as "owner name pending").
+        from src.utils.owner_pending import owner_name_pending
+
+        pending = owner_name_pending(_field(row, "party_name"), _field(row, "parcel_id"), ed)
+        return ENRICHMENT_PENDING if pending else NOT_QUALIFIED_STATE
     if ADDRESS_AMBIGUOUS in reasons or OWNER_CONFLICT in reasons:
         return NEEDS_REVIEW
     if policy == POLICY_SNOHOMISH:
@@ -459,7 +472,9 @@ def qualified_sql(alias: str) -> str:
     policies = ", ".join(f"'{p}'" for p in POLICIES)
     return (f"({policy} NOT IN ({policies}) "
             f"OR ({policy} = '{POLICY_CODE_VIOLATION}' AND COALESCE(({checks}), false)) "
-            f"OR ({policy} = '{POLICY_SNOHOMISH}' AND COALESCE(({_snohomish_checks_sql(alias)}), false)))")
+            f"OR ({policy} = '{POLICY_SNOHOMISH}' AND COALESCE(({_snohomish_checks_sql(alias)}), false)) "
+            f"OR ({policy} = '{POLICY_KING_TAX_OWNER}' "
+            f"AND COALESCE({_usable_sql(f'{alias}.party_name')}, false)))")
 
 
 def qualified_condition():

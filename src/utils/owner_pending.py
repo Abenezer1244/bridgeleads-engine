@@ -34,6 +34,10 @@ def owner_name_pending(party_name: Any, parcel_id: Any, enrichment_data: Any) ->
     data = enrichment_data if isinstance(enrichment_data, dict) else {}
     if data.get("owner_lookup_outcome") == "not_on_record":
         return False
+    # A PIN three King sources agree does not exist (owner_recovery._ELIGIBLE_ROW).
+    if (data.get("mailing_recovery_outcome") == "parcel_not_found"
+            and data.get("mailing_source") == "king_erealproperty+king_gis+king_rpacct"):
+        return False
     attempts = str(data.get("owner_recovery_attempts") or "")
     if re.fullmatch(r"[0-9]{1,6}", attempts) and int(attempts) >= _MAX_ATTEMPTS:
         return False

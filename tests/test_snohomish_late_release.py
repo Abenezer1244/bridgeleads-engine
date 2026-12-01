@@ -30,6 +30,7 @@ from tests.test_snohomish_qualification import snoho
 def _only_snohomish(monkeypatch):
     monkeypatch.setattr(settings, "CV_LATE_DELIVERY_ENABLED", False, raising=False)
     monkeypatch.setattr(settings, "NO_ADDRESS_LATE_DELIVERY_ENABLED", False, raising=False)
+    monkeypatch.setattr(settings, "KING_TAX_LATE_DELIVERY_ENABLED", False, raising=False)
     monkeypatch.setattr(settings, "SNOHOMISH_LATE_DELIVERY_ENABLED", True, raising=False)
 
 

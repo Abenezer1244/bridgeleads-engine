@@ -19,6 +19,7 @@ from src.api.lead_actionability import (
     deliverable_before_cap_sql,
     is_actionable,
 )
+from src.api.lead_qualification import POLICY_KING_TAX_OWNER
 from src.api.lead_qualification import stamp as stamp_qualification_policy
 from src.api.lead_qualification import stamp_snohomish as stamp_snohomish_policy
 from src.api.quota_window import (
@@ -40,6 +41,7 @@ from src.scrapers.probate import (
 from src.utils.address_intel import compute_owner_flags
 from src.utils.celery_limits import reraise_time_limit
 from src.utils.logger import setup_logger
+from src.utils.owner_pending import is_king_tax
 from src.workers import app
 from src.workers.property_identity import (
     compute_property_key as _compute_property_key,  # noqa: F401  (re-export)
@@ -1376,6 +1378,9 @@ def run_scrape_job(self, job_id: str) -> None:
                     # address (src/api/lead_qualification.py). Stamped here, the single
                     # insert, so only rows created from now on are subject to it.
                     _enrichment = stamp_qualification_policy(_enrichment)
+                elif is_king_tax(config.county, config.record_type) and (config.state or "").upper() == "WA":
+                    # Held until the owner sweep names the owner (owner, 2026-11-30).
+                    _enrichment = stamp_qualification_policy(_enrichment, POLICY_KING_TAX_OWNER)
                 elif _snohomish_strict(config):
                     # Snohomish strict qualification (snohomish_v1): delivered and billed
                     # only with a verified owner of record, parcel, addresses and event.
@@ -2105,11 +2110,17 @@ def run_scrape_job(self, job_id: str) -> None:
         # release without an owner check).
         _is_policy = _is_cv or _snoho_policy
         _held = 0
+        _owner_held = 0
         try:
             if _is_policy:
                 _held = mark_not_qualified_rows(db, job_id=job_id, user_id=str(job.user_id))
             else:
                 mark_no_address_rows(db, job_id=job_id, user_id=str(job.user_id))
+                # King tax: rows with an address but no owner yet are held as not
+                # qualified (only stamped rows are subject; owner, 2026-11-30).
+                if is_king_tax(config.county, config.record_type):
+                    _owner_held = mark_not_qualified_rows(
+                        db, job_id=job_id, user_id=str(job.user_id))
             db.commit()
         except Exception as exc:
             reraise_time_limit(exc)
@@ -2130,6 +2141,14 @@ def run_scrape_job(self, job_id: str) -> None:
                 "were not charged. Please run the scraper again."
             )
             return
+        if not _is_cv and is_king_tax(config.county, config.record_type) and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} tax record{'s' if _owner_held != 1 else ''} held back: "
+                "not delivered and not billed yet, because the county has not given the "
+                "owner's name. Each is delivered and billed once the owner is found.",
+                db=db,
+            )
         if _held and _snoho_policy:
             _publish_log(
                 r, job_id, "warning",

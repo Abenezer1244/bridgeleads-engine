@@ -67,6 +67,7 @@ from src.api.lead_actionability import (
 from src.api.lead_qualification import (
     POLICY_CODE_VIOLATION,
     POLICY_KEY,
+    POLICY_KING_TAX_OWNER,
     POLICY_SNOHOMISH,
     qualified_sql,
 )
@@ -134,8 +135,13 @@ _HELD_NO_ADDRESS = (f"r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRE
 # A Snohomish row snohomish_v1 held (any of its record types): qualified_sql decides it.
 _HELD_SNOHOMISH = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
                    f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
+#   * a King tax lead held until its owner is named (owner, 2026-11-30), once the owner
+#     sweep names it (KING_TAX_LATE_DELIVERY_ENABLED).
+_HELD_KING_TAX = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_TAX_OWNER}' "
+                  f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
 _NOT_LATE = f"(r.enrichment_data -> '{LATE_KEY}') IS NULL"
-_HELD = f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH}) AND {_NOT_LATE}"
+_HELD = (f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH} OR {_HELD_KING_TAX}) "
+         f"AND {_NOT_LATE}")
 # The column is json. A document jsonb would reject (a \u0000 escape, a number past
 # numeric's range) makes every json -> / ->> on it raise, and would fail the jsonb write
 # too. Every scan here reads such a row as not matching (CASE fixes the evaluation order),
@@ -175,6 +181,7 @@ def _eligible(record_type: str) -> str:
             # every list, export and dialer, so it is never charged either.
             f"AND {tax_cap_sql('r')} "
             f"AND ((CAST(:cv_on AS boolean) AND {record_type} = 'code_violation' AND {_HELD_CV}) "
+            f"  OR (CAST(:kt_on AS boolean) AND {record_type} = 'tax_delinquent' AND {_HELD_KING_TAX}) "
             f"  OR (CAST(:na_on AS boolean) AND {record_type} <> 'code_violation' "
             f"      AND {_HELD_NO_ADDRESS} AND {address_actionable_sql('r')}) "
             f"  OR (CAST(:sn_on AS boolean) AND {_HELD_SNOHOMISH}))")
@@ -234,6 +241,7 @@ _DELIVER_SQL = f"""
 def _rule_params() -> dict:
     """The delivery rule's bound values: the three kill switches and today's tax cap year."""
     return {"cv_on": bool(settings.CV_LATE_DELIVERY_ENABLED),
+            "kt_on": bool(settings.KING_TAX_LATE_DELIVERY_ENABLED),
             "na_on": bool(settings.NO_ADDRESS_LATE_DELIVERY_ENABLED),
             "sn_on": bool(settings.SNOHOMISH_LATE_DELIVERY_ENABLED),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date())}
@@ -246,11 +254,12 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
     stats = {"candidates": 0, "delivered": 0, "no_quota": 0, "blocked": 0, "stale": 0,
              "errors": 0, "privacy_withheld": 0, "skipped": ""}
     switches = _rule_params()
-    if not (switches["cv_on"] or switches["na_on"] or switches["sn_on"]):
+    if not (switches["cv_on"] or switches["na_on"] or switches["sn_on"] or switches["kt_on"]):
         # No new delivery or charge; rows already delivered still get their contact
         # request, dialer decision and notice below (Codex, phase 2).
-        stats["skipped"] = ("CV_LATE_DELIVERY_ENABLED, NO_ADDRESS_LATE_DELIVERY_ENABLED and "
-                            "SNOHOMISH_LATE_DELIVERY_ENABLED are off")
+        stats["skipped"] = ("CV_LATE_DELIVERY_ENABLED, NO_ADDRESS_LATE_DELIVERY_ENABLED, "
+                            "SNOHOMISH_LATE_DELIVERY_ENABLED and KING_TAX_LATE_DELIVERY_ENABLED "
+                            "are off")
         return {**stats, **_after_delivery()}
     from src.privacy.authorize import RuleSnapshotError, load_rule_snapshot
 
@@ -702,9 +711,11 @@ def _deliver_one(db, row, privacy, switches) -> str:
                            window_start.isoformat() if window_start else None,
                            # Which hold this charge released: the run's no-address
                            # hold, or the qualification policy that held it (code
-                           # violations, or snohomish_v1), read from the locked row.
+                           # violations, snohomish_v1 or king_tax_owner_v1), read from
+                           # the locked row.
                            "policy": (NO_ADDRESS if locked.held == NO_ADDRESS
-                                      else POLICY_SNOHOMISH if locked.policy == POLICY_SNOHOMISH
+                                      else locked.policy
+                                      if locked.policy in (POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER)
                                       else POLICY_CODE_VIOLATION),
                            # Announced by notify_late_deliveries, exactly once.
                            "notified": False}}

@@ -1265,7 +1265,7 @@ def _shown_reasons(row: Result) -> list[str]:
     (Codex). Only known codes are echoed, so a malformed record can never fail the page."""
     ed = row.enrichment_data
     hold = ed.get(HOLD_KEY) if isinstance(ed, dict) and ed.get(DELIVERY_EXCLUDED_KEY) == NOT_QUALIFIED else None
-    # Only a record frozen under the row's own policy (code_violation_v1 or snohomish_v1).
+    # Only a record frozen under the row's own policy (any of lead_qualification.POLICIES).
     policy = policy_of(ed)
     if policy is not None and isinstance(hold, dict) and hold.get("policy") == policy:
         frozen = hold.get("reasons")
