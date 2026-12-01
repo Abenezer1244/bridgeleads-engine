@@ -39,6 +39,15 @@ def applies_sql(alias: str, rt_expr: str = ":rt") -> str:
     return f"{alias}.record_type IN ({rt_expr}, '{LEGACY_SCOPE}')"
 
 
+def same_type_sql(alias: str, rt_expr: str = ":rt") -> str:
+    """True for a claim of exactly type ``rt_expr``: a DONOR of property data. A legacy
+    '*' claim blocks every type but cannot prove which type its row was, so it never
+    donates an amount or an address across types (Codex)."""
+    if not scoped():
+        return "TRUE"
+    return f"{alias}.record_type = {rt_expr}"
+
+
 def no_legacy_claim_sql(user_expr: str, hash_expr: str) -> str:
     """True when no legacy claim holds this property: the guard on every claim INSERT.
 

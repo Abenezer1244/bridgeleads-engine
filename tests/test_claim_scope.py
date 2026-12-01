@@ -7,6 +7,7 @@ blocks every type. The ON schema (composite key, old key dropped) is built for t
 and restored after it; the suite runs one process at a time on the guarded test DB.
 """
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -256,3 +257,177 @@ def test_one_batch_with_a_repeated_hash_and_empty_fields_claims_each_hash_once(a
     assert got == {HASH, "weakhash"}
     assert [tuple(r) for r in stored] == sorted([
         (HASH, row.id, "1234567890", "1 SCOPE ST"), ("weakhash", other, None, None)])
+
+
+# ── Phase 3: enrichment reuse across record types ────────────────────────────
+
+ADDR = "1 SCOPE ST, SEATTLE, WA 98101"
+PARCEL = "1234567890"
+FULL = legacy_strong_signature(PARCEL, ADDR)
+
+
+def _lead(uid, record_type, *, duplicate=False, amount=None, traced_subject=None):
+    """A run of ``record_type`` with one lead on FULL, its claim when it is not a
+    duplicate, and (traced_subject) a settled trace bought for that subject."""
+    job, _ = _run(uid, record_type)
+    rid = str(uuid.uuid4())
+    with system_sync_session() as db:
+        db.execute(text("DELETE FROM results WHERE job_id = CAST(:j AS uuid)"), {"j": job})
+        db.execute(text("""
+            INSERT INTO results (id, job_id, user_id, is_duplicate, duplicate_reason, party_name,
+                property_address, parcel_id, dedup_hash, delinquent_amount, enrichment_data,
+                skip_trace_status, skip_trace_attempted_at, skip_trace_subject_hash, phone,
+                created_at)
+            VALUES (CAST(:r AS uuid), CAST(:j AS uuid), CAST(:u AS uuid), :dup, :why,
+                'JANE DOE', :a, :p, :h, :amt, '{}'::json, :st, :at, :subj, :phone, now())
+        """), {"r": rid, "j": job, "u": uid, "dup": duplicate,
+               "why": "prior_run" if duplicate else None, "a": ADDR, "p": PARCEL, "h": FULL,
+               "amt": amount, "st": "hit" if traced_subject else "not_attempted",
+               "at": datetime.now(UTC) if traced_subject else None,
+               "subj": traced_subject, "phone": "2065550100" if traced_subject else None})
+        if not duplicate:
+            db.execute(text(
+                "INSERT INTO delivered_records (id, user_id, dedup_hash, first_result_id, "
+                "first_job_id, parcel_id, property_address, record_type) VALUES (:i, "
+                "CAST(:u AS uuid), :h, CAST(:r AS uuid), CAST(:j AS uuid), :p, :a, :rt)"),
+                {"i": str(uuid.uuid4()), "u": uid, "h": FULL, "r": rid, "j": job, "p": PARCEL,
+                 "a": ADDR, "rt": record_type})
+        db.commit()
+    return job, rid
+
+
+def _subject_of(uid, rid):
+    from src.db.models import Result
+    from src.scrapers.enrichment.skip_trace import build_pending_row_payload, payload_subject_key
+
+    with system_sync_session() as db:
+        payload = build_pending_row_payload(db.get(Result, rid))
+    assert payload, "the test lead must be traceable"
+    return payload_subject_key(uid, payload)
+
+
+def _reuse(uid, job):
+    from src.workers.tasks_helpers.enrich import _reuse_enrichment_for_duplicates
+
+    with system_sync_session() as db:
+        return _reuse_enrichment_for_duplicates(db, SimpleNamespace(user_id=uid), job)
+
+
+def _lead_row(rid):
+    with system_sync_session() as db:
+        return db.execute(text("SELECT phone, skip_trace_source, delinquent_amount FROM results "
+                               "WHERE id = CAST(:r AS uuid)"), {"r": rid}).one()
+
+
+def _cleanup_full():
+    with system_sync_session() as db:
+        db.execute(text("DELETE FROM delivered_records WHERE dedup_hash = :h"), {"h": FULL})
+        db.commit()
+
+
+def test_switch_on_a_new_tax_lead_takes_nothing_from_a_probate_claim(account, scoped_schema):
+    """Property data never crosses types. Contacts for the same owner come from the
+    subject-keyed cache at skip-trace enqueue, under its eligibility and privacy checks."""
+    try:
+        tax_job, tax_rid = _lead(account, "tax_delinquent")
+        subject = _subject_of(account, tax_rid)
+        _lead(account, "probate", amount=999, traced_subject=subject)
+        assert _reuse(account, tax_job) == 0
+        assert tuple(_lead_row(tax_rid)) == (None, None, None)
+    finally:
+        _cleanup_full()
+
+
+def test_switch_on_a_legacy_claim_blocks_but_donates_nothing(account, scoped_schema):
+    try:
+        _, anchor = _lead(account, "probate", amount=333)
+        with system_sync_session() as db:
+            db.execute(text("UPDATE delivered_records SET record_type = '*' WHERE first_result_id "
+                            "= CAST(:r AS uuid)"), {"r": anchor})
+            db.commit()
+        job, rid = _lead(account, "tax_delinquent", duplicate=True)
+        _reuse(account, job)
+        assert _lead_row(rid)[2] is None
+    finally:
+        _cleanup_full()
+
+
+def test_switch_on_a_duplicate_takes_its_own_types_donor(account, scoped_schema):
+    try:
+        _lead(account, "probate", amount=111)
+        _lead(account, "tax_delinquent", amount=222)
+        job, rid = _lead(account, "tax_delinquent", duplicate=True)
+        _reuse(account, job)
+        assert _lead_row(rid)[2] == 222
+    finally:
+        _cleanup_full()
+
+
+def test_switch_off_a_new_lead_is_not_a_reuse_target(account, monkeypatch):
+    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
+    try:
+        tax_job, tax_rid = _lead(account, "tax_delinquent")
+        subject = _subject_of(account, tax_rid)
+        # Another run traced the property without holding the claim (released).
+        _lead(account, "probate", duplicate=True, traced_subject=subject)
+        assert _reuse(account, tax_job) == 0
+        assert _lead_row(tax_rid)[0] is None
+    finally:
+        _cleanup_full()
+
+
+def _unanswered_lookup(uid, record_type, *, keep_claim=True):
+    """An earlier run's lookup on FULL that was charged but never answered."""
+    job, rid = _lead(uid, record_type)
+    with system_sync_session() as db:
+        db.execute(text("""
+            INSERT INTO pending_skip_trace_rows (id, job_id, result_id, user_id, property_address,
+                first_name, last_name, status, submitted_at)
+            VALUES (gen_random_uuid(), CAST(:j AS uuid), CAST(:r AS uuid), CAST(:u AS uuid), :a,
+                    'JANE', 'DOE', 'unmatched', now())
+        """), {"j": job, "r": rid, "u": uid, "a": ADDR})
+        if not keep_claim:  # released: the run failed before billing
+            db.execute(text("DELETE FROM delivered_records WHERE first_result_id = CAST(:r AS uuid)"),
+                       {"r": rid})
+        db.commit()
+
+
+def _settle_new_tax_lead(uid):
+    """A persisted new tax lead on FULL, run through the settle. Returns (left, settled, status)."""
+    from src.db.models import Result
+    from src.workers.tasks_helpers.enrich import settle_charged_unanswered
+
+    _, rid = _lead(uid, "tax_delinquent")
+    with system_sync_session() as db:
+        rec = db.get(Result, rid)
+        left, settled = settle_charged_unanswered(db, uid, [rec])
+        status = rec.skip_trace_status
+        db.rollback()
+    return len(left), settled, status
+
+
+def test_switch_on_a_new_lead_is_not_bought_again_after_another_types_unanswered_lookup(
+        account, scoped_schema):
+    try:
+        _unanswered_lookup(account, "probate")
+        assert _settle_new_tax_lead(account) == (0, 1, "errored")
+    finally:
+        _cleanup_full()
+
+
+def test_switch_on_a_same_type_lead_after_a_released_claim_stays_eligible(
+        account, scoped_schema):
+    try:
+        _unanswered_lookup(account, "tax_delinquent", keep_claim=False)
+        assert _settle_new_tax_lead(account) == (1, 0, "not_attempted")
+    finally:
+        _cleanup_full()
+
+
+def test_switch_off_a_new_lead_is_never_settled(account, monkeypatch):
+    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
+    try:
+        _unanswered_lookup(account, "probate", keep_claim=False)
+        assert _settle_new_tax_lead(account) == (1, 0, "not_attempted"), "unchanged today"
+    finally:
+        _cleanup_full()
