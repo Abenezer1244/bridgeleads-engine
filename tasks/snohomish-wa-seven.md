@@ -421,3 +421,26 @@ automatic-delivery promise for snohomish_v1, isHeldBack mirrors not_qualified_co
   test_snohomish_qualification.py. Related suites 771 passed. Codex r1 NO-GO (2 High, 2 Medium, 1 Low),
   r2 NO-GO (1 Medium), r3 GO.
 - Before the switches flip: FE PR (bridgeleads-web feat/snohomish-held-reasons) and this backend PR merged.
+
+## Live (2026-12-01)
+
+- Shipped: FE #346 (00:56 UTC), BE #704 2d-i + 2d-ii (01:36 UTC), #705 late-delivery speed fix (03:41 UTC: a
+  strpos key prefilter before the jsonb guard; discovery 2.75 s -> 1.2 s, full tick 7.6 s -> 2.9 s on ~272k rows).
+- 03:49 UTC: owner turned on SNOHOMISH_STRICT_QUALIFICATION and SNOHOMISH_LATE_DELIVERY_ENABLED on api, worker
+  and beat; verified both read true; first retry and late-delivery ticks ran clean.
+- Live test runs on the admin account (skip tracing and outbound delivery off), all rows prior_run copies:
+  - trustee_sale "gyuy" 6a614157: 30 found, 0 new, 26 already delivered, 4 held (2 review, 2 mismatch), 0 billed.
+  - tax "ioip" c9b8551a: 1,588 found, 0 new, 1,370 already delivered, 218 held (176 review, 42 mismatch), 0 billed.
+  - Results page Held back tab, reasons and "Earlier run" panel checked in the browser.
+- Found on the tax run: the roll's situs "UNKNOWN UNKNOWN" counted as a usable address (246 of 1,370 verified).
+  Owner: hold them. #706 (07:41 UTC): an all-UNKNOWN address counts as missing under snohomish_v1; the gate monitor
+  judges Snohomish runs started from 2026-12-01 04:20 UTC only (no strict lead had been delivered as new before).
+  After it, the tax run lists 1,124 already delivered / 464 held (frozen cards keep 1,370 / 218).
+- Not yet seen on real data: the hold of brand-new leads, the owner retry and the late release. No new Snohomish
+  notice since 2026-11-27. A one-time scheduled task (Claude app) runs "tert" after the 2026-12-03 Tribune crawl,
+  only if new notices arrived, and reports.
+- 2c Lows closed (chore/snohomish-2c-lows): the Results tab-count query no longer runs before a run delivered; an
+  API test pins the frozen run counts against the live tabs. FE: held wording now that late release is on, and the
+  empty-tab redirect mid-run.
+- Still open (owner / counsel): O5 Tribune terms; O4 blocked sources (probate, divorce, death certificates, code
+  violations, tax-foreclosure list; Everett / Mukilteo / Arlington / Monroe code portals need a terms review).

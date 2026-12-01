@@ -133,3 +133,42 @@ async def test_a_no_address_hold_keeps_a_strict_copy_in_that_list_alone(
     assert [r["id"] for r in no_address["items"]] == [rid]
     buckets = dict((await db.execute(PARTITION_SQL, {"jid": job, "uid": str(business_user.id)})).all())
     assert buckets == {"no_address": 1}
+
+
+@pytest.mark.asyncio
+async def test_the_frozen_run_counts_stay_while_the_tabs_follow_the_live_rule(
+        client, db, business_user, business_token):
+    """The run's summary counts are the breakdown frozen when it finished; the tab counts
+    are live. A strict copy counted as already delivered that later stops qualifying (here
+    an address that became UNKNOWN) moves to the Held back tab, while the frozen counts keep
+    saying what the run did. Seen on a live run 2026-12-01 (1,370 / 218 frozen; 1,124 / 464
+    listed after the UNKNOWN-address rule)."""
+    snapshot = {f"breakdown_{f}": 0 for f in (
+        "dropped_before_save", "no_address", "same_run_merged", "not_qualified", "over_quota",
+        "new", "privacy_withheld")}
+    job = await _snoho_job(db, business_user, status="done", billed_at=AFTER_RULE,
+                           export_key=f"exports/{uuid.uuid4()}.csv", record_count=0,
+                           billed_count=0, records_found=1, breakdown_already_delivered=1,
+                           **snapshot)
+    copy = await _row(db, job, business_user.id, _strict(_pin(), "verified"),
+                      is_duplicate=True, duplicate_reason="prior_run")
+
+    before = await _results(client, job, business_token)
+    assert before["breakdown"]["already_delivered"] == 1
+    assert before["breakdown"]["not_qualified"] == 0
+    assert before["not_qualified_count"] == 0
+    assert before["already_delivered_count"] == 1
+
+    await db.execute(text("UPDATE results SET property_address = 'UNKNOWN UNKNOWN' WHERE id = :i"),
+                     {"i": copy})
+    await db.commit()
+
+    after = await _results(client, job, business_token)
+    assert after["breakdown"] == before["breakdown"]                 # frozen: what the run did
+    assert after["not_qualified_count"] == 1                         # live: the tab moved
+    assert after["already_delivered_count"] == 0
+    held = await _results(client, job, business_token, category="not_qualified")
+    assert [r["id"] for r in held["items"]] == [copy]
+    assert held["items"][0]["qualification_reasons"] == ["missing_property_address"]
+    assert (await _results(client, job, business_token,
+                           category="already_delivered"))["items"] == []

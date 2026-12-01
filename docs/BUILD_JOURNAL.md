@@ -102,6 +102,23 @@ hold reasons. `next dev` writes an `AGENTS.md` into the repo: never commit it. M
 
 ---
 
+## 2026-12-01 — Snohomish strict qualification goes live; UNKNOWN-address rule; late-delivery speed fix
+
+**Shipped:** FE #346, BE #704 (late release + owner retry), #705 (late-delivery prefilter), #706 (an
+all-UNKNOWN address is missing under snohomish_v1). Owner switched both Snohomish switches on at 03:49 UTC.
+**Tried / Decided:** live test runs on the admin account only (skip tracing and outbound off). Both found only
+copies of the 11-28 deliveries: 0 new, 0 billed, 4 and 218 held with the right reasons on the Results page. The
+tax run exposed "UNKNOWN UNKNOWN" situs addresses passing the address check (246 of 1,370 verified); owner chose
+to hold them. The gate monitor judges Snohomish runs from the rule change on, so older deliveries never page.
+**Caught & fixed:** the #704 jsonb guard made late-delivery discovery 2.5x slower in production (1.1 s -> 2.75 s);
+a cheap key match first brought it back to 1.2 s. Codex caught that a key can be spelled with unicode escapes, so
+any document with an escape still goes on to the full parse. My tool inputs kept turning backslash-u text into
+characters; building it with chr(92) avoided that. The local test DB was behind main's migrations (179).
+**Pending / Handoff:** no brand-new Snohomish lead has been held, retried or late-delivered on real data yet; a
+scheduled check runs after the 2026-12-03 Tribune crawl. Owner/counsel: Tribune terms (O5), blocked sources (O4).
+**Facts learned:** production Postgres is 17.6; pg_input_is_valid parses the whole document, so put cheap filters
+first in a CASE. The Results cards are the frozen breakdown; the tabs are live and can legitimately differ.
+
 ## 2026-11-30 — Snohomish strict qualification: FE labels, late release (2d-i), owner retry (2d-ii)
 
 **Built (local, not pushed):** bridgeleads-web `feat/snohomish-held-reasons` (1c3f4a7): words for the
