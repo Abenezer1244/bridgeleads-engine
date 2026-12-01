@@ -386,3 +386,38 @@ release (2d). To be decided with Codex before any 2b code.
 - Open Lows: FE deep-link redirect on a zero count mid-run; frozen-snapshot GET breakdown test; skip the count
   aggregate before done. FE (bridgeleads-web lib/held-reasons.ts) needs labels for the two codes and honest
   enrichment_pending copy before the switch flips. Switch stays OFF until 2d (owner retry + late release).
+
+### 2c shipped (2026-11-30)
+#700 merged 16:22 UTC (a3bf9d83), deployed and verified read-only. FE labels: bridgeleads-web branch
+feat/snohomish-held-reasons (1c3f4a7, local): owner_pending/owner_not_on_record words, policy-aware copy, no
+automatic-delivery promise for snohomish_v1, isHeldBack mirrors not_qualified_condition. Codex r3 GO.
+
+## 2d-i: late release (2026-11-30, branch feat/snohomish-2d-late-release)
+- [x] cv_late_delivery: third hold _HELD_SNOHOMISH behind SNOHOMISH_LATE_DELIVERY_ENABLED (default false, .env.example);
+  qualified_sql decides it; the switch counts in the early return; the proof's policy is read from the locked row.
+- [x] Claim transfer (dedup._transfer_one_claim): a row with a late_delivery proof counts as delivered, so a later
+  run never takes its claim and bills it again (pre-existing gap for every late-delivery type).
+- [x] Malformed json robustness (Codex): every late-delivery WHERE read is guarded by pg_input_is_valid(doc, 'jsonb')
+  (a \u0000 escape makes json -> raise even on another key, and in a seq scan even on another row); such a row is
+  never a candidate, so it cannot abort a tick or fill an account's slots. Claim transfer skips such a candidate and
+  counts such a holder as charged (conservative). SQL NULL keeps its old behavior. Prod Postgres 17.6.
+- [x] run-log phrase "held back by the lead check" (both policies).
+- Tests: tests/test_snohomish_late_release.py (17), a transfer regression in test_claim_transfer.py; negative
+  controls run for the claim guard, the json guards and the NULL control. Related suites 911 passed.
+  Codex consult + r1-r5 NO-GO (all fixed), r6 GO.
+- Next 2d-ii: owner retry for held rows (owner_pending daily; review/mismatch/absent on a new roll revision or
+  daily within 30 days), resolve before locking, recheck under the row lock, never overwrite a newer answer.
+
+## 2d-ii: owner retry (2026-11-30, branch feat/snohomish-2d-owner-retry, stacked on 2d-i)
+- [x] snohomish_owner_evidence.retry_held_owner_evidence + beat retry-held-snohomish-owners (:04/:24/:44, a
+  minute before each late-delivery tick), behind SNOHOMISH_LATE_DELIVERY_ENABLED.
+- [x] Selection: held snohomish_v1 original, not late, still holding its claim, done run within 30 days, and
+  lead_qualification.snohomish_owner_retryable_sql (only the owner keeps it held; twin test vs Python reasons);
+  due when checked_at is missing, not the writer's ISO shape, older than 24h or more than 24h ahead.
+- [x] Owners resolved before any write (local index, build-capable path); one single-row UPDATE per row that
+  repeats every rule and compares the observed evidence, so an overlapping tick, a late delivery, a lost
+  claim or a lost detail wins. Every json read guarded by pg_input_is_valid.
+- Tests: tests/test_snohomish_owner_retry.py (19, real owner index, no network), twin test in
+  test_snohomish_qualification.py. Related suites 771 passed. Codex r1 NO-GO (2 High, 2 Medium, 1 Low),
+  r2 NO-GO (1 Medium), r3 GO.
+- Before the switches flip: FE PR (bridgeleads-web feat/snohomish-held-reasons) and this backend PR merged.

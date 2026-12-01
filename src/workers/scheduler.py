@@ -461,6 +461,15 @@ app.conf.beat_schedule = {
         "task": "src.workers.cv_late_delivery.deliver_completed_held_rows_task",
         "schedule": crontab(minute="5-59/20"),  # :05, :25, :45 every hour
     },
+    "retry-held-snohomish-owners": {
+        # Checks a Snohomish row snohomish_v1 held only for its owner of record against the
+        # owner roll again, at most daily for 30 days (src/workers/snohomish_owner_evidence.py);
+        # the late-delivery tick above then delivers and bills what now qualifies. Local
+        # owner index only (the build-capable path, off the customer's run). Never bills.
+        # SNOHOMISH_LATE_DELIVERY_ENABLED.
+        "task": "src.workers.snohomish_owner_evidence.retry_held_owner_evidence_task",
+        "schedule": crontab(minute="4-59/20"),  # :04, :24, :44: a minute before each delivery tick
+    },
     "recover-deferred-property": {
         # The reading half of `property_lookup_deferred`: fills King property
         # addresses a job could not look up (condo unit extract first, then the

@@ -15,6 +15,11 @@ sweep gives it a property or mailing address. Its own kill switch
 (NO_ADDRESS_LATE_DELIVERY_ENABLED); the proof's policy is "no_address". A row with no
 claim (NULL dedup_hash, or a weak claim dedup released) is never delivered late.
 
+And a third (tasks/snohomish-wa-seven.md, phase 2d): a Snohomish row held under
+snohomish_v1 is delivered once it qualifies (its owner verified against the county roll,
+parcel, both addresses, notice or tax details), behind SNOHOMISH_LATE_DELIVERY_ENABLED;
+the proof's policy is "snohomish_v1".
+
 WHAT A LATE DELIVERY IS
 -----------------------
 One transaction per row, under the locks of everything it reads, in the order
@@ -118,30 +123,47 @@ _STATEMENT_TIMEOUT_MS = 10000
 #     mark_no_address_rows), once a sweep gives it a property or mailing address
 #     (owner, 2026-11-15: "promote and bill"). Rows with no claim (NULL dedup_hash, or a
 #     weak claim released by dedup) are never delivered late: there is no property to bill once.
-_HELD_CV = (f"r.enrichment_data::jsonb->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
-            f"AND r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
+_HELD_CV = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
+            f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
 # Never a snohomish_v1 row: its policy's own late release decides those (phase 2d), and
 # a stale legacy mark on one must not deliver it under the no-address rule (Codex 2b-ii).
-_HELD_NO_ADDRESS = (f"r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}' "
-                    f"AND COALESCE(r.enrichment_data::jsonb->>'{POLICY_KEY}', '') "
+_HELD_NO_ADDRESS = (f"r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}' "
+                    f"AND COALESCE(r.enrichment_data->>'{POLICY_KEY}', '') "
                     f"<> '{POLICY_SNOHOMISH}'")
-_NOT_LATE = f"NOT (r.enrichment_data::jsonb ? '{LATE_KEY}')"
-_HELD = f"({_HELD_CV} OR {_HELD_NO_ADDRESS}) AND {_NOT_LATE}"
+# A Snohomish row snohomish_v1 held (any of its record types): qualified_sql decides it.
+_HELD_SNOHOMISH = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
+                   f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
+_NOT_LATE = f"(r.enrichment_data -> '{LATE_KEY}') IS NULL"
+_HELD = f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH}) AND {_NOT_LATE}"
+# The column is json. A document jsonb would reject (a \u0000 escape, a number past
+# numeric's range) makes every json -> / ->> on it raise, and would fail the jsonb write
+# too. Every scan here reads such a row as not matching (CASE fixes the evaluation order),
+# so one bad row can neither abort a tick nor fill an account's batch slots every tick
+# (Codex 2d). A WHERE clause can evaluate its json reads on rows the id filter would
+# drop (a sequential scan), so every WHERE read is guarded, not only the scans.
+# pg_input_is_valid: Postgres 16+ (production runs 17).
+
+
+def _guarded(predicate: str, column: str = "r.enrichment_data") -> str:
+    """``predicate`` over ``column``, false for a document jsonb rejects."""
+    return f"(CASE WHEN pg_input_is_valid({column}::text, 'jsonb') THEN ({predicate}) ELSE false END)"
 
 
 def _eligible(record_type: str) -> str:
     """The delivery rule for a row whose run's record type is the SQL expression
-    ``record_type``. Binds _rule_params(): the two kill switches (:cv_on, :na_on) and
-    today's tax cap year."""
-    return (f"r.is_duplicate = false AND r.duplicate_reason IS NULL "
-            f"AND jsonb_typeof(r.enrichment_data::jsonb) = 'object' AND {_NOT_LATE} "
+    ``record_type``. Binds _rule_params(): the three kill switches (:cv_on, :na_on,
+    :sn_on) and today's tax cap year."""
+    return _guarded(
+            f"r.is_duplicate = false AND r.duplicate_reason IS NULL "
+            f"AND json_typeof(r.enrichment_data) = 'object' AND {_NOT_LATE} "
             f"AND {qualified_sql('r')} AND {not_privacy_suppressed_sql('r')} "
             # The standing tax recency cap (Codex, phase 2): a capped tax row is hidden from
             # every list, export and dialer, so it is never charged either.
             f"AND {tax_cap_sql('r')} "
             f"AND ((CAST(:cv_on AS boolean) AND {record_type} = 'code_violation' AND {_HELD_CV}) "
             f"  OR (CAST(:na_on AS boolean) AND {record_type} <> 'code_violation' "
-            f"      AND {_HELD_NO_ADDRESS} AND {address_actionable_sql('r')}))")
+            f"      AND {_HELD_NO_ADDRESS} AND {address_actionable_sql('r')}) "
+            f"  OR (CAST(:sn_on AS boolean) AND {_HELD_SNOHOMISH}))")
 # Not withheld by a privacy rule (migration 126): a held row a person asked to be removed
 # from must never be delivered or billed late. In discovery AND under the row lock, so a
 # row flagged between the two is skipped as stale.
@@ -174,7 +196,8 @@ _LOCK_JOB_SQL = ("SELECT sc.skip_trace_enabled, sc.deliver, sc.record_type "
 # a mailing address alone is never asked (Codex, phase 2).
 _LOCK_ROW_SQL = f"""
     SELECT r.dedup_hash,
-           (r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}') AS held,
+           (r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}') AS held,
+           (r.enrichment_data->>'{POLICY_KEY}') AS policy,
            (r.property_address IS NOT NULL AND btrim(r.property_address) <> ''
             AND btrim(r.property_address) <> '{ADDRESS_PLACEHOLDER}') AS has_situs
     FROM results r
@@ -187,14 +210,15 @@ _LOCK_CLAIM_SQL = ("SELECT first_result_id::text FROM delivered_records "
 _DELIVER_SQL = f"""
     UPDATE results r SET enrichment_data =
       ((r.enrichment_data::jsonb - '{DELIVERY_EXCLUDED_KEY}') || CAST(:late AS jsonb))::json
-    WHERE r.id = CAST(:rid AS uuid) AND r.user_id = CAST(:uid AS uuid) AND {_HELD}
+    WHERE r.id = CAST(:rid AS uuid) AND r.user_id = CAST(:uid AS uuid) AND {_guarded(_HELD)}
 """  # noqa: S608 -- splices only module constants; every value is bound
 
 
 def _rule_params() -> dict:
-    """The delivery rule's bound values: the two kill switches and today's tax cap year."""
+    """The delivery rule's bound values: the three kill switches and today's tax cap year."""
     return {"cv_on": bool(settings.CV_LATE_DELIVERY_ENABLED),
             "na_on": bool(settings.NO_ADDRESS_LATE_DELIVERY_ENABLED),
+            "sn_on": bool(settings.SNOHOMISH_LATE_DELIVERY_ENABLED),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date())}
 
 
@@ -205,10 +229,11 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
     stats = {"candidates": 0, "delivered": 0, "no_quota": 0, "blocked": 0, "stale": 0,
              "errors": 0, "privacy_withheld": 0, "skipped": ""}
     switches = _rule_params()
-    if not (switches["cv_on"] or switches["na_on"]):
+    if not (switches["cv_on"] or switches["na_on"] or switches["sn_on"]):
         # No new delivery or charge; rows already delivered still get their contact
         # request, dialer decision and notice below (Codex, phase 2).
-        stats["skipped"] = "CV_LATE_DELIVERY_ENABLED and NO_ADDRESS_LATE_DELIVERY_ENABLED are off"
+        stats["skipped"] = ("CV_LATE_DELIVERY_ENABLED, NO_ADDRESS_LATE_DELIVERY_ENABLED and "
+                            "SNOHOMISH_LATE_DELIVERY_ENABLED are off")
         return {**stats, **_after_delivery()}
     from src.privacy.authorize import RuleSnapshotError, load_rule_snapshot
 
@@ -282,7 +307,7 @@ _PENDING_SCOPE = f"""
     FROM results r
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
-    WHERE r.enrichment_data::jsonb->'{LATE_KEY}'->>'notified' = 'false'
+    WHERE {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'notified' = 'false'")}
       AND {not_privacy_suppressed_sql('r')}
 """  # noqa: S608 -- splices only module constants
 # Oldest pending delivery first, so a backlog drains in order and no account is skipped
@@ -291,14 +316,14 @@ _PENDING_ACCOUNTS_SQL = f"""
     SELECT r.user_id::text AS user_id
     {_PENDING_SCOPE}
     GROUP BY r.user_id
-    ORDER BY min(r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at'), r.user_id
+    ORDER BY min(r.enrichment_data->'{LATE_KEY}'->>'delivered_at'), r.user_id
     LIMIT :limit
 """  # noqa: S608 -- splices only module constants; every value is bound
 _PENDING_ROWS_SQL = f"""
     SELECT r.id::text AS id, r.job_id::text AS job_id
     {_PENDING_SCOPE}
       AND r.user_id = CAST(:uid AS uuid)
-    ORDER BY r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at', r.id
+    ORDER BY r.enrichment_data->'{LATE_KEY}'->>'delivered_at', r.id
     FOR UPDATE OF r
 """  # noqa: S608 -- splices only module constants; every value is bound
 _MARK_NOTIFIED_SQL = f"""
@@ -313,17 +338,18 @@ _CONTACTS_PENDING_SQL = f"""
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
     WHERE r.is_duplicate = false
-      AND r.enrichment_data::jsonb->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'
+      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'")}
       AND {not_privacy_suppressed_sql('r')}
     GROUP BY r.job_id, r.user_id
-    ORDER BY min(r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at')
+    ORDER BY min(r.enrichment_data->'{LATE_KEY}'->>'delivered_at')
     LIMIT :limit
 """  # noqa: S608 -- splices only module constants; every value is bound
 _MARK_CONTACTS_SQL = f"""
     UPDATE results SET enrichment_data =
       jsonb_set(enrichment_data::jsonb, '{{{LATE_KEY},{CONTACTS_KEY}}}', to_jsonb(CAST(:state AS text)))::json
     WHERE user_id = CAST(:uid AS uuid) AND job_id = CAST(:jid AS uuid) AND id = ANY(CAST(:ids AS uuid[]))
-      AND enrichment_data::jsonb->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'
+      AND {_guarded(f"enrichment_data->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'",
+                    "enrichment_data")}
 """  # noqa: S608 -- splices only module constants; every value is bound
 _CONTACT_JOBS = 50
 # The enqueue's own outcomes (as degradation_repair reads them): wait and try next tick,
@@ -392,8 +418,8 @@ _DIALER_PENDING_SQL = f"""
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
     WHERE r.is_duplicate = false
-      AND r.enrichment_data::jsonb->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'
-    ORDER BY r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at', r.id
+      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'")}
+    ORDER BY r.enrichment_data->'{LATE_KEY}'->>'delivered_at', r.id
     LIMIT :limit
 """  # noqa: S608 -- splices only module constants; every value is bound
 _DIALER_LOCK_JOB_SQL = """
@@ -405,10 +431,10 @@ _DIALER_LOCK_JOB_SQL = """
     FOR UPDATE OF j
 """
 _DIALER_LOCK_ROW_SQL = f"""
-    SELECT r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at' AS delivered_at
+    SELECT r.enrichment_data->'{LATE_KEY}'->>'delivered_at' AS delivered_at
     FROM results r
     WHERE r.id = CAST(:rid AS uuid) AND r.user_id = CAST(:uid AS uuid) AND r.job_id = CAST(:jid AS uuid)
-      AND r.enrichment_data::jsonb->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'
+      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'")}
     FOR UPDATE OF r
 """  # noqa: S608 -- splices only module constants; every value is bound
 _TRACE_IN_FLIGHT_SQL = """
@@ -656,9 +682,12 @@ def _deliver_one(db, row, privacy, switches) -> str:
             return "blocked" if block else "no_quota"
         late = {LATE_KEY: {"delivered_at": at.isoformat(), "quota_period_start":
                            window_start.isoformat() if window_start else None,
-                           # Which hold this charge released: the code-violation gate
-                           # (its policy, unchanged) or the run's no-address hold.
-                           "policy": NO_ADDRESS if locked.held == NO_ADDRESS else POLICY_CODE_VIOLATION,
+                           # Which hold this charge released: the run's no-address
+                           # hold, or the qualification policy that held it (code
+                           # violations, or snohomish_v1), read from the locked row.
+                           "policy": (NO_ADDRESS if locked.held == NO_ADDRESS
+                                      else POLICY_SNOHOMISH if locked.policy == POLICY_SNOHOMISH
+                                      else POLICY_CODE_VIOLATION),
                            # Announced by notify_late_deliveries, exactly once.
                            "notified": False}}
         if run.skip_trace_enabled and not locked.has_situs:
