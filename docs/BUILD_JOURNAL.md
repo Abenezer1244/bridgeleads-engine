@@ -19,6 +19,48 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-11-30 → 12-01 — Dashboard + scrapers + New scraper wizard unslop; full "completed today" count (BE #702, FE #338–#363)
+
+**Built / Shipped:** frontend (bridgeleads-web): #338 dashboard and #339 scrapers list unslop; #343 flat
+`.btn-amber`, no repeated reset date on over-limit rows, a failed batch-detail fetch shows Retry instead
+of an empty panel; #344 "Scrapes completed today" counts the whole viewer-local day (it only saw the newest
+100 jobs). Backend #702 (ff565e37): `GET /jobs/completed-count?start&end` (counts the caller's successful jobs
+in [start, end); both bounds required with a UTC offset, end after start, up to 26 h, an invalid window is
+a 422 with a fixed message that never echoes input; per-user `dashboard_read` zone; commits before the
+limiter wait) + migration 178 index
+`ix_jobs_user_status_finished` (CONCURRENTLY; renumbered from 177, which collided with
+feat/dedup-by-record-type). Wizard/edit unslop in six phases: #349 cleanup, #351 plan gates + schedule
+validation, #353 stepper/shell, #360 Fields/Schedule/Delivery on one `StepCard`, #361 County step +
+`useRadioGroup` (every single choice is a real radio group), #363 edit page (shared `buildScheduleConfig`,
+`ProbateTodToggle`).
+**Tried / Decided:** "today" = the viewer's browser day (owner). The rig records the request bodies of 9
+create/edit scenarios (single, two batches, grandfathered TOD null, retired doc type, two-tab 409) and every
+wizard phase had to match master exactly. Focus stays on Continue between steps (a live region announces
+the step) instead of moving to the heading, which would fight the existing focus handling. Radio chips
+are not popover triggers; the explanation is the radio's description plus a separate info button.
+**Failed / Blocked:** two audit claims did not hold and were recorded as such: the edit page's "stale
+plan" (the session plan refreshes on token rotation; master locked correctly after a fresh sign-in +
+downgrade) and "blank" date inputs (a global input style covered the undefined token). The edit-page
+baseline first returned 409 on master too: the server refuses edits while a run is open and the rig has
+no worker, so the rig now cancels open runs between the create and edit phases.
+**Caught & fixed:** real bug: Schedule's Continue skipped weekday/day-of-month (single: an error on a
+hidden screen at Save; batch: a 422). My first fix blocked Continue on a hidden invalid day (Codex).
+Codex rounds on the plan gate (4 passes: a failed background refetch locking controls mid-edit, then two
+timestamp edge cases → fetch-success events), the next-run local-time preview (used today's date across
+DST), and the radio keyboard model (4 passes: re-selecting the checked county cleared the record type, tab
+stop vs focus, popover semantics on radios, stale focus after options change). Backend: overflow 500 →
+422, a limiter stall held a DB transaction (commit first; the regression test was verified by
+removing the commit and watching it fail).
+**Pending / Handoff:** small leftovers in bridgeleads-web `tasks/todo.md` (CountyStep IIFEs, moving
+`useSkipTracePricing`, DocTypePicker's own margin in the wizard). Dependabot moderate alert 19 on
+bridgeleads-web is untouched.
+**Facts learned:** Vercel's prod deploy for a merge is the deployment aliased to bridgeleads.io; check
+`vercel inspect https://bridgeleads.io`, not the commit status (which can still say pending). Next 16
+`next build` runs fine beside a running `next dev` in the same worktree. Windows `localhost` costs ~2 s per
+connect; the rig uses 127.0.0.1.
+
+---
+
 ## 2026-12-01 — Marketing width rails (bridgeleads-web #357, #359)
 
 Follow-up to the 2026-11-30 landing entry below, which stopped at #355.
