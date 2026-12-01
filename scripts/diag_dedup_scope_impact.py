@@ -1,4 +1,4 @@
-"""READ-ONLY: what turning on DEDUP_SCOPE_BY_RECORD_TYPE would do, before the cutover.
+"""READ-ONLY: what the record-type dedup cutover (migration 180) would do, before it runs.
 
 Owner decision 2026-11-30: each record type is its own lead. Run this against the
 target database before the cutover (runbook: tasks/todo.md) and keep the output with
@@ -10,10 +10,14 @@ from the same snapshot; nothing is written.
 Claims are typed with claim_scope.resolved_type_sql, the rule the cutover applies.
 Both history windows share one aggregate pass (a type lookup may still repeat per copy).
 
-  claims                 every claim, by the type the cutover would give it. '*' are
-                         legacy claims no route can type: they keep blocking every type.
-  stored type differs    claims an older worker moved without re-stamping (or never
-                         stamped: NULL). The cutover re-types them.
+  claims                 every claim, by the type its provenance resolves to. '*' are
+                         claims no route can type.
+    untyped              no stamp yet (written before phase 2): the cutover types them
+                         with the resolved type ('*' = legacy, blocks every type).
+    stamp disagrees      stamped with a concrete type other than the resolved concrete
+                         one (a pre-phase-2 transfer during the #703 rollout). The cutover
+                         REFUSES while any exist: decide each first.
+    stamp, no route      stamped, provenance gone: the stamp is kept as it is.
   hidden by another type prior-run copies the old rule hid behind a claim of ANOTHER
                          concrete type. History stays as it is (never re-delivered or
                          re-billed). `properties` counts distinct (account, property,
@@ -40,7 +44,12 @@ CLAIMS_SQL = f"""
         FROM delivered_records d
     )
     SELECT resolved, count(*) AS claims,
-           count(*) FILTER (WHERE stored IS DISTINCT FROM resolved) AS stored_type_differs
+           count(*) FILTER (WHERE stored IS NULL) AS untyped,
+           count(*) FILTER (WHERE stored IS NOT NULL AND stored <> '{claim_scope.LEGACY_SCOPE}'
+                            AND resolved <> '{claim_scope.LEGACY_SCOPE}' AND stored <> resolved)
+               AS stamp_disagrees,
+           count(*) FILTER (WHERE stored IS NOT NULL AND resolved = '{claim_scope.LEGACY_SCOPE}')
+               AS stamp_no_route
     FROM typed GROUP BY resolved ORDER BY claims DESC
 """  # noqa: S608 -- splices only claim_scope's code-literal SQL
 
@@ -82,9 +91,11 @@ def main() -> None:
         out = report(db)
         db.rollback()
     print("claims by the type the cutover would give them:")
-    print(f"  {'type':24} {'claims':>10} {'stored type differs':>20}")
+    print(f"  {'resolved type':24} {'claims':>10} {'untyped':>10} {'stamp disagrees':>16} "
+          f"{'stamp, no route':>16}")
     for row in out["claims"]:
-        print(f"  {row.resolved:24} {row.claims:>10} {row.stored_type_differs:>20}")
+        print(f"  {row.resolved:24} {row.claims:>10} {row.untyped:>10} "
+              f"{row.stamp_disagrees:>16} {row.stamp_no_route:>16}")
     h = out["hidden"]
     print("\nprior-run copies hidden by ANOTHER type's claim (history, unchanged):")
     print(f"  all time : {h.rows_all_time} rows, {h.properties_all_time} properties, "
