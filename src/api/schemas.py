@@ -1743,6 +1743,19 @@ class RunBreakdown(BaseModel):
 BreakdownBasis = Literal["snapshot", "live"]
 
 
+class JobCompletedCount(BaseModel):
+    """How many of the caller's runs finished successfully in [start, end)."""
+
+    count: int
+
+
+class JobCompletedCountRefused(BaseModel):
+    """The window was missing, unparseable, without an offset, empty, inverted or
+    longer than 26 hours. A fixed sentence; the rejected input is never echoed."""
+
+    detail: str
+
+
 class JobResponse(BaseModel):
     id: str
     user_id: str
