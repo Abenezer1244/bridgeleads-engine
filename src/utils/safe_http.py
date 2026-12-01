@@ -21,7 +21,12 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 from src.api.middleware.security import _normalize_hostname, validate_scraping_target
-from src.utils.pinned_http import is_blocked_destination, pinned_session
+from src.utils.pinned_http import (
+    DeadlineGuard,
+    is_blocked_destination,
+    pinned_session,
+    run_within,
+)
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -29,14 +34,23 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 # approved, resolved in the same step, so a DNS answer that changes between
 # validate_scraping_target and the connect (rebinding) cannot reach an internal
 # host. No proxies, ambient or explicit: a proxy would resolve for us.
-_SESSION = pinned_session()
+class _NoRedirectSession(requests.Session):
+    """Never prepares a redirect. Every request here passes allow_redirects=False and
+    handles a 3xx itself; requests still prepared ``Response.next`` for one, which
+    reads the redirect's body whole, outside the byte cap."""
+
+    def resolve_redirects(self, *_args, **_kwargs):
+        return iter(())
 
 
-def _get(url: str, **kwargs) -> requests.Response:
+_SESSION = pinned_session(session_cls=_NoRedirectSession)
+
+
+def _get(url: str, session: requests.Session | None = None, **kwargs) -> requests.Response:
     """``_SESSION.get``, with a connect-time SSRF refusal raised as the ValueError
     every caller already handles for a refused target."""
     try:
-        return _SESSION.get(url, **kwargs)
+        return (session or _SESSION).get(url, **kwargs)
     except requests.RequestException as exc:
         if is_blocked_destination(exc):
             raise ValueError("Scraping target not permitted") from None
@@ -141,19 +155,58 @@ def safe_get(
             scrape allowlist; default False (block private/metadata IPs and
             resolve, but allow any public host — for GIS/3rd-party endpoints).
     """
-    validate_scraping_target(url, require_allowlisted=require_allowlisted, resolve=True)
+    if deadline is None:
+        validate_scraping_target(url, require_allowlisted=require_allowlisted, resolve=True)
+    else:  # its DNS lookup counts against the deadline too
+        try:
+            run_within(deadline, lambda: validate_scraping_target(
+                url, require_allowlisted=require_allowlisted, resolve=True))
+        except TimeoutError as exc:
+            raise _past_deadline() from exc
     if same_origin_as is not None and not same_origin(url, same_origin_as):
         raise ValueError("Refusing to send request to a different origin")
-    resp = _get(
-        url,
-        params=params,
-        cookies=cookies,
-        headers=headers,
-        timeout=timeout,
-        allow_redirects=False,  # a 3xx must not bounce us to an internal host
-        stream=True,  # so _read_capped can abort before the body exhausts memory
-    )
-    return _read_capped(resp, max_bytes, deadline)
+    kwargs = {
+        "params": params,
+        "cookies": cookies,
+        "headers": headers,
+        "timeout": timeout,
+        "allow_redirects": False,  # a 3xx must not bounce us to an internal host
+        "stream": True,  # so _read_capped can abort before the body exhausts memory
+    }
+    if deadline is None:
+        return _read_capped(_get(url, **kwargs), max_bytes)
+    return _get_by_deadline(url, deadline, max_bytes, kwargs)
+
+
+def _past_deadline() -> requests.exceptions.ReadTimeout:
+    return requests.exceptions.ReadTimeout("request exceeded its deadline")
+
+
+def _get_by_deadline(url: str, deadline: float, max_bytes: int, kwargs: dict) -> requests.Response:
+    """The whole request (connect, TLS, headers, body) within ``deadline``.
+
+    A fresh pinned session so the connection is opened under the guard, which shuts
+    it down at the deadline. A transport failure past the deadline is a ReadTimeout,
+    the transient error the callers already retry; SSRF and size-cap ValueErrors pass
+    through unchanged."""
+    if time.monotonic() >= deadline:
+        raise _past_deadline()
+    session = pinned_session(session_cls=_NoRedirectSession)
+    try:
+        with DeadlineGuard(deadline):
+            try:
+                resp = _read_capped(_get(url, session=session, **kwargs), max_bytes, deadline)
+            except ValueError:
+                raise
+            except (requests.RequestException, OSError) as exc:
+                if time.monotonic() >= deadline:
+                    raise _past_deadline() from exc
+                raise
+        if time.monotonic() > deadline:
+            raise _past_deadline()
+        return resp
+    finally:
+        session.close()
 
 
 _REDIRECT_CODES = (301, 302, 303, 307, 308)

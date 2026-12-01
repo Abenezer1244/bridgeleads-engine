@@ -12,6 +12,7 @@ from src.config.constants import (
     ZOMBIE_UNSTARTED_MINUTES,
 )
 from src.utils.logger import setup_logger
+from src.workers.scheduler_helpers.batch import BATCH_HARD_FORCE_MINUTES, BATCH_LEASE_MINUTES
 
 _logger = setup_logger("worker.scheduler")
 
@@ -164,7 +165,7 @@ def _watchdog_stuck_jobs_impl() -> None:
     taken from the SELECT can only land on a row that has not changed since. See
     that helper for what the guard covers and the cancel-resurrection bug it closes.
     """
-    from sqlalchemy import and_, func, or_, select
+    from sqlalchemy import and_, or_, select
 
     from src.db.models import Job
     from src.db.session import system_sync_session
@@ -232,10 +233,14 @@ def _watchdog_stuck_jobs_impl() -> None:
                         Job.status == "pending",
                         Job.retry_count > 0,
                         Job.started_at.is_(None),
-                        Job.created_at < stuck_cutoff,
-                        # A transient retry still inside its backoff is not stranded
-                        # (Codex): its own countdown task delivers it.
-                        or_(Job.next_retry_at.is_(None), Job.next_retry_at <= func.now()),
+                        or_(
+                            and_(Job.next_retry_at.is_(None), Job.created_at < stuck_cutoff),
+                            # A backed-off retry is stranded once its due time is well
+                            # past: its countdown delivery was lost (the claim now
+                            # refuses early ones). Keyed on the due time, not on
+                            # created_at, so a young job is not left pending for an hour.
+                            Job.next_retry_at < queued_cutoff,
+                        ),
                     ),
                     # Orphaned fresh pending (enqueue-before-commit race): a job
                     # whose Celery message was consumed before its row committed
@@ -405,9 +410,10 @@ def _watchdog_stuck_jobs_impl() -> None:
     _alert_deferred_backlog(now)
 
 
-# Past the 90-min force-finalize plus a full 30-min lease plus slack, a 'running'
-# batch means finalize itself keeps failing (it only logs and retries).
-_BATCH_STUCK_AFTER = timedelta(hours=3)
+# Past the hard force-finalize (BATCH_HARD_FORCE_MINUTES) plus a full 30-min lease
+# plus slack, a 'running' batch means finalize itself keeps failing (it only logs and
+# retries). Before that a batch may still be waiting out a child's retries.
+_BATCH_STUCK_AFTER = timedelta(minutes=BATCH_HARD_FORCE_MINUTES + BATCH_LEASE_MINUTES + 15)
 
 
 def _alert_stuck_batch_runs(now: datetime) -> list[str]:

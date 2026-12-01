@@ -465,7 +465,12 @@ def test_fan_out_refuses_a_child_no_connector_serves_and_says_why():
         )
 
 
-def test_scheduler_skips_a_config_no_connector_serves():
+def test_scheduler_records_a_failed_run_for_a_config_no_connector_serves():
+    # The customer sees why the scheduled run did not happen (a skip left only a log
+    # line); the occurrence is never enqueued, and a later tick adds no second row.
+    from datetime import timedelta
+
+    from src.db.models import JobLog
     from src.workers.scheduler_helpers.dispatch import _dispatch_due_jobs
     from tests.test_dispatch_due_jobs import TICK, _jobs
     from tests.test_dispatch_due_jobs import _config as _scheduled_config
@@ -475,11 +480,24 @@ def test_scheduler_skips_a_config_no_connector_serves():
         served = _scheduled_config(db, _user(db).id, due)
         orphan = _scheduled_config(db, _user(db).id, due)
         orphan.record_type = "divorce"
+        not_due = _scheduled_config(db, _user(db).id, {**due, "run_at_hour": 9})
+        not_due.record_type = "divorce"
         db.commit()
-        _dispatch_due_jobs(db, TICK)
+        notices: list[dict] = []
+        created = _dispatch_due_jobs(db, TICK, notices)
         db.commit()
         assert len(_jobs(db, served.id)) == 1
-        assert _jobs(db, orphan.id) == []
+        (failed,) = _jobs(db, orphan.id)
+        reason = "Divorce records are unavailable for King County, WA."
+        assert (failed.status, failed.trigger, failed.error_message) == ("failed", "scheduled", reason)
+        assert failed.finished_at is not None and failed.id not in created
+        assert [m.message for m in db.query(JobLog).filter(JobLog.job_id == failed.id)] == [reason]
+        assert [n["job_id"] for n in notices] == [failed.id]
+        assert _jobs(db, not_due.id) == []  # not due: no row, no log every minute
+        again: list[dict] = []
+        _dispatch_due_jobs(db, TICK + timedelta(minutes=1), again)
+        db.commit()
+        assert len(_jobs(db, orphan.id)) == 1 and again == []
 
 
 def test_a_paused_child_without_a_connector_stays_a_plan_limit():
