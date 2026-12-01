@@ -64,8 +64,9 @@ def run(starter_user, scraper_config):
         s.execute(text("UPDATE jobs SET status = 'enriching' WHERE id = :j"), {"j": job_id})
         s.execute(text(
             "INSERT INTO delivered_records (id, user_id, dedup_hash, first_result_id, "
-            "first_job_id, first_delivered_at) SELECT gen_random_uuid(), user_id, "
-            "dedup_hash, id, job_id, now() FROM results WHERE job_id = :j"), {"j": job_id})
+            "first_job_id, first_delivered_at, record_type) SELECT gen_random_uuid(), "
+            "user_id, dedup_hash, id, job_id, now(), :rt FROM results WHERE job_id = :j"),
+            {"j": job_id, "rt": scraper_config.record_type})
         s.commit()
     return {"job_id": job_id, "user_id": user_id, "config_id": config_id, "a": a}
 

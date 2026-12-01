@@ -99,9 +99,11 @@ def _lead(user_id, job_id, n, *, party=DECEASED, dup=False, status="not_attempte
         if not dup:
             db.execute(text(
                 "INSERT INTO delivered_records (id, user_id, dedup_hash, first_result_id, "
-                "first_job_id, parcel_id, property_address) "
-                "VALUES (:id, :u, :h, :r, :j, :p, :a) "
-                "ON CONFLICT (user_id, dedup_hash) DO NOTHING"),
+                "first_job_id, parcel_id, property_address, record_type) "
+                "VALUES (:id, :u, :h, :r, :j, :p, :a, (SELECT sc.record_type FROM jobs j "
+                "JOIN scraper_configs sc ON sc.id = j.scraper_config_id "
+                "AND sc.user_id = j.user_id WHERE j.id = CAST(:j AS uuid))) "
+                "ON CONFLICT (user_id, dedup_hash, record_type) DO NOTHING"),
                 {"id": str(uuid.uuid4()), "u": user_id, "h": _hash(n), "r": rid,
                  "j": job_id, "p": _parcel(n), "a": _address(n)})
         db.commit()

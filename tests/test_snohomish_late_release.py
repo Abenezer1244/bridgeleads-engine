@@ -48,6 +48,14 @@ async def _job(db, user, *, county="snohomish", record_type="pre_foreclosure") -
     return job_id
 
 
+async def _run_type(db, job) -> str:
+    """The record type of run ``job``: the type its billing claim is made for."""
+    return (await db.execute(text(
+        "SELECT sc.record_type FROM jobs j JOIN scraper_configs sc "
+        "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id WHERE j.id = :j"),
+        {"j": job})).scalar_one()
+
+
 def _held(spec: dict, reasons=("owner_pending",), mark=NOT_QUALIFIED) -> dict:
     spec["enrichment_data"] = {**spec["enrichment_data"], DELIVERY_EXCLUDED_KEY: mark,
                                HOLD_KEY: {"reasons": list(reasons), "policy": POLICY_SNOHOMISH}}
@@ -64,7 +72,7 @@ async def _row(db, user, job, spec: dict, *, claim=True, **kw) -> str:
     if claim:
         db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=user.id,
                                dedup_hash=fields["dedup_hash"], first_result_id=rid,
-                               first_job_id=job))
+                               first_job_id=job, record_type=await _run_type(db, job)))
         await db.commit()
     return rid
 
@@ -180,7 +188,8 @@ async def test_a_released_row_keeps_its_claim_after_it_stops_qualifying(db, busi
     old = await _row(db, business_user, old_job, _held(spec), claim=False, dedup_hash=h)
     db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=business_user.id, dedup_hash=h,
                            first_result_id=old, first_job_id=old_job,
-                           parcel_id=spec["parcel_id"], property_address=spec["property_address"]))
+                           parcel_id=spec["parcel_id"], property_address=spec["property_address"],
+                           record_type=await _run_type(db, old_job)))
     await db.commit()
     assert late.deliver_completed_held_rows()["delivered"] == 1
 
@@ -246,7 +255,8 @@ async def test_an_unreadable_document_never_fails_or_robs_a_claim_transfer(
                      claim=False, dedup_hash=h)
     db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=business_user.id, dedup_hash=h,
                            first_result_id=old, first_job_id=old_job,
-                           parcel_id=spec["parcel_id"], property_address=spec["property_address"]))
+                           parcel_id=spec["parcel_id"], property_address=spec["property_address"],
+                           record_type=await _run_type(db, old_job)))
     await db.commit()
     doc = json.dumps(spec["enrichment_data"])[:-1] + f', "note": {poison}}}'
     await db.execute(text("UPDATE results SET enrichment_data = CAST(:ed AS json) WHERE id = :i"),
@@ -344,7 +354,8 @@ async def test_a_sql_null_document_still_transfers_as_before(db, business_user):
                      claim=False, dedup_hash=h)
     db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=business_user.id, dedup_hash=h,
                            first_result_id=old, first_job_id=old_job,
-                           parcel_id=spec["parcel_id"], property_address=spec["property_address"]))
+                           parcel_id=spec["parcel_id"], property_address=spec["property_address"],
+                           record_type=await _run_type(db, old_job)))
     new_job = await _job(db, business_user)
     await db.execute(text("UPDATE jobs SET status = 'enriching' WHERE id = :j"), {"j": new_job})
     await db.commit()

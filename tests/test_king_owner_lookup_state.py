@@ -472,7 +472,8 @@ async def _rerun_job(db, user: User) -> tuple[str, dict[str, str]]:
         if claim:
             db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=user.id,
                                    dedup_hash=dedup_hash, first_result_id=None,
-                                   first_job_id=failed_id if claim == "sweepable" else None))
+                                   first_job_id=failed_id if claim == "sweepable" else None,
+                                   record_type=config.record_type))
             await db.commit()
         ids[key] = rid
     return job_id, ids

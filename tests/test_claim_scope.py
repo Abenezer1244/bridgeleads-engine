@@ -1,10 +1,7 @@
 """Billing claims per record type (claim_scope, owner decision 2026-11-30).
 
-Switch OFF (production today): every claim is stamped with its run's type, and a claim of
-ANY type still blocks the same property, exactly as before.
-Switch ON (after the cutover): a claim blocks only its own type, plus a legacy '*' claim
-blocks every type. The ON schema (composite key, old key dropped) is built for the test
-and restored after it; the suite runs one process at a time on the guarded test DB.
+Since the cutover (migration 180) a claim blocks only its own type, plus a legacy '*'
+claim blocks every type. Every claim is stamped with its run's type.
 """
 import uuid
 from datetime import UTC, datetime
@@ -13,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import text
 
-from src.config.settings import settings
 from src.db.session import system_sync_session
 from src.workers.property_identity import legacy_strong_signature
 from src.workers.tasks_helpers import claim_scope
@@ -91,36 +87,18 @@ def _blocking(uid, record_type):
 
 
 @pytest.fixture
-def scoped_schema(monkeypatch):
-    """The post-cutover key: UNIQUE(user_id, dedup_hash, record_type), old key dropped.
-    Built for the test and restored after it (the cutover migration builds it)."""
-    with system_sync_session() as db:
-        db.execute(text("ALTER TABLE delivered_records DROP CONSTRAINT uq_delivered_records_user_hash"))
-        db.execute(text("CREATE UNIQUE INDEX uq_delivered_records_user_hash_type "
-                        "ON delivered_records (user_id, dedup_hash, record_type)"))
-        db.commit()
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", True)
+def scoped_schema():
+    """The claim key is per (user, property, type) since migration 180: nothing to build.
+    Clears this module's property claims afterwards."""
     try:
         yield
     finally:
-        monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
         with system_sync_session() as db:
             db.execute(text("DELETE FROM delivered_records WHERE dedup_hash = :h"), {"h": HASH})
-            db.execute(text("DROP INDEX uq_delivered_records_user_hash_type"))
-            db.execute(text("ALTER TABLE delivered_records ADD CONSTRAINT "
-                            "uq_delivered_records_user_hash UNIQUE (user_id, dedup_hash)"))
             db.commit()
 
 
-def test_switch_off_stamps_the_type_and_any_type_still_blocks(account, monkeypatch):
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
-    assert _claim(account, "probate") == {HASH}
-    assert _claim(account, "tax_delinquent") == set(), "today: a probate claim blocks a tax lead"
-    assert _claims(account) == ["probate"]
-    assert _blocking(account, "tax_delinquent") == ["probate"]
-
-
-def test_switch_on_each_type_is_its_own_lead(account, scoped_schema):
+def test_each_type_is_its_own_lead(account, scoped_schema):
     assert _claim(account, "probate") == {HASH}
     assert _claim(account, "tax_delinquent") == {HASH}, "a new type is a new lead"
     assert _claim(account, "tax_delinquent") == set(), "the same type is still deduped"
@@ -129,7 +107,7 @@ def test_switch_on_each_type_is_its_own_lead(account, scoped_schema):
     assert _blocking(account, "divorce") == []
 
 
-def test_switch_on_a_legacy_claim_blocks_every_type(account, scoped_schema):
+def test_a_legacy_claim_blocks_every_type(account, scoped_schema):
     with system_sync_session() as db:
         db.execute(text("INSERT INTO delivered_records (id, user_id, dedup_hash, record_type) "
                         "VALUES (:i, CAST(:u AS uuid), :h, '*')"),
@@ -174,14 +152,7 @@ def _transfer(uid, job_id):
     return moved, dup
 
 
-def test_switch_off_another_types_claim_still_hides_the_lead(account, monkeypatch):
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
-    tax_job, _ = _found_again_in_a_tax_run(account)
-    assert _transfer(account, tax_job) == (0, True), "today: a probate claim settles the hash"
-    assert _claims(account) == ["probate"]
-
-
-def test_switch_on_a_tax_run_takes_its_own_claim_beside_a_probate_one(account, scoped_schema):
+def test_a_tax_run_takes_its_own_claim_beside_a_probate_one(account, scoped_schema):
     tax_job, _ = _found_again_in_a_tax_run(account)
     assert _transfer(account, tax_job) == (1, False), "the tax lead is delivered"
     assert _claims(account) == ["probate", "tax_delinquent"]
@@ -220,15 +191,7 @@ def _claim_row(uid):
                                "WHERE user_id = CAST(:u AS uuid)"), {"u": uid}).one()
 
 
-def test_switch_off_a_transfer_moves_the_type_with_the_claim(account, monkeypatch):
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
-    holder = _undelivered_holder(account, "probate", "probate")
-    tax_job = _flagged_tax_run(account, holder)
-    assert _transfer(account, tax_job) == (1, False)
-    assert tuple(_claim_row(account)) == ("tax_delinquent", tax_job),         "provenance and scope move in one statement"
-
-
-def test_switch_on_a_legacy_claim_is_never_transferred(account, scoped_schema):
+def test_a_legacy_claim_is_never_transferred(account, scoped_schema):
     holder = _undelivered_holder(account, "probate", "*")
     tax_job = _flagged_tax_run(account, holder)
     assert _transfer(account, tax_job) == (0, True)
@@ -236,7 +199,6 @@ def test_switch_on_a_legacy_claim_is_never_transferred(account, scoped_schema):
 
 
 def test_one_batch_with_a_repeated_hash_and_empty_fields_claims_each_hash_once(account, monkeypatch):
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
     job, row = _run(account, "probate")
     other = str(uuid.uuid4())
     with system_sync_session() as db:
@@ -326,7 +288,7 @@ def _cleanup_full():
         db.commit()
 
 
-def test_switch_on_a_new_tax_lead_takes_nothing_from_a_probate_claim(account, scoped_schema):
+def test_a_new_tax_lead_takes_nothing_from_a_probate_claim(account, scoped_schema):
     """Property data never crosses types. Contacts for the same owner come from the
     subject-keyed cache at skip-trace enqueue, under its eligibility and privacy checks."""
     try:
@@ -339,7 +301,7 @@ def test_switch_on_a_new_tax_lead_takes_nothing_from_a_probate_claim(account, sc
         _cleanup_full()
 
 
-def test_switch_on_a_legacy_claim_blocks_but_donates_nothing(account, scoped_schema):
+def test_a_legacy_claim_blocks_but_donates_nothing(account, scoped_schema):
     try:
         _, anchor = _lead(account, "probate", amount=333)
         with system_sync_session() as db:
@@ -353,26 +315,13 @@ def test_switch_on_a_legacy_claim_blocks_but_donates_nothing(account, scoped_sch
         _cleanup_full()
 
 
-def test_switch_on_a_duplicate_takes_its_own_types_donor(account, scoped_schema):
+def test_a_duplicate_takes_its_own_types_donor(account, scoped_schema):
     try:
         _lead(account, "probate", amount=111)
         _lead(account, "tax_delinquent", amount=222)
         job, rid = _lead(account, "tax_delinquent", duplicate=True)
         _reuse(account, job)
         assert _lead_row(rid)[2] == 222
-    finally:
-        _cleanup_full()
-
-
-def test_switch_off_a_new_lead_is_not_a_reuse_target(account, monkeypatch):
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
-    try:
-        tax_job, tax_rid = _lead(account, "tax_delinquent")
-        subject = _subject_of(account, tax_rid)
-        # Another run traced the property without holding the claim (released).
-        _lead(account, "probate", duplicate=True, traced_subject=subject)
-        assert _reuse(account, tax_job) == 0
-        assert _lead_row(tax_rid)[0] is None
     finally:
         _cleanup_full()
 
@@ -407,7 +356,7 @@ def _settle_new_tax_lead(uid):
     return len(left), settled, status
 
 
-def test_switch_on_a_new_lead_is_not_bought_again_after_another_types_unanswered_lookup(
+def test_a_new_lead_is_not_bought_again_after_another_types_unanswered_lookup(
         account, scoped_schema):
     try:
         _unanswered_lookup(account, "probate")
@@ -416,20 +365,11 @@ def test_switch_on_a_new_lead_is_not_bought_again_after_another_types_unanswered
         _cleanup_full()
 
 
-def test_switch_on_a_same_type_lead_after_a_released_claim_stays_eligible(
+def test_a_same_type_lead_after_a_released_claim_stays_eligible(
         account, scoped_schema):
     try:
         _unanswered_lookup(account, "tax_delinquent", keep_claim=False)
         assert _settle_new_tax_lead(account) == (1, 0, "not_attempted")
-    finally:
-        _cleanup_full()
-
-
-def test_switch_off_a_new_lead_is_never_settled(account, monkeypatch):
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
-    try:
-        _unanswered_lookup(account, "probate", keep_claim=False)
-        assert _settle_new_tax_lead(account) == (1, 0, "not_attempted"), "unchanged today"
     finally:
         _cleanup_full()
 
@@ -470,16 +410,7 @@ def _repair(uid, tax_job):
     return winners, claimed
 
 
-def test_switch_off_the_repair_sees_no_orphan_behind_another_types_claim(account, monkeypatch):
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
-    try:
-        tax_job, _ = _orphaned_tax_copy(account)
-        assert _repair(account, tax_job) == (0, [])
-    finally:
-        _cleanup_full()
-
-
-def test_switch_on_the_repair_restores_a_tax_copy_no_tax_claim_backs(account, scoped_schema):
+def test_the_repair_restores_a_tax_copy_no_tax_claim_backs(account, scoped_schema):
     try:
         tax_job, tax_rid = _orphaned_tax_copy(account)
         assert _repair(account, tax_job) == (1, [tax_rid])
@@ -502,17 +433,12 @@ def _run_every_operator_statement():
         db.rollback()
 
 
-def test_switch_off_every_operator_statement_runs(account, monkeypatch):
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
-    _run_every_operator_statement()
-
-
-def test_switch_on_every_operator_statement_runs(account, scoped_schema):
+def test_every_operator_statement_runs(account, scoped_schema):
     """Built at import, so the scoped SQL is checked separately."""
     _run_every_operator_statement()
 
 
-def test_switch_on_the_repair_stamps_only_copies_of_its_own_type(account, scoped_schema):
+def test_the_repair_stamps_only_copies_of_its_own_type(account, scoped_schema):
     try:
         tax_job, tax_rid = _orphaned_tax_copy(account)
         later_job, later_rid = _lead(account, "tax_delinquent", duplicate=True)
@@ -559,7 +485,7 @@ def _release_dry_run(uid, delivered_type, tmp_path, monkeypatch):
     return None
 
 
-def test_switch_on_release_is_free_when_only_another_type_delivered(
+def test_release_is_free_when_only_another_type_delivered(
         account, scoped_schema, tmp_path, monkeypatch):
     try:
         assert _release_dry_run(account, "probate", tmp_path, monkeypatch) is None
@@ -569,21 +495,12 @@ def test_switch_on_release_is_free_when_only_another_type_delivered(
         _cleanup_full()
 
 
-def test_switch_on_release_refuses_when_the_same_type_delivered(
+def test_release_refuses_when_the_same_type_delivered(
         account, scoped_schema, tmp_path, monkeypatch):
     try:
         assert "refusing" in (_release_dry_run(account, "tax_delinquent", tmp_path, monkeypatch) or "")
     finally:
         _cleanup_full()
-
-
-def test_switch_off_release_refuses_when_any_type_delivered(account, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
-    try:
-        assert "refusing" in (_release_dry_run(account, "probate", tmp_path, monkeypatch) or "")
-    finally:
-        _cleanup_full()
-
 
 
 # ── Phase 5: the read-only impact query ──────────────────────────────────────

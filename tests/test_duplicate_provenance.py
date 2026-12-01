@@ -417,12 +417,15 @@ from src.workers.tasks_helpers.dedup import (  # noqa: E402
 )
 
 
-async def _claim(db, user_id: str, job_id: str, dedup_hash: str) -> None:
+async def _claim(db, user_id: str, job_id: str, dedup_hash: str,
+                 record_type: str = "probate") -> None:
+    """``record_type`` is the claiming run's type: the scraper_config fixture's."""
     await db.execute(_text(
         "INSERT INTO delivered_records "
-        "(id, user_id, dedup_hash, first_job_id, first_delivered_at) "
-        "VALUES (:i, CAST(:u AS uuid), :h, :j, NOW())"
-    ), {"i": str(uuid.uuid4()), "u": user_id, "h": dedup_hash, "j": job_id})
+        "(id, user_id, dedup_hash, first_job_id, first_delivered_at, record_type) "
+        "VALUES (:i, CAST(:u AS uuid), :h, :j, NOW(), :rt)"
+    ), {"i": str(uuid.uuid4()), "u": user_id, "h": dedup_hash, "j": job_id,
+        "rt": record_type})
     await db.commit()
 
 
