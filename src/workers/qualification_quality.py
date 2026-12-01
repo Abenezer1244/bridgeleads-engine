@@ -92,9 +92,9 @@ _SUBJECT = f"(r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}')"
 # reaches results through its job_id index; nothing scans results across record types.
 _CV_JOBS = ("JOIN jobs j ON j.id = r.job_id "
             "JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.record_type = 'code_violation'")
-# The held-row invariants cover every policy's runs: code violations, Snohomish's strict
-# types (the same county normalisation and types as the writer,
-# snohomish_owner_evidence.applies), and King tax held for its owner (king_tax_owner_v1). Yield, reasons and `unstamped` stay code-violation
+# The held-row invariants cover every policy's runs: code violations, and Snohomish's
+# strict types (the same county normalisation and types as the writer,
+# snohomish_owner_evidence.applies). Yield, reasons and `unstamped` stay code-violation
 # only: a Snohomish run is legitimately unstamped while its switch is off.
 _POLICY_SUBJECT = (f"(r.enrichment_data->>'{POLICY_KEY}' IN "
                    f"({', '.join(repr(p) for p in POLICIES)}))")
@@ -102,8 +102,7 @@ _SNOHOMISH_TYPES = ", ".join(repr(t) for t in (*SNOHOMISH_NTS_TYPES, SNOHOMISH_T
 _POLICY_JOBS = ("JOIN jobs j ON j.id = r.job_id "
                 "JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND "
                 "(sc.record_type = 'code_violation' OR (lower(btrim(sc.county)) = 'snohomish' "
-                f"AND sc.record_type IN ({_SNOHOMISH_TYPES})) "
-                "OR (lower(btrim(sc.county)) = 'king' AND sc.record_type = 'tax_delinquent'))")
+                f"AND sc.record_type IN ({_SNOHOMISH_TYPES})))")
 # Held at delivery: the hold mark, or (live) an unqualified snohomish_v1 prior-run copy,
 # which the hold step never marks but the Held back tab lists (Codex 2c).
 _HELD_OR_STRICT_COPY = (
