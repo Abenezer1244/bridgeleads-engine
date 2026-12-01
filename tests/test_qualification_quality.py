@@ -480,7 +480,8 @@ def _snoho(match: str | None) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_a_snohomish_strict_row_left_unheld_is_a_breach_and_unstamped_is_not(db, business_user):
+async def test_a_snohomish_strict_row_left_unheld_is_a_breach_and_unstamped_is_not(monkeypatch, db, business_user):
+    monkeypatch.setattr(qq, "SNOHOMISH_ADDRESS_RULE_AT", qq.GATE_DEPLOYED_AT)
     cfg = await _config(db, business_user, record_type="tax_delinquent")
     await db.execute(text("UPDATE scraper_configs SET county = ' Snohomish ' WHERE id = :i"),
                      {"i": cfg.id})
@@ -502,7 +503,8 @@ async def test_a_snohomish_strict_row_left_unheld_is_a_breach_and_unstamped_is_n
 
 
 @pytest.mark.asyncio
-async def test_outbound_work_on_an_unqualified_snohomish_copy_is_a_breach(db, business_user, starter_user):
+async def test_outbound_work_on_an_unqualified_snohomish_copy_is_a_breach(monkeypatch, db, business_user, starter_user):
+    monkeypatch.setattr(qq, "SNOHOMISH_ADDRESS_RULE_AT", qq.GATE_DEPLOYED_AT)
     cfg = await _config(db, business_user, record_type="tax_delinquent")
     await db.execute(text("UPDATE scraper_configs SET county = 'snohomish' WHERE id = :i"),
                      {"i": cfg.id})
@@ -521,3 +523,23 @@ async def test_outbound_work_on_an_unqualified_snohomish_copy_is_a_breach(db, bu
                                property_address="1 STRICT AVE", status="submitted"))
     await db.commit()
     assert _mine(_measure(qq.gate_invariants), job)["outbound_held"] == {job: 2}
+
+
+@pytest.mark.asyncio
+async def test_a_snohomish_run_before_the_address_rule_is_not_judged_by_it(monkeypatch, db, business_user):
+    """An all-UNKNOWN property address counted as present under snohomish_v1 until the owner
+    changed the rule (2026-12-01). A run that started before the change delivered such a
+    lead legitimately: never a breach. The same lead in a run after it is one (Codex)."""
+    now = datetime.now(UTC)
+    monkeypatch.setattr(qq, "SNOHOMISH_ADDRESS_RULE_AT", now - timedelta(hours=2))
+    cfg = await _config(db, business_user, record_type="tax_delinquent")
+    await db.execute(text("UPDATE scraper_configs SET county = 'snohomish' WHERE id = :i"),
+                     {"i": cfg.id})
+    await db.commit()
+    before = await _job(db, business_user, cfg, started=now - timedelta(hours=3))
+    after = await _job(db, business_user, cfg, started=now - timedelta(hours=1, minutes=30))
+    for job in (before, after):
+        await _row(db, job, business_user.id,
+                   {**_snoho("verified"), "property_address": "UNKNOWN UNKNOWN"})
+    found = _mine(_measure(qq.gate_invariants), before, after)
+    assert found["unheld_unqualified"] == {after: 1}

@@ -169,6 +169,21 @@ def _usable(value: Any) -> bool:
     return trimmed != PLACEHOLDER and _HAS_ALNUM.search(trimmed) is not None
 
 
+# An address made only of the word UNKNOWN (the Snohomish tax roll's situs for a parcel with
+# no street address, "UNKNOWN UNKNOWN"): not an address an investor can use, so under
+# snohomish_v1 it counts as missing (owner, 2026-12-01). ASCII case folding only, as in the
+# SQL twin (COLLATE "C"), so the twins agree on every input.
+_UNKNOWN_ADDRESS_RE = re.compile(r"(?:UNKNOWN[^A-Za-z0-9]*)+", re.IGNORECASE | re.ASCII)
+_UNKNOWN_ADDRESS_SQL = "'^(UNKNOWN[^A-Za-z0-9]*)+$'"
+
+
+def _known_address(value: Any) -> bool:
+    """_usable, and not only the word UNKNOWN (snohomish_v1 addresses)."""
+    if not _usable(value):
+        return False
+    return _UNKNOWN_ADDRESS_RE.fullmatch(_json_text(value).strip(_TRIM)) is None
+
+
 def _case_ref(value: Any) -> bool:
     """A usable case number: a JSON string, or a JSON number (some sources number cases).
 
@@ -235,9 +250,9 @@ def _snohomish_reasons(row: Any, ed: dict) -> list[str]:
             reasons.append(OWNER_NOT_ON_RECORD)
         elif match != "verified":
             reasons.append(OWNER_PENDING)   # none yet, unavailable, or for another party/parcel
-    if not _usable(_str(_field(row, "property_address"))):
+    if not _known_address(_str(_field(row, "property_address"))):
         reasons.append(MISSING_PROPERTY_ADDRESS)
-    if not _usable(_str(_field(row, "mailing_address"))):
+    if not _known_address(_str(_field(row, "mailing_address"))):
         reasons.append(MAILING_UNRESOLVED)
     record_type = ed.get(POLICY_RECORD_TYPE_KEY)
     if record_type in SNOHOMISH_NTS_TYPES:
@@ -360,6 +375,11 @@ def _usable_sql(col: str) -> str:
     return f"({_btrim(col)} <> '{PLACEHOLDER}' AND {_btrim(col)} ~ '[A-Za-z0-9]')"
 
 
+def _known_address_sql(col: str) -> str:
+    """SQL twin of _known_address."""
+    return (f"({_usable_sql(col)} AND NOT (({_btrim(col)}) COLLATE \"C\" ~* {_UNKNOWN_ADDRESS_SQL}))")
+
+
 def _snohomish_checks_sql(alias: str, *, owner: bool = True) -> str:
     """The snohomish_v1 checks over ``alias``, all of which must hold (the SQL twin of
     _snohomish_reasons returning []). ``owner=False`` leaves out the owner-of-record
@@ -404,8 +424,8 @@ def _snohomish_checks_sql(alias: str, *, owner: bool = True) -> str:
         pin_ok,
         _usable_sql(f"{alias}.party_name"),
         *owner_checks,
-        _usable_sql(f"{alias}.property_address"),
-        _usable_sql(f"{alias}.mailing_address"),
+        _known_address_sql(f"{alias}.property_address"),
+        _known_address_sql(f"{alias}.mailing_address"),
         event_ok,
     ))
 
