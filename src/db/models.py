@@ -1375,6 +1375,10 @@ class DeliveredRecord(Base):
         nullable=True,
     )
     first_job_id = Column(UUID(as_uuid=False), nullable=True)
+    # Migration 179: the record type this claim was made for ('*' = a legacy claim no
+    # route could type, which blocks every type). Not read yet; the claim stays unique
+    # on (user_id, dedup_hash) until the record-type cutover.
+    record_type = Column(String(64), nullable=True)
     parcel_id = Column(String(64), nullable=True)
     property_address = Column(String(512), nullable=True)
     first_delivered_at = Column(

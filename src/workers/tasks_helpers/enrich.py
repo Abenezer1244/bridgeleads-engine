@@ -308,6 +308,7 @@ def _reuse_enrichment_for_duplicates(db, job, job_id: str) -> int:
 
     from src.db.models import Result
     from src.workers.property_identity import normalize_address, normalize_parcel
+    from src.workers.tasks_helpers import claim_scope
 
     uid = str(job.user_id)
 
@@ -470,6 +471,9 @@ def _reuse_enrichment_for_duplicates(db, job, job_id: str) -> int:
           AND rn.user_id = CAST(:uid AS uuid)
           AND dr.user_id = CAST(:uid AS uuid)
           AND dr.dedup_hash = rn.dedup_hash
+          -- Scoped by record type, only the claim of exactly this run's type donates
+          -- (claim_scope): one donor, and no amount or address crosses types.
+          AND {claim_scope.same_type_sql('dr', claim_scope.run_type_sql('CAST(:jid AS uuid)'))}
           AND rn.id <> dr.first_result_id
           AND s.id = rn.id
         RETURNING rn.id
@@ -482,7 +486,7 @@ def _reuse_enrichment_for_duplicates(db, job, job_id: str) -> int:
     from src.scrapers.enrichment.pierce_atip_owner import OWNER_SOURCE as _PIERCE_OWNER_SOURCE
 
     params = {
-        "ids": strong_ids, "uid": uid, "ttl": ttl,
+        "ids": strong_ids, "uid": uid, "ttl": ttl, "jid": job_id,
         "subj_ids": subj_ids, "subj_hashes": subj_hashes,
         "atip_blocked": not settings.PIERCE_CV_OWNER_SKIP_TRACE_ENABLED,
         "atip_source": _PIERCE_OWNER_SOURCE,
@@ -2902,7 +2906,28 @@ def settle_charged_unanswered(db, user_id, rows: list) -> tuple[list, int]:
     """
     from sqlalchemy import text as _sa_text
 
+    from src.workers.tasks_helpers import claim_scope
+
     delivered_before = [rec for rec in rows if rec.is_duplicate and rec.dedup_hash]
+    fresh = [rec for rec in rows if not rec.is_duplicate and rec.dedup_hash]
+    if claim_scope.scoped() and fresh:
+        # Scoped by record type, a lead whose property this account holds under ANOTHER
+        # concrete type arrives NEW, where it used to be a duplicate: it keeps that
+        # protection, so the unanswered lookup is not bought again. Only that case
+        # (Codex): a same-type lead whose earlier claim was released stays eligible, as
+        # it always was. Decided per result id.
+        crossed = {str(i) for i in db.execute(
+            _sa_text(
+                "SELECT r.id FROM results r "
+                "WHERE r.user_id = CAST(:uid AS uuid) AND r.id = ANY(CAST(:ids AS uuid[])) "
+                "  AND EXISTS (SELECT 1 FROM delivered_records d "
+                "              WHERE d.user_id = r.user_id AND d.dedup_hash = r.dedup_hash "
+                f"               AND d.record_type <> '{claim_scope.LEGACY_SCOPE}' "
+                f"               AND d.record_type <> {claim_scope.run_type_sql('r.job_id')})"
+            ),
+            {"uid": str(user_id), "ids": [str(rec.id) for rec in fresh]},
+        ).scalars()}
+        delivered_before += [rec for rec in fresh if str(rec.id) in crossed]
     if not delivered_before:
         return rows, 0
     charged_unanswered = set(db.execute(

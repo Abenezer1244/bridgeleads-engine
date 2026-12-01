@@ -17,6 +17,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sqlalchemy import text  # noqa: E402
 
 from src.db.session import system_sync_session  # noqa: E402
+from src.workers.tasks_helpers import claim_scope  # noqa: E402
+
+# Scoped by record type (claim_scope), a property can hold one claim per type, so a
+# group is (user, property, run type). Switch off, the scope is one constant and the
+# grouping is exactly (user, property) as before.
+_SCOPE = claim_scope.run_type_sql("r.job_id") if claim_scope.scoped() else "''"
 
 
 QUERIES = [
@@ -33,19 +39,21 @@ QUERIES = [
      "JOIN delivered_records dr ON dr.first_result_id = r.id AND dr.user_id = r.user_id "
      "WHERE r.is_duplicate = true"),
     ("same_run groups where the surviving sibling is NOT the claim anchor",
-     "SELECT count(*) FROM ("
-     "  SELECT r.user_id, r.dedup_hash FROM results r "
+     "SELECT count(*) FROM ("  # noqa: S608 -- splices only claim_scope's code-literal SQL
+     f"  SELECT r.user_id, r.dedup_hash, {_SCOPE} AS scope FROM results r "
      "  WHERE r.duplicate_reason = 'same_run' AND r.dedup_hash IS NOT NULL "
-     "  GROUP BY r.user_id, r.dedup_hash"
+     "  GROUP BY 1, 2, 3"
      ") g JOIN delivered_records dr "
      "  ON dr.user_id = g.user_id AND dr.dedup_hash = g.dedup_hash "
+     f"  AND {claim_scope.applies_sql('dr', 'g.scope')} "
      "JOIN results anchor ON anchor.id = dr.first_result_id "
      "WHERE anchor.is_duplicate = true"),
     ("job status values in use (batch child eligibility, P2 #3)",
      "SELECT status, count(*) FROM jobs GROUP BY status ORDER BY 2 DESC"),
     ("batch child statuses actually seen",
      "SELECT j.status, count(*) FROM jobs j "
-     "WHERE j.batch_run_id IS NOT NULL GROUP BY j.status ORDER BY 2 DESC"),
+     # jobs has no batch column: a batch child is the run its batch fan-out started.
+     "WHERE j.trigger = 'batch' GROUP BY j.status ORDER BY 2 DESC"),
 ]
 
 

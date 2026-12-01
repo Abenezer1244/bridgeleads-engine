@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sqlalchemy import text  # noqa: E402
 
 from src.db.session import system_sync_session  # noqa: E402
+from src.workers.tasks_helpers import claim_scope  # noqa: E402
 
 CHECKS = [
     ("claims whose first_result_id row no longer exists", """
@@ -46,18 +47,20 @@ CHECKS = [
         JOIN jobs j ON j.id = dr.first_job_id
         WHERE j.status <> 'done'
     """),
-    ("duplicate rows with NO claim behind them (the bug being repaired)", """
+    ("duplicate rows with NO claim behind them (the bug being repaired)", f"""
         SELECT count(*) FROM results r
         WHERE r.is_duplicate IS TRUE AND r.dedup_hash IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM delivered_records dr
-                          WHERE dr.user_id = r.user_id AND dr.dedup_hash = r.dedup_hash)
-    """),
-    ("delivered rows with NO claim (would be delivered+billed AGAIN)", """
+                          WHERE dr.user_id = r.user_id AND dr.dedup_hash = r.dedup_hash
+                            AND {claim_scope.applies_sql('dr', claim_scope.run_type_sql('r.job_id'))})
+    """),  # noqa: S608 -- splices only claim_scope's code-literal SQL
+    ("delivered rows with NO claim (would be delivered+billed AGAIN)", f"""
         SELECT count(*) FROM results r
         WHERE r.is_duplicate IS FALSE AND r.dedup_hash IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM delivered_records dr
-                          WHERE dr.user_id = r.user_id AND dr.dedup_hash = r.dedup_hash)
-    """),
+                          WHERE dr.user_id = r.user_id AND dr.dedup_hash = r.dedup_hash
+                            AND {claim_scope.applies_sql('dr', claim_scope.run_type_sql('r.job_id'))})
+    """),  # noqa: S608 -- splices only claim_scope's code-literal SQL
     ("stamped provenance pointing at ANOTHER user's job (tenant leak)", """
         SELECT count(*) FROM results r
         JOIN jobs j ON j.id = r.duplicate_source_job_id
