@@ -53,8 +53,8 @@ from src.api.lead_actionability import (
 )
 from src.api.lead_qualification import (
     HOLD_KEY,
-    SUBJECT_POLICIES,
     is_subject,
+    policy_of,
     qualification_reasons,
     qualification_state,
 )
@@ -94,6 +94,8 @@ from src.api.schemas import (
     ContactLookupSummary,
     ContactLookupUnavailableResponse,
     DuplicateSource,
+    JobCompletedCount,
+    JobCompletedCountRefused,
     JobCreate,
     JobResponse,
     LogLine,
@@ -307,6 +309,104 @@ async def list_jobs(
             _job_response(j, config_map.get(str(j.scraper_config_id)))
         )
     return responses
+
+
+# A calendar day is 23 to 25 hours across a DST change; the cap keeps this a
+# "one day" count. Migration 178's (user_id, status, finished_at) index bounds the scan.
+COMPLETED_COUNT_MAX_SPAN = timedelta(hours=26)
+_COMPLETED_COUNT_BAD_WINDOW = (
+    "start and end must be ISO 8601 times with a UTC offset, end after start and at "
+    "most 26 hours later."
+)
+
+
+def _utc_instant(value: str | None) -> datetime:
+    """An offset-bearing ISO 8601 time as UTC, or a 422 with a fixed message (never
+    the rejected input). Parsed here rather than by FastAPI so every refusal carries
+    the route's no-store header; a date at the edge of the calendar (0001 at +14:00)
+    overflows the conversion and is refused, not a 500."""
+    try:
+        parsed = datetime.fromisoformat(value) if value else None
+        if parsed is None or parsed.tzinfo is None:
+            raise ValueError
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=_COMPLETED_COUNT_BAD_WINDOW
+        ) from None
+
+
+def _window_param(name: str, description: str) -> dict:
+    return {
+        "name": name, "in": "query", "required": True, "description": description,
+        "schema": {"type": "string", "format": "date-time", "title": name.capitalize()},
+    }
+
+
+# Declared before GET /{job_id}, which would otherwise take "completed-count" as an id.
+# The bounds are parsed in the body (so every refusal is no-store and echo-free), which
+# makes FastAPI see them as optional; the published contract says what the route needs.
+@router.get(
+    "/completed-count",
+    response_model=JobCompletedCount,
+    responses={422: {"model": JobCompletedCountRefused}},
+    openapi_extra={"parameters": [
+        _window_param("start", "Inclusive start: ISO 8601 with a UTC offset."),
+        _window_param("end", "Exclusive end: ISO 8601 with a UTC offset, at most 26 hours after start."),
+    ]},
+)
+async def count_completed_jobs(
+    request: Request,
+    current_user: CurrentUser,
+    response: Response,
+    # Published by openapi_extra above as required date-times.
+    start: str | None = Query(None, include_in_schema=False),
+    end: str | None = Query(None, include_in_schema=False),
+    db: AsyncSession = Depends(get_rls_db),
+) -> JobCompletedCount:
+    """Runs of the caller that finished successfully in [start, end).
+
+    The dashboard sends the viewer's local midnight and the next one, so "today"
+    is the viewer's day, not a server zone. GET /jobs returns only the newest 100
+    runs, so counting that page undercounted a busy day. Batch children count
+    one by one, as they do on the dashboard card.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    user_id = str(current_user.id)
+    # Auth and the RLS bind ran SQL, so a transaction is open. End it before waiting
+    # on Redis: a stalled limiter must not hold a database connection per dashboard
+    # poll. The after_begin listener re-binds RLS when the count opens the next one.
+    await db.commit()
+    with no_store_errors():
+        # Own per-user bucket; a stalled limiter proceeds (a read buys nothing and
+        # a polling dashboard must not flap to 503), as the lookup reads do.
+        try:
+            await asyncio.wait_for(
+                rate_limit(request, zone="dashboard_read", identifier=user_id),
+                _LOOKUP_REDIS_CALL_BOUND_S,
+            )
+        except TimeoutError:
+            _logger.warning("completed-count: rate limiter stalled; proceeding")
+        start_utc, end_utc = _utc_instant(start), _utc_instant(end)
+        span = end_utc - start_utc
+        if span <= timedelta(0) or span > COMPLETED_COUNT_MAX_SPAN:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=_COMPLETED_COUNT_BAD_WINDOW,
+            )
+        count = (
+            await db.execute(
+                select(func.count())
+                .select_from(Job)
+                .where(
+                    Job.user_id == user_id,
+                    Job.status == "done",
+                    Job.finished_at >= start_utc,
+                    Job.finished_at < end_utc,
+                )
+            )
+        ).scalar_one()
+    return JobCompletedCount(count=count)
 
 
 # ─── One active run per scraper (UX audit F-003, migration 104) ──────────────
@@ -895,6 +995,11 @@ async def get_results(
                 tax_cap_condition(today),
             )
         )).one()
+        if not _run_delivered(job):
+            # The three lists list nothing until the run delivered (N-03 above), so their
+            # tab numbers say nothing either: a strict row is stamped while saving, before
+            # the run decides it (Codex 2c).
+            no_address_count = not_qualified_count = late_delivered_count = 0
         delivered_buckets = {
             bucket: getattr(counts_row, f"delivered_{bucket}") for bucket, _ in _CONTACT_BUCKETS
         }
@@ -1152,7 +1257,7 @@ _REASON_CODES = frozenset(get_args(QualificationReason))
 
 
 def _shown_reasons(row: Result) -> list[str]:
-    """Why a code violation is not delivered. For a row this run held, the reasons the
+    """Why a lead under a qualification policy is not delivered. For a row this run held, the reasons the
     hold step froze with the mark (#547): why it WAS held, even after a later sweep or
     run changed the row. State stays live, so a row completed since reads "qualified"
     with the reasons it was held for. Live reasons instead when there is no usable
@@ -1160,7 +1265,9 @@ def _shown_reasons(row: Result) -> list[str]:
     (Codex). Only known codes are echoed, so a malformed record can never fail the page."""
     ed = row.enrichment_data
     hold = ed.get(HOLD_KEY) if isinstance(ed, dict) and ed.get(DELIVERY_EXCLUDED_KEY) == NOT_QUALIFIED else None
-    if isinstance(hold, dict) and hold.get("policy") in SUBJECT_POLICIES:
+    # Only a record frozen under the row's own policy (any of lead_qualification.POLICIES).
+    policy = policy_of(ed)
+    if policy is not None and isinstance(hold, dict) and hold.get("policy") == policy:
         frozen = hold.get("reasons")
         known = [r for r in frozen if isinstance(r, str) and r in _REASON_CODES] if isinstance(frozen, list) else []
         if known:

@@ -365,6 +365,12 @@ class Settings(BaseSettings):
     # (src/workers/owner_recovery.py). Kill switch: False stops it before any
     # eRealProperty request, e.g. while King is rate-limiting us.
     OWNER_RECOVERY_ENABLED: bool = True
+    # Snohomish strict qualification (src/api/lead_qualification.py snohomish_v1,
+    # tasks/snohomish-wa-seven.md phase 2b): pre-foreclosure, auction and tax leads are
+    # delivered and billed only with a verified owner of record, parcel, addresses and
+    # event; the rest are held. OFF until the readers (2c) and late release (2d) exist.
+    # Turning it off later keeps rows already stamped under the policy.
+    SNOHOMISH_STRICT_QUALIFICATION: bool = False
     # Background delivery of held code violations that became complete after their run
     # (src/workers/cv_late_delivery.py): each is delivered and billed once, against the
     # quota window it is delivered in. Kill switch: False delivers and bills nothing.
@@ -378,6 +384,15 @@ class Settings(BaseSettings):
     # Kill switch for that hold only: a King tax lead held for having no address is
     # governed by NO_ADDRESS_LATE_DELIVERY_ENABLED (and still waits for its owner).
     KING_TAX_LATE_DELIVERY_ENABLED: bool = True
+    # Billing dedup per record type (owner, 2026-11-30; tasks_helpers/claim_scope.py): on,
+    # a property delivered as probate is still a new lead in a tax run. Keep False until
+    # the cutover migration has typed every claim and built the composite unique key;
+    # turned on before that, every claim insert fails (no matching ON CONFLICT key).
+    DEDUP_SCOPE_BY_RECORD_TYPE: bool = False
+    # Same module, third hold: a Snohomish row snohomish_v1 held is delivered and billed once
+    # it qualifies (tasks/snohomish-wa-seven.md, phase 2d). OFF until the owner switches it
+    # on. Kill switch: False delivers and bills none.
+    SNOHOMISH_LATE_DELIVERY_ENABLED: bool = False
     # Background sweep that fills King property addresses a job could not look up
     # (src/workers/property_recovery.py): condo extract first, then eRealProperty under the
     # shared lease. Kill switch: False stops it before any request.

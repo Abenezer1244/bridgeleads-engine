@@ -51,6 +51,12 @@ from sqlalchemy import text  # noqa: E402
 
 from src.api.lead_actionability import actionable_sql  # noqa: E402
 from src.db.session import system_sync_session  # noqa: E402
+from src.workers.tasks_helpers import claim_scope  # noqa: E402
+
+# Scoped by record type (claim_scope), a property can hold one claim per type, so a
+# group is (user, property, run type). Switch off, the scope is one constant and the
+# grouping is exactly (user, property) as before.
+_SCOPE = claim_scope.run_type_sql("r.job_id") if claim_scope.scoped() else "''"
 
 # Rows asserting a delivery with no claim behind them, ranked so that the
 # earliest DONE job wins the delivery. Restricted to DONE jobs on purpose: a
@@ -62,7 +68,7 @@ from src.db.session import system_sync_session  # noqa: E402
 # rule tasks_helpers/enrich.py follows for its skip-trace reuse statement.
 _RANKED = f"""
 WITH orphan AS (
-    SELECT DISTINCT r.user_id, r.dedup_hash
+    SELECT DISTINCT r.user_id, r.dedup_hash, {_SCOPE} AS scope
     FROM results r
     WHERE r.is_duplicate IS TRUE
       AND r.dedup_hash IS NOT NULL
@@ -83,6 +89,7 @@ WITH orphan AS (
       AND NOT EXISTS (
           SELECT 1 FROM delivered_records dr
           WHERE dr.user_id = r.user_id AND dr.dedup_hash = r.dedup_hash
+            AND {claim_scope.applies_sql('dr', claim_scope.run_type_sql('r.job_id'))}
       )
 ),
 ranked AS (
@@ -93,11 +100,12 @@ ranked AS (
            -- Such a row is still COUNTED (reports and convergence), never the winner.
            ({actionable_sql('r')}) AS claimable,
            row_number() OVER (
-               PARTITION BY r.user_id, r.dedup_hash
+               PARTITION BY r.user_id, r.dedup_hash, {_SCOPE}
                ORDER BY ({actionable_sql('r')}) DESC, j.created_at, r.id
            ) AS rn
     FROM results r
     JOIN orphan o ON o.user_id = r.user_id AND o.dedup_hash = r.dedup_hash
+                 AND o.scope = {_SCOPE}
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id
     WHERE j.status = 'done'
       -- A superseded row was never delivered: it can never be the delivery.
@@ -123,16 +131,18 @@ SELECT job_id, user_id,
 FROM ranked GROUP BY job_id, user_id ORDER BY becomes_new DESC
 """
 
-_Q_CLAIM = _RANKED + """
+_Q_CLAIM = _RANKED + f"""
 INSERT INTO delivered_records
     (id, user_id, dedup_hash, first_result_id, first_job_id,
-     parcel_id, property_address, first_delivered_at)
+     parcel_id, property_address, first_delivered_at, record_type)
 SELECT gen_random_uuid(), user_id, dedup_hash, id, job_id,
-       parcel_id, property_address, job_created_at
+       parcel_id, property_address, job_created_at,
+       {claim_scope.run_type_sql("ranked.job_id")}
 FROM ranked WHERE rn = 1 AND claimable
-ON CONFLICT (user_id, dedup_hash) DO NOTHING
+  AND {claim_scope.no_legacy_claim_sql("ranked.user_id", "ranked.dedup_hash")}
+ON CONFLICT {claim_scope.conflict_target()} DO NOTHING
 RETURNING first_result_id
-"""
+"""  # noqa: S608 -- splices only claim_scope's code-literal SQL
 
 # Orphans a run CAN resolve (a deliverable row exists); the rest are reported apart.
 _Q_REMAINING = _RANKED + """
@@ -158,7 +168,7 @@ WHERE id = ANY(CAST(:ids AS uuid[]))
 # Never stamps a row on the winning job itself (it would point at itself), and
 # never stamps a row on a run that did not finish -- a failed run's rows are not
 # a delivery and get no provenance.
-_Q_STAMP = """
+_Q_STAMP = f"""
 UPDATE results r
 SET duplicate_source_job_id = dr.first_job_id,
     duplicate_source_at = dr.first_delivered_at,
@@ -173,7 +183,8 @@ WHERE dr.user_id = r.user_id
   AND r.is_duplicate IS TRUE
   AND COALESCE(r.duplicate_reason, '') NOT IN ('same_run', 'superseded')
   AND dr.first_result_id = ANY(CAST(:ids AS uuid[]))
-"""
+  AND {claim_scope.applies_sql('dr', claim_scope.run_type_sql('r.job_id'))}
+"""  # noqa: S608 -- splices only claim_scope's code-literal SQL
 
 
 def main() -> None:

@@ -21,6 +21,7 @@ from src.api.lead_actionability import (
 )
 from src.api.lead_qualification import POLICY_KING_TAX_OWNER
 from src.api.lead_qualification import stamp as stamp_qualification_policy
+from src.api.lead_qualification import stamp_snohomish as stamp_snohomish_policy
 from src.api.quota_window import (
     window_cte_sql,
     window_set_sql,
@@ -504,6 +505,16 @@ class _RunScrapeJobTask(app.Task):
                 "Job failed during processing. Our team has been notified.",
                 expected_started_at=expected_started_at,
             )
+
+
+def _snohomish_strict(config) -> bool:
+    """Snohomish strict qualification applies to new rows of this run (switch on, and a
+    Snohomish pre_foreclosure / trustee_sale / tax_delinquent config)."""
+    from src.config import settings as _settings
+    from src.workers.snohomish_owner_evidence import applies
+
+    return bool(_settings.SNOHOMISH_STRICT_QUALIFICATION) and applies(
+        config.county, config.record_type)
 
 
 @app.task(
@@ -1370,6 +1381,10 @@ def run_scrape_job(self, job_id: str) -> None:
                 elif is_king_tax(config.county, config.record_type) and (config.state or "").upper() == "WA":
                     # Held until the owner sweep names the owner (owner, 2026-11-30).
                     _enrichment = stamp_qualification_policy(_enrichment, POLICY_KING_TAX_OWNER)
+                elif _snohomish_strict(config):
+                    # Snohomish strict qualification (snohomish_v1): delivered and billed
+                    # only with a verified owner of record, parcel, addresses and event.
+                    _enrichment = stamp_snohomish_policy(_enrichment, config.record_type)
                 rows.append({
                     "id": str(_uuid.uuid4()),
                     "job_id": job_id,
@@ -1449,56 +1464,16 @@ def run_scrape_job(self, job_id: str) -> None:
             _logger.info("Job %s: dedup step 2 — INSERT delivered_records", job_id)
             # Step 2: single batched upsert into delivered_records.
             # ON CONFLICT DO NOTHING is the atomic "claim first delivery"
-            # primitive — the unique (user_id, dedup_hash) constraint
+            # primitive — the claim's unique key (claim_scope.conflict_target)
             # guarantees exactly one winner per lead per user.
             # RETURNING tells us which hashes were actually inserted
             # (the "first delivery" ones) so we can derive duplicates
             # via set difference.
-            insert_payload = [
-                {
-                    "id": str(_uuid.uuid4()),
-                    "user_id": str(job.user_id),
-                    "dedup_hash": row.dedup_hash,
-                    "first_result_id": str(row.id),
-                    "first_job_id": job_id,
-                    "parcel_id": row.parcel_id,
-                    "property_address": row.property_address,
-                }
-                for row in fresh_rows
-            ]
-            # Batch in groups of 500 to keep the SQL statement reasonable
-            claimed_hashes: set[str] = set()
-            for j in range(0, len(insert_payload), 500):
-                chunk = insert_payload[j:j + 500]
-                values_sql = ",".join(
-                    f"(:id_{k}, :user_id_{k}, :dedup_hash_{k}, :first_result_id_{k}, "
-                    f":first_job_id_{k}, :parcel_id_{k}, :property_address_{k}, NOW())"
-                    for k in range(len(chunk))
-                )
-                params = {}
-                for k, c in enumerate(chunk):
-                    params[f"id_{k}"] = c["id"]
-                    params[f"user_id_{k}"] = c["user_id"]
-                    params[f"dedup_hash_{k}"] = c["dedup_hash"]
-                    params[f"first_result_id_{k}"] = c["first_result_id"]
-                    params[f"first_job_id_{k}"] = c["first_job_id"]
-                    params[f"parcel_id_{k}"] = c["parcel_id"]
-                    params[f"property_address_{k}"] = c["property_address"]
-
-                result = db.execute(
-                    sa_text(f"""
-                        INSERT INTO delivered_records
-                            (id, user_id, dedup_hash, first_result_id,
-                             first_job_id, parcel_id, property_address,
-                             first_delivered_at)
-                        VALUES {values_sql}
-                        ON CONFLICT (user_id, dedup_hash) DO NOTHING
-                        RETURNING dedup_hash
-                    """),
-                    params,
-                )
-                for row in result.fetchall():
-                    claimed_hashes.add(row.dedup_hash)
+            from src.workers.tasks_helpers import claim_scope
+            claimed_hashes = claim_scope.insert_claims(
+                db, job_id=job_id, user_id=str(job.user_id),
+                record_type=config.record_type, rows=fresh_rows,
+            )
             _logger.info("Job %s: dedup step 2 INSERT done — committing", job_id)
             db.commit()
             _logger.info("Job %s: dedup step 2 committed — %d claimed", job_id, len(claimed_hashes))
@@ -1555,11 +1530,12 @@ def run_scrape_job(self, job_id: str) -> None:
                             "LEFT JOIN delivered_records dr "
                             "  ON dr.user_id = CAST(:uid AS uuid) "
                             " AND dr.dedup_hash = src.dedup_hash "
+                            f" AND {claim_scope.applies_sql('dr')} "
                             "WHERE r.id = src.id "
                             "  AND r.user_id = CAST(:uid AS uuid) "
                             "  AND src.id = ANY(CAST(:ids AS uuid[]))"
                         ),
-                        {"ids": chunk, "uid": str(job.user_id)},
+                        {"ids": chunk, "uid": str(job.user_id), "rt": config.record_type},
                     )
                 db.commit()
 
@@ -1866,6 +1842,68 @@ def run_scrape_job(self, job_id: str) -> None:
                 _logger.warning("Job %s: NTS inline match failed: %s", job_id, type(exc).__name__)
                 record_degraded(db, r, job_id, "nts_match", exc)
 
+        # Snohomish strict qualification (tasks/snohomish-wa-seven.md, 2b): stamp every row
+        # of a run under snohomish_v1, then write owner evidence from the published owner
+        # index (never a download on this path). BEFORE the survivor re-election, which
+        # ranks qualified rows first, and the claim transfer, which reads actionability, so
+        # both and the hold see current evidence (Codex). A failure on a run under the
+        # policy (switch on, or any row already stamped) fails the attempt unbilled, like
+        # the hold step; if that cannot be told, it fails closed.
+        _snoho_policy = False
+        from src.workers import snohomish_owner_evidence as _owner_ev
+
+        if _owner_ev.applies(config.county, config.record_type):
+            try:
+                from src.config import settings as _settings
+
+                # Fenced: the job row is locked and this attempt's ownership checked, and
+                # the lock is held through the commit, so a superseded worker can never
+                # rewrite the stamps or evidence a replacement qualified and billed on.
+                # A terminal job (cancelled first) hands its claims and reservation back
+                # now; a job another attempt owns keeps them (as _after_missed_write).
+                _prep_exit = finalize_exit(
+                    attempt_state(db, job_id, _boot_user_id, attempt_token))
+                if _prep_exit is not None:
+                    db.rollback()
+                    _logger.warning("Job %s: stopping before Snohomish qualification prep "
+                                    "(%s)", job_id, _prep_exit)
+                    if _prep_exit == "terminalized":
+                        _terminal_cleanup(db, job_id, _boot_user_id)
+                    return
+                _snoho_policy = _owner_ev.prepare_run(
+                    db, job_id, str(job.user_id), county=config.county,
+                    record_type=config.record_type,
+                    enabled=bool(_settings.SNOHOMISH_STRICT_QUALIFICATION),
+                )
+                db.commit()
+            except Exception as exc:
+                reraise_time_limit(exc)
+                db.rollback()
+                _logger.error("Job %s: Snohomish qualification prep failed: %s", job_id,
+                              type(exc).__name__)
+                _under_policy = _snohomish_strict(config)
+                if not _under_policy:
+                    try:
+                        _under_policy = _owner_ev.run_is_stamped(db, job_id, str(job.user_id))
+                    except Exception as check_exc:
+                        reraise_time_limit(check_exc)
+                        db.rollback()
+                        _under_policy = True   # cannot tell: fail closed
+                if _under_policy:
+                    try:
+                        release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
+                        db.commit()
+                    except Exception as cleanup_exc:
+                        reraise_time_limit(cleanup_exc)
+                        db.rollback()
+                        _alert_dedup_release_failed(job_id, _boot_user_id,
+                                                    "snohomish_qualification_prep", cleanup_exc)
+                    _fail_attempt(
+                        "Lead checks could not be completed, so no file was delivered and "
+                        "you were not charged. Please run the scraper again."
+                    )
+                    return
+
         # Re-elect each same-run group's survivor now that enrichment has
         # settled. collapse_same_run_siblings had to run before the export and
         # the billing count, so it ranked on the addresses as SCRAPED — and the
@@ -2067,10 +2105,14 @@ def run_scrape_job(self, job_id: str) -> None:
         )
 
         _is_cv = config.record_type == "code_violation"
+        # A Snohomish run under snohomish_v1 is held by the same step: its no-address rows
+        # are held as not qualified too (never as no_address, which late delivery could
+        # release without an owner check).
+        _is_policy = _is_cv or _snoho_policy
         _held = 0
         _owner_held = 0
         try:
-            if _is_cv:
+            if _is_policy:
                 _held = mark_not_qualified_rows(db, job_id=job_id, user_id=str(job.user_id))
             else:
                 mark_no_address_rows(db, job_id=job_id, user_id=str(job.user_id))
@@ -2084,7 +2126,7 @@ def run_scrape_job(self, job_id: str) -> None:
             reraise_time_limit(exc)
             db.rollback()
             _logger.error("Job %s: holding %s failed: %s", job_id,
-                          "unqualified code violations" if _is_cv else "no-address rows",
+                          "unqualified leads" if _is_policy else "no-address rows",
                           type(exc).__name__)
             try:
                 release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
@@ -2092,7 +2134,7 @@ def run_scrape_job(self, job_id: str) -> None:
             except Exception as cleanup_exc:
                 db.rollback()
                 _alert_dedup_release_failed(job_id, _boot_user_id,
-                                            "qualification_hold" if _is_cv else "no_address_hold",
+                                            "qualification_hold" if _is_policy else "no_address_hold",
                                             cleanup_exc)
             _fail_attempt(
                 "Lead checks could not be completed, so no file was delivered and you "
@@ -2107,7 +2149,15 @@ def run_scrape_job(self, job_id: str) -> None:
                 "owner's name. Each is delivered and billed once the owner is found.",
                 db=db,
             )
-        if _held:  # code violations only: no-address rows already have their own log line
+        if _held and _snoho_policy:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_held:,} record{'s' if _held != 1 else ''} held back: not delivered and not "
+                "billed, because the county's owner of record, parcel, addresses or notice "
+                "details could not be confirmed for them.",
+                db=db,
+            )
+        elif _held:  # code violations only: no-address rows already have their own log line
             _publish_log(
                 r, job_id, "warning",
                 f"{_held:,} code violation record{'s' if _held != 1 else ''} held back: "
@@ -2490,7 +2540,8 @@ def run_scrape_job(self, job_id: str) -> None:
         try:
             from src.workers import snohomish_owner_evidence as _owner_evidence
 
-            if _owner_evidence.applies(config.county, config.record_type):
+            # A run under snohomish_v1 already has its evidence, frozen with the run.
+            if _owner_evidence.applies(config.county, config.record_type) and not _snoho_policy:
                 _owner_evidence.record_owner_evidence_task.apply_async(
                     args=[job_id, str(job.user_id)], retry=False)
         except Exception as exc:

@@ -63,6 +63,10 @@ _ZONES: dict[str, tuple[int, int]] = {
     # table never starves the progress panel. Fails OPEN like `general`: a read buys
     # nothing (not in _FALLBACK_ZONES).
     "lookup_read": (60, 60),
+    # GET /jobs/completed-count, per user. The dashboard polls it every 5 s (12 a
+    # minute per open tab); 120 leaves room for ten tabs. Its own bucket so the poll
+    # never spends `general`. Fails OPEN like `general`: a read buys nothing.
+    "dashboard_read": (120, 60),
     # POST/DELETE /auth/avatar, keyed per user. Each upload decodes and re-encodes
     # an image (CPU), so it fails CLOSED (_FALLBACK_ZONES). 20/hour covers a user
     # trying a few photos; nobody changes their photo every few seconds.

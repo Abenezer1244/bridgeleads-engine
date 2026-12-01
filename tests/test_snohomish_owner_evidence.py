@@ -462,3 +462,47 @@ def test_a_spawned_child_can_import_src_after_celery_drops_the_app_dir(tmp_path,
         "control: without the fix the child cannot import src, as in production"
     owner_roll.ensure_spawn_importable()
     assert _spawn_exitcode(owner_roll.key_fingerprint) == 0
+
+
+# ─── 2b: evidence the strict policy can use ─────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_written_evidence_is_bound_to_the_parcel_and_the_exact_party(db, pending_job, owner_index):
+    from src.api.lead_qualification import party_fingerprint
+
+    rid = await _add(db, pending_job, "004378-604-013-00", "JANE A DOE")
+    ev.record_owner_evidence_for_user(pending_job.id, pending_job.user_id)
+    got = _enrichment(rid)["owner_evidence"]
+    assert got["pin"] == "00437860401300"
+    assert got["party_fp"] == party_fingerprint("JANE A DOE")
+
+
+@pytest.mark.asyncio
+async def test_the_inline_run_path_reads_only_the_published_index(db, pending_job, cache, monkeypatch):
+    from src.db.session import SyncSessionLocal
+
+    monkeypatch.setattr(owner_roll.roll, "_remote_revision", _no_network)
+    monkeypatch.setattr(owner_roll, "safe_download_to_file", _no_network)
+    monkeypatch.setattr(owner_roll, "_ensure_index", _no_network)   # the builder is never called
+    rid = await _add(db, pending_job, "00437860401300", "JANE DOE")
+    with SyncSessionLocal() as s:
+        assert ev.record_owner_evidence(s, pending_job.id, pending_job.user_id,
+                                        published_only=True) == {"unavailable": 1}
+        s.commit()
+    owner_roll.build_index(_roll_zip(cache / "roll.zip", OWNERS), "rev9")   # now published
+    with SyncSessionLocal() as s:
+        assert ev.record_owner_evidence(s, pending_job.id, pending_job.user_id,
+                                        published_only=True) == {"verified": 1}
+        s.commit()
+    assert _enrichment(rid)["owner_evidence"]["match"] == "verified"
+
+
+
+def test_the_writer_uses_the_policys_narrow_parcel_rule():
+    """Only dashes and spaces are dropped (the policy's snohomish_pin): a tab or a Unicode
+    space inside a parcel is not a parcel, deliberately the same rule as the policy."""
+    from src.api.lead_qualification import snohomish_pin
+
+    assert snohomish_pin("004378-604-013-00") == "00437860401300"
+    assert snohomish_pin("0043786	0401300") is None
+    assert snohomish_pin("0043786 0401300") is None

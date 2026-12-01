@@ -208,6 +208,7 @@ async def test_both_switches_off_still_finish_rows_already_delivered(db, busines
     await _recover(db, waiting)
     monkeypatch.setattr(settings, "CV_LATE_DELIVERY_ENABLED", False)
     monkeypatch.setattr(settings, "NO_ADDRESS_LATE_DELIVERY_ENABLED", False)
+    monkeypatch.setattr(settings, "KING_TAX_LATE_DELIVERY_ENABLED", False)
 
     stats = late.deliver_completed_held_rows()
 

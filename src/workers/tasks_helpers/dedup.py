@@ -17,6 +17,7 @@ from sqlalchemy.exc import OperationalError
 from src.utils.logger import setup_logger
 from src.workers.property_identity import compute_property_key as _compute_property_key
 from src.workers.property_identity import legacy_strong_signature
+from src.workers.tasks_helpers import claim_scope
 
 _logger = setup_logger("worker.task")
 
@@ -361,7 +362,7 @@ def release_capped_dedup_claims(db, user_id: str, job_id: str, capped_ids: list[
 _GROUP_COLUMNS = (
     "id, dedup_hash, parcel_id, property_address, mailing_address, "
     "party_name, date_recorded, heirs, legal_description, enrichment_data, "
-    "auction_date"
+    "auction_date, delinquent_amount, delinquent_bill_year"
 )
 
 
@@ -425,9 +426,21 @@ def sort_key_for(record_type):
     other key would not be re-electing the group's survivor, it would be
     overriding the collapse's product rule after the fact.
     """
-    if (record_type or "").strip().lower() == "trustee_sale":
-        return auction_survivor_sort_key
-    return survivor_sort_key
+    base = (auction_survivor_sort_key
+            if (record_type or "").strip().lower() == "trustee_sale" else survivor_sort_key)
+
+    def key(member: dict):
+        # Under snohomish_v1 a qualified row outranks every unqualified one, so a group
+        # with any deliverable member elects it (Codex 2b-ii); the type's own order
+        # decides within each tier. Rows of any other policy rank as before.
+        from src.api.lead_qualification import POLICY_SNOHOMISH, is_qualified, policy_of
+
+        ed = _as_dict(member.get("enrichment_data"))
+        if policy_of(ed) != POLICY_SNOHOMISH:
+            return (False, base(member))
+        return (not is_qualified({**member, "enrichment_data": ed}), base(member))
+
+    return key
 
 
 # Record types whose ``heirs`` column holds a LIST of names. Everything else
@@ -935,7 +948,11 @@ def transfer_undelivered_claims(db, job_id: str, user_id, record_type=None) -> i
             "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
             "  AND dedup_hash IS NOT NULL AND is_duplicate = true "
             "  AND duplicate_reason = 'prior_run' "
-            f"  AND {actionable_sql('results')}"
+            # A document jsonb rejects (a \u0000 escape) makes json reads raise, even on
+            # a row the other filters drop: such a row is never a candidate (Codex 2d).
+            # SQL NULL is readable (no document): COALESCE keeps it a candidate.
+            "  AND CASE WHEN COALESCE(pg_input_is_valid(enrichment_data::text, 'jsonb'), true) "
+            f"      THEN {actionable_sql('results')} ELSE false END"
         ),
         {"jid": job_id, "uid": uid},
     ).fetchall()
@@ -1006,6 +1023,7 @@ def settled_claim_hashes(db, user_id, job_id: str, hashes: list[str], *,
             "WHERE d.user_id = CAST(:uid AS uuid) "
             "  AND d.dedup_hash = ANY(CAST(:hashes AS text[])) "
             "  AND (a.job_id IS NULL OR a.job_id = CAST(:jid AS uuid))"
+            f"  AND {claim_scope.applies_sql('d', claim_scope.run_type_sql('CAST(:jid AS uuid)'))}"
             f"{sweepable}"
         ),
         {"uid": str(user_id), "hashes": list(hashes), "jid": job_id,
@@ -1034,9 +1052,10 @@ def _transfer_one_claim(db, job_id, uid, user_id, dedup_hash, members, record_ty
             "SELECT d.first_result_id, a.job_id "
             "FROM delivered_records d "
             "LEFT JOIN results a ON a.id = d.first_result_id AND a.user_id = d.user_id "
-            "WHERE d.user_id = CAST(:uid AS uuid) AND d.dedup_hash = :hash"
+            "WHERE d.user_id = CAST(:uid AS uuid) AND d.dedup_hash = :hash "
+            f"  AND {claim_scope.applies_sql('d', claim_scope.run_type_sql('CAST(:jid AS uuid)'))}"
         ),
-        {"uid": uid, "hash": dedup_hash},
+        {"uid": uid, "hash": dedup_hash, "jid": job_id},
     ).first()
     # Its anchor row is gone (a purged source run cannot disprove delivery), or
     # this run already holds it.
@@ -1052,7 +1071,17 @@ def _transfer_one_claim(db, job_id, uid, user_id, dedup_hash, members, record_ty
     locked = db.execute(
         sa_text(
             "SELECT r.id, r.job_id, r.is_duplicate, r.duplicate_reason, "
-            f"  {actionable_sql('r')} AS actionable "
+            "  CASE WHEN COALESCE(pg_input_is_valid(r.enrichment_data::text, 'jsonb'), true) "
+            f"      THEN {actionable_sql('r')} ELSE false END AS actionable, "
+            # Late delivery's per-row charge proof (cv_late_delivery.LATE_KEY): the row
+            # was delivered and billed after its run, whatever it reads as now. A document
+            # jsonb rejects cannot be read, so it counts as charged and the claim stays:
+            # never a second charge on an unreadable proof (Codex 2d).
+            # SQL NULL: no document, so no proof (COALESCE), never "unreadable".
+            "  CASE WHEN COALESCE(pg_input_is_valid(r.enrichment_data::text, 'jsonb'), true) "
+            "       THEN COALESCE(json_typeof(r.enrichment_data) = 'object' "
+            "            AND (r.enrichment_data -> 'late_delivery') IS NOT NULL, false) "
+            "       ELSE true END AS late_charged "
             "FROM results r "
             "WHERE r.user_id = CAST(:uid AS uuid) "
             "  AND (r.id = ANY(CAST(:mids AS uuid[])) "
@@ -1064,12 +1093,13 @@ def _transfer_one_claim(db, job_id, uid, user_id, dedup_hash, members, record_ty
     ).fetchall()
     claim = db.execute(
         sa_text(
-            "SELECT id, first_result_id, parcel_id, property_address "
-            "FROM delivered_records "
-            "WHERE user_id = CAST(:uid AS uuid) AND dedup_hash = :hash "
+            "SELECT id, first_result_id, parcel_id, property_address, record_type "
+            "FROM delivered_records d "
+            "WHERE d.user_id = CAST(:uid AS uuid) AND d.dedup_hash = :hash "
+            f"  AND {claim_scope.applies_sql('d', claim_scope.run_type_sql('CAST(:jid AS uuid)'))} "
             "FOR UPDATE"
         ),
-        {"uid": uid, "hash": dedup_hash},
+        {"uid": uid, "hash": dedup_hash, "jid": job_id},
     ).first()
     if claim is None:
         return _take_unheld_claim(db, job_id, uid, user_id, dedup_hash, members,
@@ -1080,6 +1110,8 @@ def _transfer_one_claim(db, job_id, uid, user_id, dedup_hash, members, record_ty
         or str(claim.first_result_id) != str(peek.first_result_id)
         or not any(str(r.id) == str(claim.first_result_id) for r in old_rows)
         or legacy_strong_signature(claim.parcel_id, claim.property_address) != dedup_hash
+        # A legacy claim ('*') blocks every type and is never handed to one (Codex).
+        or (claim_scope.scoped() and claim.record_type == claim_scope.LEGACY_SCOPE)
     ):
         db.rollback()
         return False
@@ -1092,7 +1124,11 @@ def _transfer_one_claim(db, job_id, uid, user_id, dedup_hash, members, record_ty
     ).first()
     # The worker's own export and billing predicate. The live download adds view
     # filters on top, but never ships a row outside this set.
-    delivered_a_row = any(not r.is_duplicate and r.actionable for r in old_rows)
+    # A row late delivery charged was delivered, even if a privacy rule or a changed
+    # field makes it non-actionable now: taking its claim would bill the property twice
+    # (Codex 2d).
+    delivered_a_row = any(r.late_charged or (not r.is_duplicate and r.actionable)
+                          for r in old_rows)
     if holder is None or not (
         # A job can bill and only later be marked failed/cancelled (a cancel
         # racing the done-CAS), so a terminal status alone does not prove
@@ -1122,8 +1158,11 @@ def _transfer_one_claim(db, job_id, uid, user_id, dedup_hash, members, record_ty
 
     db.execute(
         sa_text(
+            # The scope moves with the provenance, in the same statement (Codex):
+            # a claim keeps naming the type of the run that holds it.
             "UPDATE delivered_records SET first_result_id = CAST(:eid AS uuid), "
-            "  first_job_id = :jid, first_delivered_at = clock_timestamp() "
+            "  first_job_id = :jid, first_delivered_at = clock_timestamp(), "
+            f"  record_type = {claim_scope.run_type_sql('CAST(:jid AS uuid)')} "
             "WHERE id = :cid AND user_id = CAST(:uid AS uuid)"
         ),
         {**params, "cid": str(claim.id)},
@@ -1167,10 +1206,12 @@ def _take_unheld_claim(db, job_id, uid, user_id, dedup_hash, members, record_typ
         sa_text(
             "INSERT INTO delivered_records "
             "  (id, user_id, dedup_hash, first_result_id, first_job_id, "
-            "   parcel_id, property_address, first_delivered_at) "
-            "VALUES (CAST(:cid AS uuid), CAST(:uid AS uuid), :hash, CAST(:eid AS uuid), "
-            "        :jid, :parcel, :address, clock_timestamp()) "
-            "ON CONFLICT (user_id, dedup_hash) DO NOTHING RETURNING id"
+            "   parcel_id, property_address, first_delivered_at, record_type) "
+            "SELECT CAST(:cid AS uuid), CAST(:uid AS uuid), CAST(:hash AS varchar), "
+            "       CAST(:eid AS uuid), CAST(:jid AS uuid), CAST(:parcel AS varchar), "
+            f"      CAST(:address AS varchar), clock_timestamp(), {claim_scope.run_type_sql('CAST(:jid AS uuid)')} "
+            f"WHERE {claim_scope.no_legacy_claim_sql('CAST(:uid AS uuid)', 'CAST(:hash AS varchar)')} "
+            f"ON CONFLICT {claim_scope.conflict_target()} DO NOTHING RETURNING id"
         ),
         {"cid": str(uuid.uuid4()), "uid": uid, "hash": dedup_hash,
          "eid": str(elected.get("id")), "jid": job_id,

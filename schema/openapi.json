@@ -3289,6 +3289,34 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "JobCompletedCount": {
+        "description": "How many of the caller's runs finished successfully in [start, end).",
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "count"
+        ],
+        "title": "JobCompletedCount",
+        "type": "object"
+      },
+      "JobCompletedCountRefused": {
+        "description": "The window was missing, unparseable, without an offset, empty, inverted or\nlonger than 26 hours. A fixed sentence; the rejected input is never echoed.",
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "JobCompletedCountRefused",
+        "type": "object"
+      },
       "JobCreate": {
         "properties": {
           "scraper_config_id": {
@@ -4930,7 +4958,9 @@
                     "missing_property_address",
                     "mailing_unresolved",
                     "invalid_case_data",
-                    "unsupported_source"
+                    "unsupported_source",
+                    "owner_pending",
+                    "owner_not_on_record"
                   ],
                   "type": "string"
                 },
@@ -9575,6 +9605,67 @@
           }
         ],
         "summary": "Create Job",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/jobs/completed-count": {
+      "get": {
+        "description": "Runs of the caller that finished successfully in [start, end).\n\nThe dashboard sends the viewer's local midnight and the next one, so \"today\"\nis the viewer's day, not a server zone. GET /jobs returns only the newest 100\nruns, so counting that page undercounted a busy day. Batch children count\none by one, as they do on the dashboard card.",
+        "operationId": "count_completed_jobs_jobs_completed_count_get",
+        "parameters": [
+          {
+            "description": "Inclusive start: ISO 8601 with a UTC offset.",
+            "in": "query",
+            "name": "start",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "title": "Start",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exclusive end: ISO 8601 with a UTC offset, at most 26 hours after start.",
+            "in": "query",
+            "name": "end",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "title": "End",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobCompletedCount"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobCompletedCountRefused"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Count Completed Jobs",
         "tags": [
           "jobs"
         ]

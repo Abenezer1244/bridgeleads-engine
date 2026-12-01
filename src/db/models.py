@@ -1023,6 +1023,8 @@ class Job(Base):
     # PERF (migration 033): list_jobs filters user_id and orders by created_at.
     __table_args__ = (
         Index("ix_jobs_user_created", "user_id", "created_at"),
+        # Migration 178: GET /jobs/completed-count, a per-account finished_at range.
+        Index("ix_jobs_user_status_finished", "user_id", "status", "finished_at"),
         # UNIQUE(id, user_id) is what lets contact_lookup_actions reference a job
         # via a tenant-scoped COMPOSITE FK (migration 101, finding 16-1). id is
         # already unique (PK); this exists solely to be the FK target. Unlike the
@@ -1373,6 +1375,10 @@ class DeliveredRecord(Base):
         nullable=True,
     )
     first_job_id = Column(UUID(as_uuid=False), nullable=True)
+    # Migration 179: the record type this claim was made for ('*' = a legacy claim no
+    # route could type, which blocks every type). Not read yet; the claim stays unique
+    # on (user_id, dedup_hash) until the record-type cutover.
+    record_type = Column(String(64), nullable=True)
     parcel_id = Column(String(64), nullable=True)
     property_address = Column(String(512), nullable=True)
     first_delivered_at = Column(

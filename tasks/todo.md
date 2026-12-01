@@ -1,3 +1,69 @@
+# Dedup scoped by record type (branch feat/dedup-by-record-type, off main a3bf9d83)
+
+Owner decision 2026-11-30: each record type is its own lead. Today delivered_records is UNIQUE(user_id, dedup_hash), so a property delivered as probate hides it from that user's later tax run. dedup_hash itself stays FROZEN (property_identity.legacy_strong_signature).
+
+Design (Codex consult 2026-11-30, reconciled):
+- delivered_records gets a NON-NULL `record_type` scope. Backfill from first_job -> scraper_configs (tenant-checked), else first_result -> job -> config; unresolved claims get the reserved scope `*` = legacy wildcard, blocking every type (keeps them from billing twice). No new `*` claim is ever written after cutover, so a NOT EXISTS legacy guard on both claim writers is race-free.
+- Rollout behind DEDUP_SCOPE_BY_RECORD_TYPE (default off). Off = today's behaviour exactly, with the old UNIQUE(user_id, dedup_hash) still in place. Old constraint dropped in a LATER migration, after old workers drain; then the owner flips the switch.
+- One job = one scraper config = one record type (Codex confirmed), so config.record_type is the scope.
+
+Phases (each <= 5 files, Codex review, owner OK before the next):
+- [x] P1 migration 179 (was 177; renumbered after main took 178): nullable empty column only (IF NOT EXISTS, shape check), models.py, tests. Codex NO-GO on the first draft's backfill: an old worker's claim transfer can move a typed claim to another run, so any early type can go stale. Backfill moved to the cutover.
+- [x] P2 (Codex GO; 888 claim tests pass switch-off; legacy '*' never transferred) claim scope helper + DEDUP_SCOPE_BY_RECORD_TYPE (default off) + .env.example; claim writers/readers: tasks.py insert/owned/provenance stamp, dedup.py settled/transfer/take-unheld/blocker, cv_late_delivery discovery+lock. Every writer sets record_type; a transfer rewrites scope atomically with first_job/first_result. Flag-off identical to today.
+- [x] P3 (Codex GO after 2 NO-GOs) enrichment across types. The same-type field copy (address, mailing, amounts, subject-gated contacts) joins only a claim of EXACTLY the run's type, so no amount crosses types and '*' never donates. New-lead contact reuse was tried and REMOVED (NO-GO: ran before the skip-trace switch, owner repair and privacy checks); the enqueue's subject-keyed cache (copy_cached_answer, keyed by account+owner, not type) already serves a new cross-type lead for free. settle_charged_unanswered: when scoped, a new lead is settled only if a claim of ANOTHER concrete type holds its property (exactly the old duplicate case), by result id.
+- [x] P4 operator scripts (provenance backfill, stranded-claim release + backup record_type, orphan repair, two diags; fixed broken diag queries jobs.batch_run_id and delivered_records.job_id). Codex GO after 1 NO-GO (switch-off GROUP BY '').
+- [x] P5 (this branch) read-only impact query scripts/diag_dedup_scope_impact.py: claims by the type the cutover gives them ('*' = legacy), stored-vs-resolved disagreement, prior-run copies hidden by another type (rows AND distinct properties, all time and 30 days), unknown run types. One REPEATABLE READ, READ ONLY snapshot. claim_scope.resolved_type_sql is the shared rule. Codex NO-GO on a first draft that built the composite key early (migration 178 beside the old key): with two unique keys, a race between two same-type claim inserts can raise 23505 on the non-arbiter key, so the key is built only in the window.
+- [ ] P6 cutover branch (separate PR, merged ONLY in a maintenance window, owner approval): one migration, one transaction, refused while any job is active: LOCK delivered_records against writes; type every claim with resolved_type_sql (IS DISTINCT FROM); verify zero NULL and zero duplicate (user, property, type); SET NOT NULL; build UNIQUE(user_id, dedup_hash, record_type); drop UNIQUE(user_id, dedup_hash). Same PR: models.py key + NOT NULL, switch default ON (or the switch removed), switch-off tests retired, downgrade refused once any property holds two claims.
+
+### Cutover runbook (P6, owner-run; DRAFT: Codex NO-GO as written, P6 must close the two gaps below)
+1. Merge and deploy P1-P5 (this branch, switch OFF). Every worker then stamps record_type.
+2. Owner runs `python scripts/diag_dedup_scope_impact.py` read-only against prod; keep the output (a proxy for new-lead volume, see its docstring). Decide go/no-go.
+3. Window, producers first: pause beat (scheduled runs AND late delivery), gate the API's job creation and every other task producer, then drain workers before stopping them. Account for Redis-ready messages, Celery active/reserved/scheduled tasks and late-ack redeliveries. The DB check must also count `pending` jobs.
+4. Set DEDUP_SCOPE_BY_RECORD_TYPE=true on API and worker; consumers stay stopped across the config change and deploy.
+5. Merge the P6 PR (deploy runs the cutover migration; it refuses while any job is pending/active).
+6. Before resuming: verify the migration committed, and that every running service is the P6 revision with the switch effective. Then resume, P6 workers only.
+Rollback before step 5: unset the switch. After step 5: downgrade only under the same fence, and only while no property holds claims of two types (checked under the migration lock).
+
+P6 must also (Codex High): remove the switch, or make every claim writer fail closed on a schema/mode mismatch (switch-off code against the scoped key fails with 42P10 on insert and can read another type's claim before that); add the helper/migration parity test for resolved_type_sql.
+- Follow-up when #701 lands: plan_cap copy-of-held SQL gets the same scope.
+
+Billing impact: going forward, a property reached under a second record type is billed once per type. Nothing already billed changes; legacy `*` claims keep their old cross-type protection. Production counts unverified (Claude cannot read prod): P5 ships the owner's read-only count query.
+
+# Completed-jobs count for the dashboard (branch feat/jobs-completed-count, 2026-11-30)
+
+The dashboard's "Scrapes completed today" counts done jobs in GET /jobs, which returns
+only the newest 100, so a busy day undercounts (the card says "newest 100 jobs only").
+Owner decision 2026-11-30: "today" is the viewer's browser day.
+
+Phase A (index, commit 1): migration 178 + model Index + env.py CONCURRENT_INDEXES + test.
+Phase B (endpoint, commit 2): route + schemas + rate-limit zone + tests + openapi.json.
+
+- [x] `GET /jobs/completed-count?start=&end=` -> `{"count": n}`: the caller's runs with
+      status "done" and start <= finished_at < end. Bounds are ISO 8601 with an offset,
+      parsed in the body (fixed 422 message, no echo, no-store; overflow -> 422), end >
+      start, span <= 26h. Batch children count one by one. user_id filter + RLS.
+      Declared before `/{job_id}`. OpenAPI publishes both as required date-times.
+- [x] Per-user `dashboard_read` zone (120/min, fails open, 1 s stall guard). The read-only
+      transaction is committed before the limiter wait, so a Redis stall holds no
+      Postgres connection; after_begin re-binds RLS for the count.
+- [x] Migration 178: CONCURRENTLY (user_id, status, finished_at), invalid-leftover rebuild
+      as in 130; model + CONCURRENT_INDEXES updated.
+- [x] Tests: tenant/status/NULL/half-open/batch-child counting, offsets (Z, -08:00, +14:00,
+      fractional), every refusal 422 + no-store + no echo, stalled limiter holds no
+      transaction (negative control fails 1 == 0 without the commit), migration
+      up/down/replay converge, seeded EXPLAIN uses the index with finished_at in the
+      Index Cond.
+- [x] Codex: consult before code; review 1 NO-GO (overflow 500, no index/limit, framework
+      422s), review 2 NO-GO (limiter wait held a transaction; OpenAPI optional params),
+      review 3 GO with no findings.
+- [ ] PR, merge, deploy (migration runs on deploy). Then the FE PR: browser sends local
+      midnight and the next one; KPI gets its own loading/error state; drop "newest 100".
+
+Review: 219 related tests run, 217 pass; the 2 failures are tests/test_rls_isolation.py
+"permission denied" on results/delivered_records, and they fail identically on a clean
+origin/main checkout (local DB grants), so they are not from this change. ruff clean,
+export_openapi --check OK. EXPLAIN on a 60k-run account: 5.3 ms before the index.
+
 # King follow-ups (branch fix/king-open-gaps, from main bab27e79) - 2026-11-30
 
 Owner: "do these 1 by 1 with codex in the loop; i dont accept any gap". Local only until the owner approves a push.
@@ -8,7 +74,7 @@ Owner decisions 2026-11-30: hold King tax leads until an owner is found, then de
 - [x] Gap 3: safe_get(deadline=) bounds the whole request (DeadlineGuard, DNS, redirect drain) (a6d57c34, Codex GO)
 - [x] Gap 4: unavailable-type scheduled run is a visible failed job + notice (3deb2d59, Codex GO)
 - [ ] Decision: King tax hold + late bill (billing change)
-- [ ] Decision: dedup_hash scoped by record type (billing signature, migration)
+- [x] Decision: dedup_hash scoped by record type: phases 1-5 in PR #703 (switch off); cutover P6 pending
 - [ ] Decision: 2Captcha kept - record in journal
 - [ ] Phase 2b: CV failed jurisdiction in batch summary (API; FE repo)
 - [ ] Playwright QA of King in the app

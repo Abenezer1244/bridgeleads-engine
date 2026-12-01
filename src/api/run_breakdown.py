@@ -52,7 +52,7 @@ from src.api.lead_actionability import (
     not_qualified_excluded_sql,
     quota_excluded_sql,
 )
-from src.api.lead_qualification import qualified_sql
+from src.api.lead_qualification import POLICY_KEY, POLICY_SNOHOMISH, qualified_sql
 from src.api.results_category import already_delivered_sql
 
 # The customer-facing order, which is also the order of the frozen columns.
@@ -85,9 +85,12 @@ def partition_case(alias: str) -> str:
         " THEN 'no_address'"
         f" WHEN {alias}.is_duplicate IS TRUE AND {alias}.duplicate_reason = 'same_run'"
         "  THEN 'same_run_merged'"
-        # A prior-run copy the hold step held because the lead it repeats is itself
-        # still held (plan_cap._HOLD_COPIES_OF_HELD_SQL): held back, not delivered.
-        f" WHEN {already_delivered_sql(alias)} AND {not_qualified_excluded_sql(alias)}"
+        # Held back, not delivered: a King tax prior-run copy the hold step held because
+        # the lead it repeats is itself still held (plan_cap._hold_copies_of_held_sql), or
+        # an unqualified snohomish_v1 copy (not shown as already delivered, shown_condition).
+        f" WHEN {already_delivered_sql(alias)} AND ({not_qualified_excluded_sql(alias)}"
+        f"  OR (COALESCE({alias}.enrichment_data->>'{POLICY_KEY}', '') = '{POLICY_SNOHOMISH}'"
+        f"      AND NOT {qualified_sql(alias)}))"
         "  THEN 'not_qualified'"
         f" WHEN {already_delivered_sql(alias)} THEN 'already_delivered'"
         f" WHEN {alias}.is_duplicate = false AND ({not_qualified_excluded_sql(alias)}"
@@ -338,7 +341,7 @@ _LOG_PHRASES = (
     ("already_delivered", "already delivered"),
     ("same_run_merged", "combined in this run"),
     ("no_address", "without an address"),
-    ("not_qualified", "held back without a confirmed owner"),
+    ("not_qualified", "held back by the lead check"),
     ("over_quota", "over your plan limit"),
     ("dropped_before_save", "not saved"),
 )

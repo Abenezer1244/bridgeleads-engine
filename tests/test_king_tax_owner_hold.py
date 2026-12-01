@@ -291,3 +291,23 @@ async def test_a_copy_of_an_unnamed_lead_in_a_running_run_is_held_too(db, busine
     copy = await _copy_of(db, business_user, second, not_yet_held)
     _hold(second, business_user)
     assert (await _ed(db, copy))[DELIVERY_EXCLUDED_KEY] == NOT_QUALIFIED
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_holder_never_fails_the_hold_step(db, business_user):
+    # An older holder row whose document jsonb rejects (a \u0000 escape) cannot be read: the
+    # copy reads as not held, as copies always did, and the run's hold step does not raise.
+    from sqlalchemy import text
+
+    cfg = await _config(db, business_user)
+    first = await _job(db, business_user, cfg)
+    holder = await _add(db, business_user, first)
+    _hold(first, business_user)
+    await db.execute(text("UPDATE results SET enrichment_data = CAST(:d AS json) WHERE id = :i"),
+                     {"d": '{"bad": "a\\u0000b", "delivery_excluded_reason": "not_qualified"}',
+                      "i": holder})
+    await db.commit()
+    second = await _job(db, business_user, cfg)
+    copy = await _copy_of(db, business_user, second, holder)
+    _hold(second, business_user)
+    assert DELIVERY_EXCLUDED_KEY not in await _ed(db, copy)
