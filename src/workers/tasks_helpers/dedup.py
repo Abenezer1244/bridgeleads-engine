@@ -1111,7 +1111,7 @@ def _transfer_one_claim(db, job_id, uid, user_id, dedup_hash, members, record_ty
         or not any(str(r.id) == str(claim.first_result_id) for r in old_rows)
         or legacy_strong_signature(claim.parcel_id, claim.property_address) != dedup_hash
         # A legacy claim ('*') blocks every type and is never handed to one (Codex).
-        or (claim_scope.scoped() and claim.record_type == claim_scope.LEGACY_SCOPE)
+        or claim.record_type == claim_scope.LEGACY_SCOPE
     ):
         db.rollback()
         return False
@@ -1211,7 +1211,7 @@ def _take_unheld_claim(db, job_id, uid, user_id, dedup_hash, members, record_typ
             "       CAST(:eid AS uuid), CAST(:jid AS uuid), CAST(:parcel AS varchar), "
             f"      CAST(:address AS varchar), clock_timestamp(), {claim_scope.run_type_sql('CAST(:jid AS uuid)')} "
             f"WHERE {claim_scope.no_legacy_claim_sql('CAST(:uid AS uuid)', 'CAST(:hash AS varchar)')} "
-            f"ON CONFLICT {claim_scope.conflict_target()} DO NOTHING RETURNING id"
+            f"ON CONFLICT {claim_scope.CONFLICT_TARGET} DO NOTHING RETURNING id"
         ),
         {"cid": str(uuid.uuid4()), "uid": uid, "hash": dedup_hash,
          "eid": str(elected.get("id")), "jid": job_id,

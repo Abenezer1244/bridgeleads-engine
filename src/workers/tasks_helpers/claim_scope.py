@@ -11,17 +11,8 @@ before the cutover cannot run against this schema (its claim insert fails with 4
 """
 
 LEGACY_SCOPE = "*"
-
-
-def scoped() -> bool:
-    """Always True since the cutover (migration 180). Kept until its callers' dead
-    switch-off branches are removed (follow-up)."""
-    return True
-
-
-def conflict_target() -> str:
-    """The ON CONFLICT arbiter of a claim insert."""
-    return "(user_id, dedup_hash, record_type)" if scoped() else "(user_id, dedup_hash)"
+# The ON CONFLICT arbiter of every claim insert (migration 180's unique key).
+CONFLICT_TARGET = "(user_id, dedup_hash, record_type)"
 
 
 def run_type_sql(job_expr: str) -> str:
@@ -33,8 +24,6 @@ def run_type_sql(job_expr: str) -> str:
 
 def applies_sql(alias: str, rt_expr: str = ":rt") -> str:
     """True for a claim row ``alias`` that blocks a lead of type ``rt_expr`` (SQL)."""
-    if not scoped():
-        return "TRUE"
     return f"{alias}.record_type IN ({rt_expr}, '{LEGACY_SCOPE}')"
 
 
@@ -42,8 +31,6 @@ def same_type_sql(alias: str, rt_expr: str = ":rt") -> str:
     """True for a claim of exactly type ``rt_expr``: a DONOR of property data. A legacy
     '*' claim blocks every type but cannot prove which type its row was, so it never
     donates an amount or an address across types (Codex)."""
-    if not scoped():
-        return "TRUE"
     return f"{alias}.record_type = {rt_expr}"
 
 
@@ -53,8 +40,6 @@ def no_legacy_claim_sql(user_expr: str, hash_expr: str) -> str:
     The composite unique key cannot see a '*' claim, so without this a typed claim could
     sit beside it. Race-free: no '*' claim is written after the cutover, so one can only
     disappear (released), never appear, between this check and the insert."""
-    if not scoped():
-        return "TRUE"
     return (f"NOT EXISTS (SELECT 1 FROM delivered_records lg WHERE lg.user_id = {user_expr} "  # noqa: S608 - callers pass SQL expressions, never values
             f"AND lg.dedup_hash = {hash_expr} AND lg.record_type = '{LEGACY_SCOPE}')")
 
@@ -96,7 +81,7 @@ def insert_claims(db, *, job_id: str, user_id: str, record_type: str, rows) -> s
                        v.parcel_id, v.property_address, NOW(), CAST(:rt AS varchar)
                 FROM (VALUES {values_sql}) AS v(id, dedup_hash, rid, parcel_id, property_address)
                 WHERE {no_legacy_claim_sql('CAST(:uid AS uuid)', 'v.dedup_hash')}
-                ON CONFLICT {conflict_target()} DO NOTHING
+                ON CONFLICT {CONFLICT_TARGET} DO NOTHING
                 RETURNING dedup_hash
             """),  # noqa: S608 - splices only this module's constants; values are bound
             params,

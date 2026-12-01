@@ -19,10 +19,9 @@ from sqlalchemy import text  # noqa: E402
 from src.db.session import system_sync_session  # noqa: E402
 from src.workers.tasks_helpers import claim_scope  # noqa: E402
 
-# Scoped by record type (claim_scope), a property can hold one claim per type, so a
-# group is (user, property, run type). Switch off, the scope is one constant and the
-# grouping is exactly (user, property) as before.
-_SCOPE = claim_scope.run_type_sql("r.job_id") if claim_scope.scoped() else "''"
+# A property holds one claim per record type (migration 180, claim_scope), so a group is
+# (user, property, run type).
+_SCOPE = claim_scope.run_type_sql("r.job_id")
 
 
 QUERIES = [

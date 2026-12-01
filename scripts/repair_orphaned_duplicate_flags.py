@@ -53,10 +53,9 @@ from src.api.lead_actionability import actionable_sql  # noqa: E402
 from src.db.session import system_sync_session  # noqa: E402
 from src.workers.tasks_helpers import claim_scope  # noqa: E402
 
-# Scoped by record type (claim_scope), a property can hold one claim per type, so a
-# group is (user, property, run type). Switch off, the scope is one constant and the
-# grouping is exactly (user, property) as before.
-_SCOPE = claim_scope.run_type_sql("r.job_id") if claim_scope.scoped() else "''"
+# A property holds one claim per record type (migration 180, claim_scope), so a group is
+# (user, property, run type).
+_SCOPE = claim_scope.run_type_sql("r.job_id")
 
 # Rows asserting a delivery with no claim behind them, ranked so that the
 # earliest DONE job wins the delivery. Restricted to DONE jobs on purpose: a
@@ -140,7 +139,7 @@ SELECT gen_random_uuid(), user_id, dedup_hash, id, job_id,
        {claim_scope.run_type_sql("ranked.job_id")}
 FROM ranked WHERE rn = 1 AND claimable
   AND {claim_scope.no_legacy_claim_sql("ranked.user_id", "ranked.dedup_hash")}
-ON CONFLICT {claim_scope.conflict_target()} DO NOTHING
+ON CONFLICT {claim_scope.CONFLICT_TARGET} DO NOTHING
 RETURNING first_result_id
 """  # noqa: S608 -- splices only claim_scope's code-literal SQL
 

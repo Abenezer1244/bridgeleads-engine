@@ -102,11 +102,11 @@ def main() -> None:
             return
 
         # Guard: would releasing a claim un-protect a lead an EARLIER job really
-        # delivered? (user_id, dedup_hash) is unique, so this job holding the claim
+        # delivered? (user_id, dedup_hash, record_type) is unique, so this job holding the claim
         # means it won it — but if an earlier delivered row shares the hash, the
         # claim is doing real work and must be repointed, not dropped.
-        # Scoped by record type, only a claim that applies to the row's own type
-        # protects it (claim_scope); switch off, any claim does, as always.
+        # Only a claim that applies to the row's own type protects it (its type, or a
+        # legacy '*' claim; claim_scope).
         overlap = db.execute(
             text(f"""
               SELECT count(DISTINCT r.dedup_hash)

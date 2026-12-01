@@ -1464,8 +1464,8 @@ def run_scrape_job(self, job_id: str) -> None:
             _logger.info("Job %s: dedup step 2 — INSERT delivered_records", job_id)
             # Step 2: single batched upsert into delivered_records.
             # ON CONFLICT DO NOTHING is the atomic "claim first delivery"
-            # primitive — the claim's unique key (claim_scope.conflict_target)
-            # guarantees exactly one winner per lead per user.
+            # primitive — the claim's unique key (claim_scope.CONFLICT_TARGET)
+            # guarantees exactly one winner per lead, type and user.
             # RETURNING tells us which hashes were actually inserted
             # (the "first delivery" ones) so we can derive duplicates
             # via set difference.
