@@ -668,6 +668,27 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     lease owner commits the status + triggers delivery — a stale worker's write
     no-ops (Codex P2). The R2 overwrite is idempotent (same key, deterministic
     content), so a double upload is harmless."""
+    timed_out: set[str] = set()
+    if forced:
+        # Terminalize still-active children (Codex P2): force-finalize only RECORDS
+        # them as timed out, but the underlying jobs row stays pending/scraping. A
+        # lost child .delay() would leave a permanent active job, and a delayed
+        # broker message could claim + scrape + bill it AFTER the batch is terminal.
+        # Cancel them in this same txn so run_scrape_job's boot check / atomic claim
+        # short-circuits any late delivery (idempotent: only non-terminal rows flip).
+        # BEFORE the status read: a child that finished meanwhile is not cancelled
+        # (its row lock is waited on) and reads 'done', so the summary agrees with
+        # the CSV; only the rows cancelled here read 'timed out'.
+        timed_out = {str(r[0]) for r in db.execute(
+            update(Job)
+            .where(
+                Job.id.in_(run.child_job_ids or []),
+                Job.user_id == run.user_id,
+                Job.status.not_in(("done", "failed", "cancelled")),
+            )
+            .values(status="cancelled", finished_at=datetime.now(UTC))
+            .returning(Job.id)
+        )}
     # Per-child status -> failed_children summary.
     child_rows = db.execute(
         text(_FAILED_CHILDREN_SQL),
@@ -682,7 +703,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
                 "job_id": row.job_id,
                 "county": row.county,
                 "record_type": row.record_type,
-                "reason": row.status if row.status in ("failed", "cancelled") else "timed out",
+                "reason": "timed out" if str(row.job_id) in timed_out else row.status,
             }
             for row in child_rows
             if row.status != "done"
@@ -692,21 +713,6 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
             for jid in (run.child_job_ids or [])
             if jid not in present
         ]
-        # Terminalize still-active children (Codex P2): force-finalize only RECORDS
-        # them as timed out, but the underlying jobs row stays pending/scraping. A
-        # lost child .delay() would leave a permanent active job, and a delayed
-        # broker message could claim + scrape + bill it AFTER the batch is terminal.
-        # Cancel them in this same txn so run_scrape_job's boot check / atomic claim
-        # short-circuits any late delivery (idempotent: only non-terminal rows flip).
-        db.execute(
-            update(Job)
-            .where(
-                Job.id.in_(run.child_job_ids or []),
-                Job.user_id == run.user_id,
-                Job.status.not_in(("done", "failed", "cancelled")),
-            )
-            .values(status="cancelled", finished_at=datetime.now(UTC))
-        )
     else:
         failed = [
             {"job_id": row.job_id, "county": row.county, "record_type": row.record_type, "reason": row.status}

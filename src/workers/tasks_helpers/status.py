@@ -774,6 +774,19 @@ def claim_job_for_attempt(db, job_id: str):
     return token.started_at if token is not None else None
 
 
+# A retry delivered up to this early still claims (worker/DB clock skew on the ETA).
+RETRY_CLAIM_GRACE_S = 30
+
+
+def retry_not_due(db, job_id: str) -> bool:
+    """After a missed claim: is the job a pending retry whose wait is not over?
+    Read from the row now, by the database clock and the claim's own grace."""
+    return bool(db.execute(text(
+        "SELECT 1 FROM jobs WHERE id = :j AND status = 'pending' "
+        "AND next_retry_at > now() + make_interval(secs => :g)"),
+        {"j": str(job_id), "g": RETRY_CLAIM_GRACE_S}).first())
+
+
 def claim_attempt(db, job_id: str) -> AttemptToken | None:
     """The claim above, returning the whole attempt token (see AttemptToken).
 
@@ -783,13 +796,21 @@ def claim_attempt(db, job_id: str) -> AttemptToken | None:
     claim_job_for_attempt for why). run_scrape_job uses this;
     ``claim_job_for_attempt`` stays for older callers.
     """
-    from sqlalchemy import func, update
+    from sqlalchemy import func, or_, text, update
 
     from src.db.models import Job
 
     won = db.execute(
         update(Job)
-        .where(Job.id == job_id, Job.status == "pending")
+        .where(
+            Job.id == job_id, Job.status == "pending",
+            # A backed-off retry may not START before its wait is over: a duplicate or
+            # early Celery delivery is a no-op, the countdown delivery claims on time,
+            # and the stranded-retry watchdog re-enqueues it if that message is lost.
+            # The grace absorbs worker-vs-DB clock skew on the countdown's ETA.
+            or_(Job.next_retry_at.is_(None),
+                Job.next_retry_at <= func.now() + text(f"interval '{RETRY_CLAIM_GRACE_S} seconds'")),
+        )
         .values(
             status="queued",
             started_at=func.now(),

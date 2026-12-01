@@ -14,8 +14,44 @@ _logger = setup_logger("worker.scheduler")
 
 # Track A durability tunables.
 BATCH_LEASE_MINUTES = 30              # finalize claim lease TTL (> worst-case CSV+R2 build)
-BATCH_FORCE_MINUTES = 90             # force-finalize a run stuck 'running' past this age
+BATCH_FORCE_MINUTES = 90             # force-finalize a run whose unfinished children are all missing
+# Force-finalize a run 'running' past this age whatever its children are doing. A
+# child is never cut off while it can still finish: four attempts (initial + three
+# watchdog re-queues) of a 65-min Celery limit, three 15-min stale-heartbeat waits and
+# the 5+20 min transient backoffs come to ~330 min; the rest is queue and sweep slack.
+BATCH_HARD_FORCE_MINUTES = 360
 BATCH_PENDING_REDISPATCH_MINUTES = 3  # re-dispatch a 'pending' run not materialized in time
+
+
+def _force_due(db, run, now: datetime) -> bool:
+    """Is this 'running' run past its force-finalize deadline?
+
+    Past BATCH_HARD_FORCE_MINUTES: always. Past BATCH_FORCE_MINUTES: only when no
+    unfinished child exists for this tenant (they are all missing), since an existing
+    child is either running, waiting out a retry, or about to be re-queued by the
+    watchdog, and cancelling it at 90 min cut off a retry that would have finished.
+    Measured from running_at (created_at for rows that predate it)."""
+    from sqlalchemy import func, select
+
+    from src.db.models import Job
+
+    since = run.running_at or run.created_at
+    if since is None:
+        return False
+    if since < now - timedelta(minutes=BATCH_HARD_FORCE_MINUTES):
+        return True
+    if since >= now - timedelta(minutes=BATCH_FORCE_MINUTES):
+        return False
+    ids = list({str(x) for x in (run.child_job_ids or [])})
+    if not ids:
+        return True
+    unfinished = db.execute(
+        select(func.count()).select_from(Job).where(
+            Job.id.in_(ids), Job.user_id == run.user_id,
+            Job.status.not_in(("done", "failed", "cancelled")),
+        )
+    ).scalar_one()
+    return unfinished == 0
 
 
 def _batch_completion_sweep_impl() -> None:
@@ -41,7 +77,6 @@ def _batch_completion_sweep_impl() -> None:
     _BATCH = 20
     now = datetime.now(UTC)
     lease_cutoff = now - timedelta(minutes=BATCH_LEASE_MINUTES)
-    force_cutoff = now - timedelta(minutes=BATCH_FORCE_MINUTES)
     _terminal = ("done", "failed", "cancelled")
 
     with system_sync_session() as db:
@@ -66,13 +101,9 @@ def _batch_completion_sweep_impl() -> None:
                 break
             distinct_ids = list({str(x) for x in (run.child_job_ids or [])})
             run_id, run_user = run.id, run.user_id
-            # Measure stuck-time from when the run STARTED running, not when it was
-            # created (Codex P1): a batch that sat 'pending' a long time then just
-            # started must not be force-failed while its children are legitimately
-            # active. running_at is NULL only for runs materialized before this
-            # column existed -> fall back to created_at for those.
-            stuck_since = run.running_at or run.created_at
-            forced = stuck_since is not None and stuck_since < force_cutoff
+            # Stuck-time runs from running_at, not created_at (Codex P1): a batch
+            # that sat 'pending' then just started is not force-failed.
+            forced = _force_due(db, run, now)
 
             # Require EVERY child to exist for this tenant AND be terminal — not
             # merely "none active" (Codex P2): a missing / cross-tenant / deleted /
@@ -162,6 +193,7 @@ def _batch_recovery_sweep_impl() -> None:
     now = datetime.now(UTC)
     pending_cutoff = now - timedelta(minutes=BATCH_PENDING_REDISPATCH_MINUTES)
     force_cutoff = now - timedelta(minutes=BATCH_FORCE_MINUTES)
+    hard_cutoff = now - timedelta(minutes=BATCH_HARD_FORCE_MINUTES)
 
     redispatch_run_ids: list[str] = []
     reenqueue_job_ids: list[str] = []
@@ -201,10 +233,11 @@ def _batch_recovery_sweep_impl() -> None:
         # is what makes this correct under 2B plural runs (Codex P2) — a stale
         # pending job from an old terminal run of the same batch must NOT be
         # re-enqueued against the current run. Re-enqueue every sweep (the atomic
-        # claim dedupes if one is actually in flight); the 90min force-finalize is
-        # the terminal backstop. Skip force-eligible runs: their children are about
-        # to be cancelled, so re-enqueueing would let them scrape after
-        # terminalization (wasted work, excluded results).
+        # claim dedupes if one is actually in flight); the hard force-finalize is
+        # the terminal backstop. Skip runs past it: their children are about to be
+        # cancelled, so re-enqueueing would let them scrape after terminalization
+        # (wasted work, excluded results). A pending child keeps a run below the
+        # hard cap from being forced (_force_due), so those are re-enqueued.
         from sqlalchemy import text as _sql_text
         stuck_children = db.execute(
             select(
@@ -221,6 +254,9 @@ def _batch_recovery_sweep_impl() -> None:
                 # budget faster than intended (Codex).
                 or_(Job.next_retry_at.is_(None), Job.next_retry_at <= func.now()),
                 BatchRun.status == "running",
+                # Runs past the hard cap are filtered BEFORE the LIMIT so their
+                # children cannot fill the page (Codex).
+                func.coalesce(BatchRun.running_at, BatchRun.created_at) >= hard_cutoff,
                 # Membership in SQL (Codex P2): the LIMIT below must page over
                 # rows that ALREADY satisfy membership — stale pending jobs from
                 # older terminal runs of the same batch would otherwise fill the
@@ -236,7 +272,7 @@ def _batch_recovery_sweep_impl() -> None:
             if str(job_id) not in (child_job_ids or []):
                 continue  # job belongs to a different (older) run of this batch
             stuck_since = running_at or created_at
-            if stuck_since is not None and stuck_since < force_cutoff:
+            if stuck_since is not None and stuck_since < hard_cutoff:
                 continue  # force-finalize will cancel this child — don't re-enqueue
             reenqueue_job_ids.append(str(job_id))
             bumped_run_ids.add(run_id)

@@ -101,6 +101,7 @@ from src.workers.tasks_helpers.status import (
     attempt_state,
     claim_attempt,
     finalize_exit,
+    retry_not_due,
     transient_retry_notice,
 )
 
@@ -621,6 +622,11 @@ def run_scrape_job(self, job_id: str) -> None:
         # helper for why the CAS lives there rather than inline here.
         attempt_token = claim_attempt(db, job_id)
         if attempt_token is None:
+            if retry_not_due(db, job_id):
+                _logger.info(
+                    "Job %s retry not yet due — early delivery ignored; its countdown "
+                    "delivery (or the stranded-retry watchdog) starts it", job_id)
+                return
             _logger.info(
                 "Job %s not claimable (already in flight / not pending) — "
                 "skipping to avoid double-scrape",

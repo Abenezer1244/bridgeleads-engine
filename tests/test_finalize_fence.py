@@ -203,6 +203,9 @@ def test_every_re_pend_increments_retry_count_so_tokens_never_repeat(run):
     with SyncSessionLocal() as s:
         job = s.get(Job, run["job_id"])
         assert _retry_scrape_job(s, job, run["job_id"], b, max_retries=3, backoffs=(1,)) is not None
+        # The backoff (plus up to 60s jitter) must be over before the retry can claim.
+        s.execute(text("UPDATE jobs SET next_retry_at = now() WHERE id = :j"), {"j": run["job_id"]})
+        s.commit()
         c = claim_attempt(s, run["job_id"])
     assert len({a.retry_count, b.retry_count, c.retry_count}) == 3
 
