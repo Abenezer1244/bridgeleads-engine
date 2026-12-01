@@ -37,11 +37,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sqlalchemy import text  # noqa: E402
 
 from src.db.session import system_sync_session  # noqa: E402
+from src.workers.tasks_helpers import claim_scope  # noqa: E402
 
 # One statement, so the read and the write cannot disagree. Every guard is a
 # JOIN predicate rather than a post-filter, so a row either gets a provenance
 # that satisfies all of them or keeps NULL.
-BACKFILL = """
+BACKFILL = f"""
 UPDATE results r
 SET duplicate_reason = 'prior_run',
     duplicate_source_job_id = dr.first_job_id,
@@ -51,6 +52,7 @@ JOIN jobs own      ON own.id = src.job_id
 JOIN delivered_records dr
                    ON dr.user_id = src.user_id
                   AND dr.dedup_hash = src.dedup_hash
+                  AND {claim_scope.applies_sql('dr', claim_scope.run_type_sql('src.job_id'))}
 JOIN jobs source   ON source.id = dr.first_job_id
                   AND source.user_id = src.user_id
                   AND source.status = 'done'
@@ -62,15 +64,16 @@ WHERE r.id = src.id
   AND src.is_duplicate IS TRUE
   AND src.dedup_hash IS NOT NULL
   AND src.duplicate_reason IS NULL
-"""
+"""  # noqa: S608 -- splices only claim_scope's code-literal SQL
 
-PREVIEW = """
+PREVIEW = f"""
 SELECT count(*) n, count(DISTINCT src.job_id) jobs, count(DISTINCT src.user_id) users
 FROM results src
 JOIN jobs own      ON own.id = src.job_id
 JOIN delivered_records dr
                    ON dr.user_id = src.user_id
                   AND dr.dedup_hash = src.dedup_hash
+                  AND {claim_scope.applies_sql('dr', claim_scope.run_type_sql('src.job_id'))}
 JOIN jobs source   ON source.id = dr.first_job_id
                   AND source.user_id = src.user_id
                   AND source.status = 'done'
@@ -81,7 +84,7 @@ JOIN jobs source   ON source.id = dr.first_job_id
 WHERE src.is_duplicate IS TRUE
   AND src.dedup_hash IS NOT NULL
   AND src.duplicate_reason IS NULL
-"""
+"""  # noqa: S608 -- splices only claim_scope's code-literal SQL
 
 REMAINING = """
 SELECT count(*) FROM results

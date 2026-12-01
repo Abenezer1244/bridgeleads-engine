@@ -266,7 +266,7 @@ PARCEL = "1234567890"
 FULL = legacy_strong_signature(PARCEL, ADDR)
 
 
-def _lead(uid, record_type, *, duplicate=False, amount=None, traced_subject=None):
+def _lead(uid, record_type, *, duplicate=False, amount=None, traced_subject=None, claim=True):
     """A run of ``record_type`` with one lead on FULL, its claim when it is not a
     duplicate, and (traced_subject) a settled trace bought for that subject."""
     job, _ = _run(uid, record_type)
@@ -285,7 +285,7 @@ def _lead(uid, record_type, *, duplicate=False, amount=None, traced_subject=None
                "amt": amount, "st": "hit" if traced_subject else "not_attempted",
                "at": datetime.now(UTC) if traced_subject else None,
                "subj": traced_subject, "phone": "2065550100" if traced_subject else None})
-        if not duplicate:
+        if not duplicate and claim:
             db.execute(text(
                 "INSERT INTO delivered_records (id, user_id, dedup_hash, first_result_id, "
                 "first_job_id, parcel_id, property_address, record_type) VALUES (:i, "
@@ -429,5 +429,156 @@ def test_switch_off_a_new_lead_is_never_settled(account, monkeypatch):
     try:
         _unanswered_lookup(account, "probate", keep_claim=False)
         assert _settle_new_tax_lead(account) == (1, 0, "not_attempted"), "unchanged today"
+    finally:
+        _cleanup_full()
+
+
+# ── Phase 4: operator scripts ────────────────────────────────────────────────
+
+def _script(name):
+    """Load an operator script fresh, so it reads the switch as it is now."""
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_p4_{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _orphaned_tax_copy(uid):
+    """A delivered probate lead, and a finished tax run whose copy of the same property
+    is flagged prior_run with no tax claim behind it."""
+    probate_job, _ = _lead(uid, "probate")
+    tax_job, tax_rid = _lead(uid, "tax_delinquent", duplicate=True)
+    with system_sync_session() as db:
+        db.execute(text("UPDATE jobs SET status = 'done' WHERE id IN (CAST(:a AS uuid), "
+                        "CAST(:b AS uuid))"), {"a": probate_job, "b": tax_job})
+        db.commit()
+    return tax_job, tax_rid
+
+
+def _repair(uid, tax_job):
+    mod = _script("repair_orphaned_duplicate_flags")
+    p = {"uid": uid, "jid": tax_job}
+    with system_sync_session() as db:
+        winners = db.execute(text(mod._Q_SUMMARY), p).one().winners
+        claimed = [str(x) for x in db.execute(text(mod._Q_CLAIM), p).scalars()]
+        db.commit()
+    return winners, claimed
+
+
+def test_switch_off_the_repair_sees_no_orphan_behind_another_types_claim(account, monkeypatch):
+    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
+    try:
+        tax_job, _ = _orphaned_tax_copy(account)
+        assert _repair(account, tax_job) == (0, [])
+    finally:
+        _cleanup_full()
+
+
+def test_switch_on_the_repair_restores_a_tax_copy_no_tax_claim_backs(account, scoped_schema):
+    try:
+        tax_job, tax_rid = _orphaned_tax_copy(account)
+        assert _repair(account, tax_job) == (1, [tax_rid])
+        assert _claims(account) == ["probate", "tax_delinquent"]
+        assert _repair(account, tax_job) == (0, []), "claimed once"
+    finally:
+        _cleanup_full()
+
+
+def _run_every_operator_statement():
+    """Every read-only diagnostic plus the provenance backfill write, rolled back."""
+    with system_sync_session() as db:
+        for _, sql in _script("diag_verify_repair_invariants").CHECKS:
+            db.execute(text(sql)).all()
+        for _, sql in _script("diag_same_run_anchor_drift").QUERIES:
+            db.execute(text(sql)).all()
+        backfill = _script("backfill_duplicate_provenance")
+        db.execute(text(backfill.PREVIEW)).one()
+        db.execute(text(backfill.BACKFILL))
+        db.rollback()
+
+
+def test_switch_off_every_operator_statement_runs(account, monkeypatch):
+    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
+    _run_every_operator_statement()
+
+
+def test_switch_on_every_operator_statement_runs(account, scoped_schema):
+    """Built at import, so the scoped SQL is checked separately."""
+    _run_every_operator_statement()
+
+
+def test_switch_on_the_repair_stamps_only_copies_of_its_own_type(account, scoped_schema):
+    try:
+        tax_job, tax_rid = _orphaned_tax_copy(account)
+        later_job, later_rid = _lead(account, "tax_delinquent", duplicate=True)
+        probate_copy_job, probate_copy = _lead(account, "probate", duplicate=True)
+        with system_sync_session() as db:
+            db.execute(text("UPDATE jobs SET status = 'done' WHERE id IN (CAST(:a AS uuid), "
+                            "CAST(:b AS uuid))"), {"a": later_job, "b": probate_copy_job})
+            db.commit()
+        mod = _script("repair_orphaned_duplicate_flags")
+        with system_sync_session() as db:
+            won = [str(x) for x in db.execute(text(mod._Q_CLAIM),
+                                             {"uid": account, "jid": tax_job}).scalars()]
+            db.execute(text(mod._Q_PROMOTE), {"ids": won})
+            db.execute(text(mod._Q_STAMP), {"ids": won})
+            db.commit()
+            src = dict(db.execute(text(
+                "SELECT id::text, duplicate_source_job_id::text FROM results "
+                "WHERE id IN (CAST(:a AS uuid), CAST(:b AS uuid))"),
+                {"a": later_rid, "b": probate_copy}).all())
+        assert won == [tax_rid]
+        assert src[later_rid] == tax_job, "a later tax copy points at the tax claim"
+        assert src[probate_copy] is None, "a probate copy is not the tax claim's copy"
+    finally:
+        _cleanup_full()
+
+
+def _release_dry_run(uid, delivered_type, tmp_path, monkeypatch):
+    """A failed tax run holding a claim on FULL, and a finished run of ``delivered_type``
+    that delivered the same property. Returns the release script's refusal, or None."""
+    import sys
+
+    holder, _ = _lead(uid, "tax_delinquent")
+    other, _ = _lead(uid, delivered_type, claim=False)
+    with system_sync_session() as db:
+        db.execute(text("UPDATE jobs SET status = 'failed' WHERE id = CAST(:j AS uuid)"), {"j": holder})
+        db.execute(text("UPDATE jobs SET status = 'done' WHERE id = CAST(:j AS uuid)"), {"j": other})
+        db.commit()
+    mod = _script("release_stranded_dedup_claims")
+    monkeypatch.setattr(sys, "argv", ["release", "--job", holder, "--backup-dir", str(tmp_path)])
+    try:
+        mod.main()
+    except SystemExit as refused:
+        return str(refused)
+    return None
+
+
+def test_switch_on_release_is_free_when_only_another_type_delivered(
+        account, scoped_schema, tmp_path, monkeypatch):
+    try:
+        assert _release_dry_run(account, "probate", tmp_path, monkeypatch) is None
+        [backup] = list(tmp_path.glob("stranded_claims_*.jsonl"))
+        assert '"record_type": "tax_delinquent"' in backup.read_text(encoding="utf-8")
+    finally:
+        _cleanup_full()
+
+
+def test_switch_on_release_refuses_when_the_same_type_delivered(
+        account, scoped_schema, tmp_path, monkeypatch):
+    try:
+        assert "refusing" in (_release_dry_run(account, "tax_delinquent", tmp_path, monkeypatch) or "")
+    finally:
+        _cleanup_full()
+
+
+def test_switch_off_release_refuses_when_any_type_delivered(account, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "DEDUP_SCOPE_BY_RECORD_TYPE", False)
+    try:
+        assert "refusing" in (_release_dry_run(account, "probate", tmp_path, monkeypatch) or "")
     finally:
         _cleanup_full()

@@ -42,6 +42,7 @@ from sqlalchemy import text  # noqa: E402
 
 from src.api.lead_actionability import not_privacy_suppressed_sql  # noqa: E402
 from src.db.session import system_sync_session  # noqa: E402
+from src.workers.tasks_helpers import claim_scope  # noqa: E402
 
 _TERMINAL = ("failed", "cancelled")
 
@@ -57,7 +58,7 @@ _Q_CLAIMS = f"""
     SELECT dr.id::text id, dr.dedup_hash, dr.first_result_id::text rid,
            CASE WHEN {_NOT_WITHHELD} THEN dr.parcel_id END parcel_id,
            CASE WHEN {_NOT_WITHHELD} THEN dr.property_address END property_address,
-           dr.first_delivered_at, NOT ({_NOT_WITHHELD}) AS withheld
+           dr.first_delivered_at, dr.record_type, NOT ({_NOT_WITHHELD}) AS withheld
       FROM delivered_records dr
       LEFT JOIN results r ON r.id = dr.first_result_id
      WHERE dr.first_job_id = :j AND dr.user_id = CAST(:u AS uuid)
@@ -104,16 +105,19 @@ def main() -> None:
         # delivered? (user_id, dedup_hash) is unique, so this job holding the claim
         # means it won it — but if an earlier delivered row shares the hash, the
         # claim is doing real work and must be repointed, not dropped.
+        # Scoped by record type, only a claim that applies to the row's own type
+        # protects it (claim_scope); switch off, any claim does, as always.
         overlap = db.execute(
-            text("""
+            text(f"""
               SELECT count(DISTINCT r.dedup_hash)
               FROM results r JOIN jobs j2 ON j2.id = r.job_id
               JOIN delivered_records dr ON dr.dedup_hash = r.dedup_hash
                                        AND dr.user_id = r.user_id
+                                       AND {claim_scope.applies_sql('dr', claim_scope.run_type_sql('r.job_id'))}
               WHERE dr.first_job_id = :j AND dr.user_id = CAST(:u AS uuid)
                 AND r.job_id <> :j AND r.is_duplicate = false
                 AND j2.status = 'done'
-            """),
+            """),  # noqa: S608 -- splices only claim_scope's code-literal SQL
             {"j": job.id, "u": job.uid},
         ).scalar()
         print(f"claims also backing an earlier DELIVERED result: {overlap}")
@@ -132,6 +136,8 @@ def main() -> None:
                     "first_job_id": job.id, "user_id": job.uid,
                     "parcel_id": r.parcel_id, "property_address": r.property_address,
                     "first_delivered_at": str(r.first_delivered_at),
+                    # The claim's scope (claim_scope), so a restore rebuilds its exact key.
+                    "record_type": r.record_type,
                 }) + "\n")
         print(f"backup written: {backup} ({len(rows)} rows)")
 
@@ -166,15 +172,16 @@ def main() -> None:
         # owns the lead, so it stays a separate deliberate command rather than a
         # side effect of releasing.
         orphaned = db.execute(
-            text("""
+            text(f"""
                 SELECT count(*) FROM results r
                 WHERE r.user_id = CAST(:u AS uuid)
                   AND r.is_duplicate IS TRUE
                   AND r.dedup_hash IS NOT NULL
                   AND NOT EXISTS (
                       SELECT 1 FROM delivered_records dr
-                      WHERE dr.user_id = r.user_id AND dr.dedup_hash = r.dedup_hash)
-            """),
+                      WHERE dr.user_id = r.user_id AND dr.dedup_hash = r.dedup_hash
+                        AND {claim_scope.applies_sql('dr', claim_scope.run_type_sql('r.job_id'))})
+            """),  # noqa: S608 -- splices only claim_scope's code-literal SQL
             {"u": job.uid},
         ).scalar()
         if orphaned:
