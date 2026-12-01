@@ -143,11 +143,23 @@ _HELD = f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH}) AND {_NOT_LATE
 # (Codex 2d). A WHERE clause can evaluate its json reads on rows the id filter would
 # drop (a sequential scan), so every WHERE read is guarded, not only the scans.
 # pg_input_is_valid: Postgres 16+ (production runs 17).
+#
+# That parse costs a full read of every scanned document (about 1.6 s on 272k rows in
+# production). Every guarded predicate needs one top-level key to be present (the hold
+# mark, or the late_delivery proof), so a plain text match on the stored json rules out
+# the rows without it first: no parse, and it cannot raise. CASE keeps that order. A key
+# can also be spelled with \u escapes, which json reads decode, so a document with any \u
+# escape is never ruled out here; it goes on to the parse (Codex). strpos, not LIKE: LIKE
+# reads a backslash as its own escape.
+_HOLD_MARK = DELIVERY_EXCLUDED_KEY
 
 
-def _guarded(predicate: str, column: str = "r.enrichment_data") -> str:
-    """``predicate`` over ``column``, false for a document jsonb rejects."""
-    return f"(CASE WHEN pg_input_is_valid({column}::text, 'jsonb') THEN ({predicate}) ELSE false END)"
+def _guarded(predicate: str, needs: str, column: str = "r.enrichment_data") -> str:
+    """``predicate`` over ``column``, which requires top-level key ``needs``; false for a
+    document without that key (cheap text match) or one jsonb rejects."""
+    return (f"(CASE WHEN strpos({column}::text, '\"{needs}\"') = 0 "
+            f"AND strpos({column}::text, chr(92) || 'u') = 0 THEN false "
+            f"WHEN pg_input_is_valid({column}::text, 'jsonb') THEN ({predicate}) ELSE false END)")
 
 
 def _eligible(record_type: str) -> str:
@@ -155,6 +167,7 @@ def _eligible(record_type: str) -> str:
     ``record_type``. Binds _rule_params(): the three kill switches (:cv_on, :na_on,
     :sn_on) and today's tax cap year."""
     return _guarded(
+            needs=_HOLD_MARK, predicate=
             f"r.is_duplicate = false AND r.duplicate_reason IS NULL "
             f"AND json_typeof(r.enrichment_data) = 'object' AND {_NOT_LATE} "
             f"AND {qualified_sql('r')} AND {not_privacy_suppressed_sql('r')} "
@@ -214,7 +227,7 @@ def _lock_claim_sql() -> str:
 _DELIVER_SQL = f"""
     UPDATE results r SET enrichment_data =
       ((r.enrichment_data::jsonb - '{DELIVERY_EXCLUDED_KEY}') || CAST(:late AS jsonb))::json
-    WHERE r.id = CAST(:rid AS uuid) AND r.user_id = CAST(:uid AS uuid) AND {_guarded(_HELD)}
+    WHERE r.id = CAST(:rid AS uuid) AND r.user_id = CAST(:uid AS uuid) AND {_guarded(_HELD, _HOLD_MARK)}
 """  # noqa: S608 -- splices only module constants; every value is bound
 
 
@@ -311,7 +324,7 @@ _PENDING_SCOPE = f"""
     FROM results r
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
-    WHERE {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'notified' = 'false'")}
+    WHERE {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'notified' = 'false'", LATE_KEY)}
       AND {not_privacy_suppressed_sql('r')}
 """  # noqa: S608 -- splices only module constants
 # Oldest pending delivery first, so a backlog drains in order and no account is skipped
@@ -342,7 +355,7 @@ _CONTACTS_PENDING_SQL = f"""
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
     WHERE r.is_duplicate = false
-      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'")}
+      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'", LATE_KEY)}
       AND {not_privacy_suppressed_sql('r')}
     GROUP BY r.job_id, r.user_id
     ORDER BY min(r.enrichment_data->'{LATE_KEY}'->>'delivered_at')
@@ -353,7 +366,7 @@ _MARK_CONTACTS_SQL = f"""
       jsonb_set(enrichment_data::jsonb, '{{{LATE_KEY},{CONTACTS_KEY}}}', to_jsonb(CAST(:state AS text)))::json
     WHERE user_id = CAST(:uid AS uuid) AND job_id = CAST(:jid AS uuid) AND id = ANY(CAST(:ids AS uuid[]))
       AND {_guarded(f"enrichment_data->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'",
-                    "enrichment_data")}
+                    LATE_KEY, "enrichment_data")}
 """  # noqa: S608 -- splices only module constants; every value is bound
 _CONTACT_JOBS = 50
 # The enqueue's own outcomes (as degradation_repair reads them): wait and try next tick,
@@ -422,7 +435,7 @@ _DIALER_PENDING_SQL = f"""
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
     WHERE r.is_duplicate = false
-      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'")}
+      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'", LATE_KEY)}
     ORDER BY r.enrichment_data->'{LATE_KEY}'->>'delivered_at', r.id
     LIMIT :limit
 """  # noqa: S608 -- splices only module constants; every value is bound
@@ -438,7 +451,7 @@ _DIALER_LOCK_ROW_SQL = f"""
     SELECT r.enrichment_data->'{LATE_KEY}'->>'delivered_at' AS delivered_at
     FROM results r
     WHERE r.id = CAST(:rid AS uuid) AND r.user_id = CAST(:uid AS uuid) AND r.job_id = CAST(:jid AS uuid)
-      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'")}
+      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'", LATE_KEY)}
     FOR UPDATE OF r
 """  # noqa: S608 -- splices only module constants; every value is bound
 _TRACE_IN_FLIGHT_SQL = """

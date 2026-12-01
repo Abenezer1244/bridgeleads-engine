@@ -360,3 +360,45 @@ async def test_a_sql_null_document_still_transfers_as_before(db, business_user):
     await db.commit()
     assert (await db.execute(text("SELECT is_duplicate FROM results WHERE id = :i"),
                              {"i": later})).scalar() is False
+
+
+async def test_the_key_prefilter_never_drops_a_held_row_however_its_json_is_spaced(
+        db, business_user):
+    """The cheap text match ahead of the jsonb guard looks for the hold mark's quoted key.
+    json keeps the document's own whitespace, so a row stored with unusual spacing
+    (newlines, a space before the colon) must still be delivered."""
+    import json
+
+    job = await _job(db, business_user)
+    spec = _held(snoho())
+    rid = await _row(db, business_user, job, {**spec, "enrichment_data": None})
+    spaced = json.dumps(spec["enrichment_data"], indent=2, separators=(",\n", " :  "))
+    assert '"delivery_excluded_reason" :' in spaced
+    await db.execute(text("UPDATE results SET enrichment_data = CAST(:d AS json) WHERE id = :i"),
+                     {"d": spaced, "i": rid})
+    await db.commit()
+
+    assert late.deliver_completed_held_rows()["delivered"] == 1
+    assert late.LATE_KEY in await _ed(db, rid)
+
+
+async def test_a_held_row_whose_key_is_spelled_with_an_escape_is_still_delivered(
+        db, business_user):
+    """json reads decode unicode escapes in keys, so the hold mark's key spelled with its
+    first letter escaped (backslash, u0064) is still the hold mark. The cheap text match must
+    not rule such a document out (Codex)."""
+    import json
+
+    escape = chr(92) + "u0064"                       # the six characters of an escaped "d"
+    job = await _job(db, business_user)
+    spec = _held(snoho())
+    rid = await _row(db, business_user, job, {**spec, "enrichment_data": None})
+    doc = json.dumps(spec["enrichment_data"]).replace(
+        '"delivery_excluded_reason"', '"' + escape + 'elivery_excluded_reason"')
+    assert '"delivery_excluded_reason"' not in doc and escape in doc
+    await db.execute(text("UPDATE results SET enrichment_data = CAST(:d AS json) WHERE id = :i"),
+                     {"d": doc, "i": rid})
+    await db.commit()
+
+    assert late.deliver_completed_held_rows()["delivered"] == 1
+    assert late.LATE_KEY in await _ed(db, rid)

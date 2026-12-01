@@ -289,7 +289,11 @@ def _retry_sql() -> tuple[str, str]:
               f"AND {ts} ~ {iso} AND pg_input_is_valid({ts}, 'timestamptz') "
               f"THEN CAST({ts} AS timestamptz) END)")
     checked = f"(CASE WHEN {valid} THEN {parsed} END)"
-    due = (f"(CASE WHEN {valid} THEN ("
+    # The hold mark's key first, as plain text (cheap, cannot raise; see cv_late_delivery
+    # _guarded), so the jsonb parse runs only on rows that can be held.
+    due = (f"(CASE WHEN strpos({ed}::text, '\"{DELIVERY_EXCLUDED_KEY}\"') = 0 "
+           f"AND strpos({ed}::text, chr(92) || 'u') = 0 THEN false "
+           f"WHEN {valid} THEN ("
            f"{ed} ->> '{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}' "
            f"AND ({ed} -> '{LATE_KEY}') IS NULL "
            f"AND {snohomish_owner_retryable_sql('r')} "
