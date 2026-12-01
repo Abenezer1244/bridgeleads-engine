@@ -19,6 +19,64 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-11-30 — Landing (bridgeleads-web): restructure, 3D hero, trim, motion system, mobile speed, layout
+
+All frontend (bridgeleads-web). Each PR merged after CI, and its production deploy confirmed Ready and
+checked in Chromium (Playwright) on the live site; Safari/Firefox not checked.
+
+**Built / Shipped:**
+- #340 unslop polish (sentence-case labels, no headline periods, solid cards). #341 restructure into
+  hero, proof, problem, product, record types, how it works, coverage, plans, FAQ, close; verified claims
+  only (no testimonials exist, so proof = live county count, 7 types, one dated Pierce run 294/20/269/5).
+- #342 centered hero with the real Results screenshot tilted in 3D (CSS scroll timeline, md+); same PR
+  regenerated `lib/api-types.generated.ts` (backend schema had drifted; master CI was red).
+- #345 phones get the still pillar image before any WebGL probe (local mobile Lighthouse, 4 interleaved
+  runs per arm on a quiet machine: 62-65 -> 83-85).
+- #347 trim ~2,900 -> ~1,700 words (walkthrough + glossary removed); #347 also regenerated API types
+  after backend #702.
+- #348 motion system: CSS-first primitives, one IntersectionObserver, click-to-play sample run in How it
+  works; 11 of the 20 brief effects live, 9 in a dev-only `/motion-lab` (`page.dev.tsx` +
+  `pageExtensions` only under `next dev`; production 404, no lab code shipped).
+- #350 browser Sentry: lazy-import a 6-function re-export (`lib/sentry-browser-sdk.ts`, chunk 553 ->
+  234 KB) and start it after load + idle (6 s hard deadline); early errors are buffered and replayed through
+  Sentry's own GlobalHandlers wrappers saved at init. Checked against master with ingest intercepted: an
+  error at load, a primitive rejection, a stackless ErrorEvent and a later error gave the same type,
+  mechanism, handled flag, frame count and line/col.
+- #352 product visuals get their own widths (hero screen + coverage map 1520, dashboard 1440) so the page
+  is not one 1320 strip. #354 gtag.js loads at the window load event (owner accepted that visitors who
+  leave before load are not counted). #355 dev deps: minimatch (Dependabot #19) and cross-spawn
+  (critical, Windows batch injection) fixed; npm audit 11 -> 0.
+- Google PageSpeed Insights after all of it: mobile 93 (LCP 3.2 s, TBT 0, CLS 0), desktop 94;
+  Accessibility, Best Practices, SEO 100 on both.
+
+**Tried / Decided:** the GA `lazyOnload` change was dropped (Codex High: page-view loss + script on app
+routes) and later redone properly as #354 with a cancellable, route-retrying loader. A shadcn bump to fix
+minimatch was rejected (23 new transitive packages incl. systeminformation); used an override instead.
+Codex's suggestion to add a Held back record to the probate demo was declined (would be inaccurate).
+
+**Failed / Blocked:** local Lighthouse on this machine is unreliable (OneDrive/CPU spikes gave TBT of
+1-6 s on both arms); several A/B runs had to be discarded. The live mobile drop after #348 looked like a
+motion regression; interleaved local A/Bs with real data showed none (pre 82-83 vs post 83), and
+measurement noise plus the production-only Sentry cost likely explain most of it. Real Safari/Firefox not tested
+(WebKit/Firefox engines not installed; download pending owner OK).
+
+**Caught & fixed:** Codex NO-GO rounds on nearly every PR, all fixed before merge: demo screen-reader
+parity and focus, WCAG 2.2.2 pause control on the record-types tour, lab leaking into production, width
+animations causing reflow, reduced-motion focus loss, Sentry buffer fidelity (coordinates, primitive
+rejections), handler double-call/receiver, snapshot race during the async import, GA route retry.
+
+**Pending / Handoff:** real Safari/Firefox check; footer contact link (needs a working inbox); the
+`@ts-morph/common` minimatch override can go once shadcn pulls @ts-morph/common >= 0.29; Google has no
+real-user (CrUX) data for the site yet.
+
+**Facts learned:** local builds have no Sentry (no DSN) so local perf misses its cost: A/B with
+`NEXT_PUBLIC_VERCEL_ENV=production` + a dummy DSN and intercept `*.sentry.io` in Playwright. Frontend CI's
+API-types check fails whenever backend `schema/openapi.json` on main changes: regenerate and label new
+hold reasons. `next dev` writes an `AGENTS.md` into the repo: never commit it. Marketing pages force
+`color-scheme: dark`, so light/dark render the same.
+
+---
+
 ## 2026-11-30 — Snohomish strict qualification: FE labels, late release (2d-i), owner retry (2d-ii)
 
 **Built (local, not pushed):** bridgeleads-web `feat/snohomish-held-reasons` (1c3f4a7): words for the
