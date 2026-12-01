@@ -1,3 +1,38 @@
+# Completed-jobs count for the dashboard (branch feat/jobs-completed-count, 2026-11-30)
+
+The dashboard's "Scrapes completed today" counts done jobs in GET /jobs, which returns
+only the newest 100, so a busy day undercounts (the card says "newest 100 jobs only").
+Owner decision 2026-11-30: "today" is the viewer's browser day.
+
+Phase A (index, commit 1): migration 177 + model Index + env.py CONCURRENT_INDEXES + test.
+Phase B (endpoint, commit 2): route + schemas + rate-limit zone + tests + openapi.json.
+
+- [x] `GET /jobs/completed-count?start=&end=` -> `{"count": n}`: the caller's runs with
+      status "done" and start <= finished_at < end. Bounds are ISO 8601 with an offset,
+      parsed in the body (fixed 422 message, no echo, no-store; overflow -> 422), end >
+      start, span <= 26h. Batch children count one by one. user_id filter + RLS.
+      Declared before `/{job_id}`. OpenAPI publishes both as required date-times.
+- [x] Per-user `dashboard_read` zone (120/min, fails open, 1 s stall guard). The read-only
+      transaction is committed before the limiter wait, so a Redis stall holds no
+      Postgres connection; after_begin re-binds RLS for the count.
+- [x] Migration 177: CONCURRENTLY (user_id, status, finished_at), invalid-leftover rebuild
+      as in 130; model + CONCURRENT_INDEXES updated.
+- [x] Tests: tenant/status/NULL/half-open/batch-child counting, offsets (Z, -08:00, +14:00,
+      fractional), every refusal 422 + no-store + no echo, stalled limiter holds no
+      transaction (negative control fails 1 == 0 without the commit), migration
+      up/down/replay converge, seeded EXPLAIN uses the index with finished_at in the
+      Index Cond.
+- [x] Codex: consult before code; review 1 NO-GO (overflow 500, no index/limit, framework
+      422s), review 2 NO-GO (limiter wait held a transaction; OpenAPI optional params),
+      review 3 GO with no findings.
+- [ ] PR, merge, deploy (migration runs on deploy). Then the FE PR: browser sends local
+      midnight and the next one; KPI gets its own loading/error state; drop "newest 100".
+
+Review: 219 related tests run, 217 pass; the 2 failures are tests/test_rls_isolation.py
+"permission denied" on results/delivered_records, and they fail identically on a clean
+origin/main checkout (local DB grants), so they are not from this change. ruff clean,
+export_openapi --check OK. EXPLAIN on a 60k-run account: 5.3 ms before the index.
+
 # King County WA: seven-record-type reliability audit (branch feat/king-wa-seven-record-types-reliability, this worktree)
 
 Started 2026-11-27. NOTHING pushed/deployed. Owner approval needed before each phase.

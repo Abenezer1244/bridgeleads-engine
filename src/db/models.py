@@ -1023,6 +1023,8 @@ class Job(Base):
     # PERF (migration 033): list_jobs filters user_id and orders by created_at.
     __table_args__ = (
         Index("ix_jobs_user_created", "user_id", "created_at"),
+        # Migration 177: GET /jobs/completed-count, a per-account finished_at range.
+        Index("ix_jobs_user_status_finished", "user_id", "status", "finished_at"),
         # UNIQUE(id, user_id) is what lets contact_lookup_actions reference a job
         # via a tenant-scoped COMPOSITE FK (migration 101, finding 16-1). id is
         # already unique (PK); this exists solely to be the FK target. Unlike the
