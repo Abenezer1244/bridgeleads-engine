@@ -24,8 +24,10 @@ to understand *why* the code is the way it is and *what's been attempted before*
 **Built / Shipped:** frontend (bridgeleads-web): #338 dashboard and #339 scrapers list unslop; #343 flat
 `.btn-amber`, no repeated reset date on over-limit rows, a failed batch-detail fetch shows Retry instead
 of an empty panel; #344 "Scrapes completed today" counts the whole viewer-local day (it only saw the newest
-100 jobs). Backend #702 (ff565e37): `GET /jobs/completed-count?start&end` (tz-aware, ≤26 h, 422 with a
-fixed message, `dashboard_read` rate-limit zone, commits before the limiter wait) + migration 178 index
+100 jobs). Backend #702 (ff565e37): `GET /jobs/completed-count?start&end` (counts the caller's successful jobs
+in [start, end); both bounds required with a UTC offset, end after start, up to 26 h, an invalid window is
+a 422 with a fixed message that never echoes input; per-user `dashboard_read` zone; commits before the
+limiter wait) + migration 178 index
 `ix_jobs_user_status_finished` (CONCURRENTLY; renumbered from 177, which collided with
 feat/dedup-by-record-type). Wizard/edit unslop in six phases: #349 cleanup, #351 plan gates + schedule
 validation, #353 stepper/shell, #360 Fields/Schedule/Delivery on one `StepCard`, #361 County step +
@@ -47,7 +49,8 @@ Codex rounds on the plan gate (4 passes: a failed background refetch locking con
 timestamp edge cases → fetch-success events), the next-run local-time preview (used today's date across
 DST), and the radio keyboard model (4 passes: re-selecting the checked county cleared the record type, tab
 stop vs focus, popover semantics on radios, stale focus after options change). Backend: overflow 500 →
-422, a limiter stall held a DB transaction (commit first, with a negative-control test).
+422, a limiter stall held a DB transaction (commit first; the regression test was verified by
+removing the commit and watching it fail).
 **Pending / Handoff:** small leftovers in bridgeleads-web `tasks/todo.md` (CountyStep IIFEs, moving
 `useSkipTracePricing`, DocTypePicker's own margin in the wizard). Dependabot moderate alert 19 on
 bridgeleads-web is untouched.
