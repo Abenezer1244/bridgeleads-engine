@@ -979,27 +979,29 @@ async def get_results(
         # The no_address tab number: the list's own predicate before view filters,
         # tax cap included like already_delivered_count. Its own statement because
         # counts_row is scoped to actionable rows, which this set never is (Codex P1).
-        no_address_count, not_qualified_count, late_delivered_count = (await db.execute(
-            select(
-                func.count().filter(list_condition("no_address")),
-                func.count().filter(list_condition("not_qualified")),
-                # Late leads on the New list NOW (the frontend moves exactly these from New back
-                # to Held when it compares the lists with the run's frozen counts; Codex C2 P2),
-                # with an object stamp only: a JSON null is not SQL NULL and must not count.
-                func.count().filter(
-                    list_condition("new"), shown_condition(),
-                    func.json_typeof(Result.enrichment_data.op("->")(LATE_DELIVERY_KEY)) == "object"),
-            ).where(
-                Result.job_id == job_id,
-                Result.user_id == current_user.id,
-                tax_cap_condition(today),
-            )
-        )).one()
-        if not _run_delivered(job):
-            # The three lists list nothing until the run delivered (N-03 above), so their
-            # tab numbers say nothing either: a strict row is stamped while saving, before
-            # the run decides it (Codex 2c).
-            no_address_count = not_qualified_count = late_delivered_count = 0
+        # The three lists list nothing until the run delivered (N-03 above), so their tab
+        # numbers say nothing either (a strict row is stamped while saving, before the run
+        # decides it; Codex 2c): until then they are 0 and the query is not run at all.
+        no_address_count = not_qualified_count = late_delivered_count = 0
+        if _run_delivered(job):
+            no_address_count, not_qualified_count, late_delivered_count = (await db.execute(
+                select(
+                    func.count().filter(list_condition("no_address")),
+                    func.count().filter(list_condition("not_qualified")),
+                    # Late leads on the New list NOW (the frontend moves exactly these from New
+                    # back to Held when it compares the lists with the run's frozen counts;
+                    # Codex C2 P2), with an object stamp only: a JSON null is not SQL NULL and
+                    # must not count.
+                    func.count().filter(
+                        list_condition("new"), shown_condition(),
+                        func.json_typeof(Result.enrichment_data.op("->")(LATE_DELIVERY_KEY))
+                        == "object"),
+                ).where(
+                    Result.job_id == job_id,
+                    Result.user_id == current_user.id,
+                    tax_cap_condition(today),
+                )
+            )).one()
         delivered_buckets = {
             bucket: getattr(counts_row, f"delivered_{bucket}") for bucket, _ in _CONTACT_BUCKETS
         }
