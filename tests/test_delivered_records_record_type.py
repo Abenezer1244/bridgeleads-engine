@@ -1,4 +1,4 @@
-"""Migration 177: delivered_records.record_type is added nullable and empty, retry-safe,
+"""Migration 179: delivered_records.record_type is added nullable and empty, retry-safe,
 and removed cleanly; billing's unique key is untouched either way.
 
 Driven through an Alembic MigrationContext on the suite's GUARDED test connection, as in
@@ -14,14 +14,14 @@ from sqlalchemy.exc import IntegrityError
 from src.db.session import sync_engine
 
 _PATH = (pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions"
-         / "177_delivered_records_record_type.py")
+         / "179_delivered_records_record_type.py")
 
 
 def _run(step: str) -> None:
     from alembic.operations import Operations
     from alembic.runtime.migration import MigrationContext
 
-    spec = importlib.util.spec_from_file_location("mig177", _PATH)
+    spec = importlib.util.spec_from_file_location("mig179", _PATH)
     mig = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mig)
     with sync_engine.connect() as conn:

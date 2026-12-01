@@ -1,4 +1,4 @@
-"""delivered_records.record_type: the record type a billing claim was made for (177).
+"""delivered_records.record_type: the record type a billing claim was made for (179).
 
 Phase 1 of "dedup scoped by record type" (owner decision 2026-11-30). Today a claim is
 UNIQUE(user_id, dedup_hash), so a property delivered as probate makes the same property
@@ -17,15 +17,15 @@ Lock safety: a nullable ADD COLUMN with no default is catalog-only (no rewrite) 
 a brief ACCESS EXCLUSIVE lock, bounded by lock_timeout so a boot migration fails fast
 instead of queueing claim writes. IF NOT EXISTS makes a retry after a partial run safe.
 
-Revision ID: 177
-Revises: 176 (re-chain onto the current head at merge time; verify a single head)
+Revision ID: 179
+Revises: 178 (renumbered from 177: main took 178 for the jobs index)
 Create Date: 2026-11-30
 """
 from alembic import op
 from sqlalchemy import text
 
-revision = "177"
-down_revision = "176"
+revision = "179"
+down_revision = "178"
 branch_labels = None
 depends_on = None
 

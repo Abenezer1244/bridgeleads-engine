@@ -1,6 +1,6 @@
 """Which billing claims a run's lead is checked against: the record-type scope.
 
-A claim (delivered_records) records the record type it was made for (migration 177).
+A claim (delivered_records) records the record type it was made for (migration 179).
 With DEDUP_SCOPE_BY_RECORD_TYPE off (today) a claim of ANY type blocks the same property
 for that user, exactly as before: the unique key is (user_id, dedup_hash). With it on
 (owner decision 2026-11-30, only after the cutover migration builds the composite key),

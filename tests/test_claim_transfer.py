@@ -17,7 +17,7 @@ import uuid
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from src.api.lead_actionability import DELIVERY_EXCLUDED_KEY, OVER_QUOTA, actionable_condition
 from src.db.models import DeliveredRecord, Job, Result, ScraperConfig, User
@@ -764,3 +764,22 @@ async def test_the_claim_sweep_is_scheduled_under_its_registered_name():
 
     entry = app.conf.beat_schedule["sweep-stranded-dedup-claims"]["task"]
     assert entry in app.tasks, f"{entry} is scheduled but not registered"
+
+
+async def test_a_late_delivered_row_keeps_its_claim_even_when_it_reads_non_actionable(
+    db, starter_user: User, scraper_config: ScraperConfig,
+):
+    """Late delivery charged the earlier run's row after that run finished. If it later
+    reads as non-actionable (here: no address; in production a privacy rule or a changed
+    field), its charge proof still says it was delivered: a later run must not take the
+    claim and bill the property again (Codex 2d)."""
+    h, old_job, anchor, claim = await _setup_undelivered(db, starter_user, scraper_config)
+    await db.execute(text("UPDATE results SET enrichment_data = CAST(:ed AS json) WHERE id = :i"),
+                     {"ed": '{"late_delivery": {"delivered_at": "2026-11-30T00:00:00+00:00", '
+                            '"policy": "snohomish_v1", "notified": true}}', "i": anchor})
+    await db.commit()
+    new_job, row = await _found_again(db, starter_user, scraper_config, h, old_job)
+
+    assert await _transfer(db, new_job, starter_user.id) == 0
+    assert str((await _fresh(db, DeliveredRecord, claim)).first_result_id) == anchor
+    assert (await _fresh(db, Result, row)).is_duplicate is True

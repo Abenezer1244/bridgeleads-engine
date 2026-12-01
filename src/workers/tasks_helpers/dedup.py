@@ -948,7 +948,11 @@ def transfer_undelivered_claims(db, job_id: str, user_id, record_type=None) -> i
             "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
             "  AND dedup_hash IS NOT NULL AND is_duplicate = true "
             "  AND duplicate_reason = 'prior_run' "
-            f"  AND {actionable_sql('results')}"
+            # A document jsonb rejects (a \u0000 escape) makes json reads raise, even on
+            # a row the other filters drop: such a row is never a candidate (Codex 2d).
+            # SQL NULL is readable (no document): COALESCE keeps it a candidate.
+            "  AND CASE WHEN COALESCE(pg_input_is_valid(enrichment_data::text, 'jsonb'), true) "
+            f"      THEN {actionable_sql('results')} ELSE false END"
         ),
         {"jid": job_id, "uid": uid},
     ).fetchall()
@@ -1067,7 +1071,17 @@ def _transfer_one_claim(db, job_id, uid, user_id, dedup_hash, members, record_ty
     locked = db.execute(
         sa_text(
             "SELECT r.id, r.job_id, r.is_duplicate, r.duplicate_reason, "
-            f"  {actionable_sql('r')} AS actionable "
+            "  CASE WHEN COALESCE(pg_input_is_valid(r.enrichment_data::text, 'jsonb'), true) "
+            f"      THEN {actionable_sql('r')} ELSE false END AS actionable, "
+            # Late delivery's per-row charge proof (cv_late_delivery.LATE_KEY): the row
+            # was delivered and billed after its run, whatever it reads as now. A document
+            # jsonb rejects cannot be read, so it counts as charged and the claim stays:
+            # never a second charge on an unreadable proof (Codex 2d).
+            # SQL NULL: no document, so no proof (COALESCE), never "unreadable".
+            "  CASE WHEN COALESCE(pg_input_is_valid(r.enrichment_data::text, 'jsonb'), true) "
+            "       THEN COALESCE(json_typeof(r.enrichment_data) = 'object' "
+            "            AND (r.enrichment_data -> 'late_delivery') IS NOT NULL, false) "
+            "       ELSE true END AS late_charged "
             "FROM results r "
             "WHERE r.user_id = CAST(:uid AS uuid) "
             "  AND (r.id = ANY(CAST(:mids AS uuid[])) "
@@ -1110,7 +1124,11 @@ def _transfer_one_claim(db, job_id, uid, user_id, dedup_hash, members, record_ty
     ).first()
     # The worker's own export and billing predicate. The live download adds view
     # filters on top, but never ships a row outside this set.
-    delivered_a_row = any(not r.is_duplicate and r.actionable for r in old_rows)
+    # A row late delivery charged was delivered, even if a privacy rule or a changed
+    # field makes it non-actionable now: taking its claim would bill the property twice
+    # (Codex 2d).
+    delivered_a_row = any(r.late_charged or (not r.is_duplicate and r.actionable)
+                          for r in old_rows)
     if holder is None or not (
         # A job can bill and only later be marked failed/cancelled (a cancel
         # racing the done-CAS), so a terminal status alone does not prove

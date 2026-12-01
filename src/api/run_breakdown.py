@@ -339,7 +339,7 @@ _LOG_PHRASES = (
     ("already_delivered", "already delivered"),
     ("same_run_merged", "combined in this run"),
     ("no_address", "without an address"),
-    ("not_qualified", "held back without a confirmed owner"),
+    ("not_qualified", "held back by the lead check"),
     ("over_quota", "over your plan limit"),
     ("dropped_before_save", "not saved"),
 )

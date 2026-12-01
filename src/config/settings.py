@@ -384,6 +384,10 @@ class Settings(BaseSettings):
     # the cutover migration has typed every claim and built the composite unique key;
     # turned on before that, every claim insert fails (no matching ON CONFLICT key).
     DEDUP_SCOPE_BY_RECORD_TYPE: bool = False
+    # Same module, third hold: a Snohomish row snohomish_v1 held is delivered and billed once
+    # it qualifies (tasks/snohomish-wa-seven.md, phase 2d). OFF until the owner switches it
+    # on. Kill switch: False delivers and bills none.
+    SNOHOMISH_LATE_DELIVERY_ENABLED: bool = False
     # Background sweep that fills King property addresses a job could not look up
     # (src/workers/property_recovery.py): condo extract first, then eRealProperty under the
     # shared lease. Kill switch: False stops it before any request.
