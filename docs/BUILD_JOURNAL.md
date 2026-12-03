@@ -19,6 +19,54 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-02 → 12-03 — Unslop: Deliver, the sign-in pages and the public pages (FE #385–#398)
+
+**Built / Shipped:** frontend only (bridgeleads-web), one page or shared piece at a time (some PRs cover a shared
+component or a group of sign-in pages), all merged and deployed
+to production after green CI (production checked with `vercel inspect app.bridgeleads.io` and a fetch of the
+live page). Deliver #385: cards became one list of rows; long emails and URLs show in full (wrapped, not cut).
+Sign-in pages: #386 shared auth shell (glass removed, solid card, a dark Suspense fallback, the form is a
+`<fieldset disabled>` until hydration and `[autofocus]` is refocused after), #387 login + forgot password, #388
+register / reset / verify (shared `FieldError` and `FormAlert` in `app/(auth)/_components/AuthMessage.tsx`: error
+words in text colour, toned red on an aria-hidden icon), #389 confirm email. Public pages: #390 Pricing, #391
+Coverage (audit note grey with an amber dot), #392 county pages (same note; arrows dropped from the hero button and
+guide links), #393 Guides (meta description and `llms.txt` now name all four guides), #394 guide articles (tighter
+related list, one-line meta line; legal text untouched), #395 PropStream comparison (column headings once on
+desktop, per-row labels sr-only there; "Starter free"), #396 shared legal shell (grey bullets, medium Contents
+toggle; Privacy and Terms), #397 privacy request form (readable errors, medium weight, spinner still under reduced
+motion), #398 its confirm page (same button and spinner). About and Terms needed no page-specific change (Terms took the shared-shell change in #396); Lists (an app page)
+stayed skipped by the owner.
+**Tried / Decided:** owner decisions — sign-in pillar stays animated; solid dark card; Show password stays
+tabbable; register claims kept as written (verified accurate); the shared closing "Start free →" arrow stays
+(owner declined); no contact line on About; Terms keeps its uppercase warranty and liability paragraphs (legal
+conspicuousness). Every page: audit first, then the owner picked refinements, Codex consult and review, rig
+comparison against master; pages with no slop got no PR.
+**Failed / Blocked:** I first told the owner the Pricing table headings were weight 500; they are 400, corrected in
+the thread. The Deliver estimate ("about half as tall") was wrong; it came out 21% shorter. One Terms "before" render
+was taken after the shared-shell edit was already on disk, so Terms was checked on the branch only (text-neutral
+change). Codex once waited on stdin and printed nothing; `</dev/null` fixed it. Git Bash rewrote `/pricing` into a
+Windows path until `MSYS_NO_PATHCONV=1`.
+**Caught & fixed:** Codex NO-GO on the first auth plan: with JavaScript off (or before hydration) the login and
+forgot forms native-GET submitted, putting email and password in the URL (`/login?email=..&password=`), reproduced
+on master; the disabled-until-hydrated fieldset closes it, and autofocus lost under the disabled fieldset is
+restored. The privacy request form's errors were `text-red-700` on the near-black page, measured 2.87:1; now
+text colour (about 16:1) with a red icon. Codex High on Coverage (chip text over the bright pillar) checked on real
+rendered pixels: the changed warning chips are ≥5.85:1, so it did not apply to the diff. Wrap fixes from Codex Lows:
+the warning dot stays on the line with its first word.
+**Pending / Handoff:** all reported to the owner, not fixed; the owner decides each. A plain Coverage chip measures 3.1:1 at its brightest edge where the
+pillar core crosses it at 1440px; "with every statute linked" (Guides lede and `llms.txt`) overstates, since the
+auction guide cites RCW 61.24.031 and the tax guide chapter 84.38 RCW without links; Privacy and Terms still show
+their placeholders ([Legal entity name], [retention period], [country], [mailing address]); auth items on the owner
+list (reset has no 72-character limit and treats every 4xx as an invalid link, register's "Account created" error
+is lost, no username field on verify, hydration warnings, no focus move when a form is replaced, confirm-email retry
+after a consumed token); the shared Nav "Start free" button is still semibold.
+**Facts learned:** rig numbers can miss what sits on top of a canvas: the contrast check compares computed
+backgrounds, so text over the animated pillar needs element screenshots and pixel sampling. The dev CSP blocks the
+local API origin, so rig flows that call it need `bypassCSP` plus a guarded override. `innerText` still includes
+`sr-only` text, which makes visible-text diffs a check that screen-reader labels survived.
+
+---
+
 ## 2026-12-01 → 12-02 — Unslop: Results detail, Batch detail, Settings, Live run, Results list, admin (FE #368–#384)
 
 **Built / Shipped:** frontend only (bridgeleads-web), one page at a time, each phase its own PR, all merged and
