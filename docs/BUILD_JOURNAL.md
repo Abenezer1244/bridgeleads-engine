@@ -19,6 +19,48 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-01 → 12-02 — Unslop: Results detail, Batch detail, Settings, Live run, Results list, admin (FE #368–#384)
+
+**Built / Shipped:** frontend only (bridgeleads-web), one page at a time, each phase its own PR, all merged and
+deployed to production after green CI: Results detail #368–#372; Batch detail #373–#375 (one record-type
+vocabulary in `lib/record-type-labels.ts`, trustee_sale = "Auction leads"); Settings #376–#379 (neutral
+`SurfaceCard glass={false}`, Billing prices in one format and "Recommended" as quiet text); Live run #380 (cleanup),
+#381 (header, status, ring, tiles), #382 (log and end-of-run panels); Results list #383; admin Counties + Funnel
+#384. Lists was skipped (owner). House rules applied everywhere: teal only for the primary action, selection and
+links; status words in text colour with the semantic colour on an aria-hidden icon or dot; sentence case; >=12px;
+font-medium; no decorative motion; no ellipses; money and ids in mono.
+**Tried / Decided:** owner decisions — Billing cards neutral and "Recommended" quiet text; Live run ring coloured by
+state (teal working, toned green done, toned red failed; the owner overruled Codex's neutral ring), the repeat bar
+under it dropped, View results primary and the CSV secondary; Results list uses "Auction leads" and "batch" finds
+batch rows; funnel bars at true width (no 2% floor). Codex consult before and review after every phase; any
+Critical/High was a NO-GO. Pre-existing bugs found on the way were reported to the owner, not fixed (see Pending).
+**Failed / Blocked:** the local rig login expires within minutes, so a long run died with 401/403 until each run
+started with a fresh login. Bash heredocs turned `
+` inside Python edit strings into real newlines and broke JS
+string literals three times; fixed with `chr()` replacements. The first Live run guard buffered the never-ending
+SSE log stream and hung; the stream now passes through unbuffered. `git add` of an already-staged deletion
+aborted one commit. Codex could not read a `tasks/todo.md` that had been moved in from a temp directory (the
+file kept the temp ACL); rewriting it in place fixed it.
+**Caught & fixed:** Billing annual Upgrade button's accessible name lacked its visible words (WCAG 2.5.3); a Live
+run large count split across two lines at 375px (now sized to its tile with a container query); the back-link
+hover colour lost to an inline style; the Results list amber warning icon at 2.5:1 (toned to 3.96:1); a stale
+comment naming the wrong gate (isLive vs isWorking).
+**Pending / Handoff (owner list, pre-existing, unchanged):** Live run — the log jumps to the bottom on every new
+line, log times are UTC, the Live chip shows for a queued run, focus falls to the page when a run ends during the
+cancel confirm or after a cancel, a failed done-hint confirmation still shows the completion actions. Settings —
+the billing switch dialog does not return focus and orders its buttons differently on mobile; the portal error
+says "No active subscription" for every failure; a bare "$" when the overage rate is missing. Admin — the add
+county form offers eviction (no connector) but not death_certificate; focus falls to the page after an add; the
+funnel header implies paid follows download. Shared components (error-state title weight, skeleton pulse,
+Button press nudge) left for a shared-components pass.
+**Facts learned:** a fail-closed Playwright guard can serve a whole page from fixtures (job rows, the SSE log
+stream, export URL, DELETE, admin reads, and even an `is_admin` flag in the browser's session read) so flows are
+compared against master without touching a backend; record request bodies, focus, contrast, motion (including a
+first-2.5s entrance probe) and overflow per state. Container queries (`text-[clamp(1rem,16cqi,1.5rem)]`) replace
+JS shrink-to-fit counters.
+
+---
+
 ## 2026-11-30 → 12-01 — Dashboard + scrapers + New scraper wizard unslop; full "completed today" count (BE #702, FE #338–#363)
 
 **Built / Shipped:** frontend (bridgeleads-web): #338 dashboard and #339 scrapers list unslop; #343 flat
