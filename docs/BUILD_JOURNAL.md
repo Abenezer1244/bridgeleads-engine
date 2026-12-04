@@ -19,6 +19,76 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-03 → 12-04 — Dashboard redesign: one headline, territory banner, design audit (FE #399–#402, #404)
+
+**Built / Shipped:** frontend only (bridgeleads-web `app/(dashboard)/dashboard/` plus the two dashboard notices,
+the shell's Running pill and the Results header). Each PR merged after green CI, and each production deploy was
+checked with the deployment API and `vercel inspect app.bridgeleads.io`.
+- **#399 Simplify the dashboard.** One headline (leads from completed runs in the selected period) replaces five KPI
+  cards. The other four become quiet facts. One 30/90-day period, owned by `page.tsx`, drives every analytics
+  figure (rankings and skip trace used to be fixed at 30d). Sections lose their card boxes, the chart loses its
+  gridlines, and the trend and rankings get conclusion titles. The runs table goes borderless. Skip-trace reads
+  "With skip-trace contacts" (hits over ALL leads, not a hit rate).
+- **#400 Territory banner.** A dark band shows the real WA county map (the landing's `wa-counties.ts` Census paths)
+  with the account's active counties lit. The headline line under the number becomes one short phrase; the
+  owner called the long version noise.
+- **#401 "Today" + date head the banner** in place of the county/scraper counts. The map sits on the right and runs
+  off the bottom edge. The separate title row is gone.
+- **#402 Design audit fixes (13).**
+  - Order: banner → account-blocking notices → number → Recent runs → trend → rankings → setup notices. At 1440 the
+    number starts at 336px (was ~880).
+  - Number vs comparison: the number's line is its dates; the full-day comparison is only the chart title.
+  - Recent runs picks table or compact list by its own width (container query `@min-[64rem]`; at 1024 the old table
+    hid Status and View). It has "Latest attempt" / "Last successful run" columns and shows 4 runs on phones.
+  - Stale data: rows, batches and the sidebar pill come only from a current answer.
+  - Notices: one neutral row each, with no teal fills or animations.
+- **#404** fixes two bugs that predated this work:
+  - Quick start created a second scraper when its run failed to start and the user retried. The stranded scraper id
+    now lives in `_quick-start.ts`, a useSyncExternalStore store keyed by `session.user.id` and mirrored to
+    sessionStorage, with a cross-mount single-flight guard.
+  - Error messages blinked on retries. `failing()` in `_lib.tsx` replaces raw `isError`.
+
+**Tried / Decided:**
+- Codex was consulted before code and reviewed every PR.
+- Primary metric: leads, not records used or scrapes.
+- The comparison comes from ONE 90-day answer, shown only if its last 30 days equal the series on screen, using
+  full days only (a part day against whole ones reads as a decline every morning).
+- Codex first proposed making the headline full-day too. It reversed that because a refresh could flip the
+  headline's dates. Final: the headline includes today ("Nov 4 – today"), and the percentage lives in the chart
+  title.
+- The owner chose banner A (territory map) from six rendered templates, then asked for Today + date in place of
+  the counts.
+- The skip-trace column left the desktop table too (it wrapped at 1440); the Results header links "Scraper
+  settings and skip tracing" instead.
+
+**Failed / Blocked:**
+- Claude in Chrome screenshots time out on the dashboard tab (the page is busy), so live checks were done by
+  reading the accessibility tree; layout was verified only in the local rig.
+- The firecrawl search was out of credits, so banner inspiration came from known patterns, not browsing.
+- The rig's borrowed Redis (6381) was stopped by another session mid-work; the rig moved to its own (6391).
+
+**Caught & fixed:** Codex NO-GOs before merge:
+- stale cached analytics/jobs shown as current after a failed refresh
+- skip-trace share mislabelled as a hit rate
+- a failed batch's finish time shown as a "last successful run"
+- ranking shares using their own bucket sums instead of the headline total
+- the Quick start retry lost after a poll or a remount, and a double click creating two scrapers
+
+**Pending / Handoff:**
+- A lost `POST /jobs` response can still start a second run on retry. That needs server-side idempotency on job
+  creation (not done).
+- Codex's last banner note (show "today so far" beside the number) was declined by the owner.
+
+**Facts learned:**
+- react-query v5 resets a never-loaded query to `pending` with `error: null` at every refetch (query-core
+  `fetchState`), so `isError` blinks between retries; `errorUpdatedAt` survives.
+- Per-call `mutate(…, { onSettled })` callbacks are skipped after the observer unmounts; options-level ones run.
+- `/analytics/summary` buckets by result `created_at` in `ANALYTICS_TIMEZONE`, counts only non-duplicate
+  actionable rows from done jobs, and reads each aggregate in a separate statement (buckets can disagree with
+  the trend for a moment).
+
+---
+
 ## 2026-12-02 → 12-03 — Unslop: Deliver, the sign-in pages and the public pages (FE #385–#398)
 
 **Built / Shipped:** frontend only (bridgeleads-web), one page or shared piece at a time (some PRs cover a shared
