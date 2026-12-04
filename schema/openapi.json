@@ -3289,6 +3289,38 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "IdempotencyKeyReusedDetail": {
+        "properties": {
+          "code": {
+            "const": "idempotency_key_reused",
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "IdempotencyKeyReusedDetail",
+        "type": "object"
+      },
+      "IdempotencyKeyReusedResponse": {
+        "description": "422 from POST /jobs: the idempotency key was already used by this account\nfor a different run request (another scraper or trigger).",
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/IdempotencyKeyReusedDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "IdempotencyKeyReusedResponse",
+        "type": "object"
+      },
       "JobCompletedCount": {
         "description": "How many of the caller's runs finished successfully in [start, end).",
         "properties": {
@@ -4492,6 +4524,24 @@
           }
         },
         "title": "RegisterResponse",
+        "type": "object"
+      },
+      "RequestValidationErrorResponse": {
+        "description": "FastAPI's own 422 for a malformed request: a list of field errors.",
+        "properties": {
+          "detail": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "RequestValidationErrorResponse",
         "type": "object"
       },
       "ResetPasswordRequest": {
@@ -9559,6 +9609,7 @@
         ]
       },
       "post": {
+        "description": "Start a run. With `idempotency_key`, a repeat of the same request (same scraper and trigger) returns the job it already created, in its current status, and starts nothing; keys are scoped to the account for the life of the job.",
         "operationId": "create_job_jobs_post",
         "requestBody": {
           "content": {
@@ -9606,11 +9657,22 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/RequestValidationErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/IdempotencyKeyReusedResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PlainRefusalResponse"
+                    }
+                  ],
+                  "title": "Response 422 Create Job Jobs Post"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "A malformed body (validation list); the idempotency key already used for a different run request (`idempotency_key_reused`); or a sentence when no connector serves the scraper's record type."
           }
         },
         "security": [

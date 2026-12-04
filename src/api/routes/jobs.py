@@ -94,12 +94,15 @@ from src.api.schemas import (
     ContactLookupSummary,
     ContactLookupUnavailableResponse,
     DuplicateSource,
+    IdempotencyKeyReusedResponse,
     JobCompletedCount,
     JobCompletedCountRefused,
     JobCreate,
     JobResponse,
     LogLine,
+    PlainRefusalResponse,
     QualificationReason,
+    RequestValidationErrorResponse,
     ResultRow,
     ResultsPage,
     RunBreakdown,
@@ -633,7 +636,25 @@ async def _keyed_replay(
     "",
     response_model=JobResponse,
     status_code=status.HTTP_201_CREATED,
-    responses=RUN_START_402_RESPONSES,
+    responses={
+        **RUN_START_402_RESPONSES,
+        422: {
+            "model": (
+                RequestValidationErrorResponse | IdempotencyKeyReusedResponse | PlainRefusalResponse
+            ),
+            "description": (
+                "A malformed body (validation list); the idempotency key already used "
+                "for a different run request (`idempotency_key_reused`); or a sentence "
+                "when no connector serves the scraper's record type."
+            ),
+        },
+    },
+    description=(
+        "Start a run. With `idempotency_key`, a repeat of the same request (same "
+        "scraper and trigger) returns the job it already created, in its current "
+        "status, and starts nothing; keys are scoped to the account for the life "
+        "of the job."
+    ),
 )
 async def create_job(
     body: JobCreate,
@@ -644,19 +665,33 @@ async def create_job(
     user_id = str(current_user.id)
     key = body.idempotency_key
 
-    # Idempotent replay (migration 181) BEFORE every gate, the rate limiter
-    # included: a client retrying a create whose response was lost gets the job it
-    # already has, even at the limit or after its run finished. Only creates are
-    # limited and gated below.
+    # Auth ran SQL, so a transaction is open. End it before every wait on Redis;
+    # the after_begin listener re-binds RLS on the next one.
+    await db.commit()
+    # Every request, replays included, spends the per-user request budget; only
+    # a create spends `jobs` below.
+    await rate_limit(request, zone="job_requests", identifier=user_id)
+
+    # Idempotent replay (migration 181) BEFORE the create limit and every gate: a
+    # client retrying a create whose response was lost gets the job it already
+    # has, even at the create limit or after its run finished.
     if key:
         replay = await _keyed_replay(db, user_id, body)
         if replay is not None:
             audit_log(request, "job_create_replayed", user_id, f"job_id={replay.id}")
             return replay
-    # Auth (and the replay read) ran SQL, so a transaction is open. End it before
-    # waiting on Redis; the after_begin listener re-binds RLS on the next one.
-    await db.commit()
-    await rate_limit(request, zone="jobs", identifier=user_id)
+        await db.commit()
+    try:
+        await rate_limit(request, zone="jobs", identifier=user_id)
+    except HTTPException as exc:
+        # The same request's twin may have committed while this one waited: a 429
+        # must not hide the job this key already has.
+        if key and exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            replay = await _keyed_replay(db, user_id, body)
+            if replay is not None:
+                audit_log(request, "job_create_replayed", user_id, f"job_id={replay.id}")
+                return replay
+        raise
 
     # Verify scraper config belongs to user AND is active (a manual "Run now"
     # only targets a real, non-soft-deleted scraper).
@@ -686,7 +721,12 @@ async def create_job(
         # The run-in-flight refusal can be this same request's concurrent twin
         # having committed between the replay read above and the run gate: with a
         # key, check again and replay it rather than refuse it.
-        if key and exc.status_code == status.HTTP_409_CONFLICT:
+        if (
+            key
+            and exc.status_code == status.HTTP_409_CONFLICT
+            and isinstance(exc.detail, dict)
+            and exc.detail.get("code") == "run_in_flight"
+        ):
             await db.rollback()
             replay = await _keyed_replay(db, user_id, body)
             if replay is not None:

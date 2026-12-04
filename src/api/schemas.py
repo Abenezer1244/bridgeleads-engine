@@ -1037,6 +1037,24 @@ class PlainRefusalResponse(BaseModel):
     detail: str
 
 
+class RequestValidationErrorResponse(BaseModel):
+    """FastAPI's own 422 for a malformed request: a list of field errors."""
+
+    detail: list[dict[str, Any]]
+
+
+class IdempotencyKeyReusedDetail(BaseModel):
+    code: Literal["idempotency_key_reused"]
+    message: str
+
+
+class IdempotencyKeyReusedResponse(BaseModel):
+    """422 from POST /jobs: the idempotency key was already used by this account
+    for a different run request (another scraper or trigger)."""
+
+    detail: IdempotencyKeyReusedDetail
+
+
 # The 402 declaration shared by the routes that start runs.
 RUN_START_402_RESPONSES: dict[int | str, dict[str, Any]] = {
     402: {

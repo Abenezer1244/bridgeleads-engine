@@ -25,6 +25,10 @@ _logger = logging.getLogger("security.rate_limit")
 _ZONES: dict[str, tuple[int, int]] = {
     "auth": (10, 60),       # 10 req/min per IP
     "jobs": (5, 60),        # 5 job creations/min per user
+    # Every POST /jobs request, idempotent replays included (migration 181): a
+    # replay starts nothing so it does not spend `jobs`, but it still reads the
+    # database, so the request itself is bounded per user.
+    "job_requests": (30, 60),
     "general": (60, 60),    # 60 req/min per IP
     # C5 (full-SaaS review): webhook endpoints were unthrottled.
     # Legitimate Stripe delivers ~1-2 events/sec to a busy account
@@ -215,7 +219,7 @@ def client_ip(request: Request) -> str:
 # open unlimited CSV rebuilds or scraper churn either; nor unlimited tab scans
 # (`lookup_quote`).
 _FALLBACK_ZONES = frozenset(
-    {"auth", "webhook", "stripe", "export", "writes", "lookup_quote", "avatar"}
+    {"auth", "webhook", "stripe", "export", "writes", "lookup_quote", "avatar", "job_requests"}
 )
 # Zones that refuse outright while Redis is down: their limit is global (one shared send
 # budget), which a per-process fallback cannot enforce (Codex review of Phase 6 P8).

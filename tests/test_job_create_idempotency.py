@@ -5,16 +5,19 @@ job it already has, never a second run, including after that run finished. Real
 Postgres, no mocks. POST /jobs is rate limited per user, so each case is its own
 test (the autouse Redis flush and a fresh user reset the limit between tests).
 """
+import importlib.util
 import threading
 import uuid
+from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.auth import create_secure_token, hash_password
 from src.db.models import Job, ScraperConfig, User
-from src.db.session import SyncSessionLocal
+from src.db.session import SyncSessionLocal, sync_engine
 
 
 def _auth(token: str) -> dict:
@@ -148,26 +151,75 @@ async def test_same_key_with_another_trigger_is_422(
 
 
 async def test_keys_are_per_user(
-    client: AsyncClient, business_token: str, business_user: User,
-    starter_token: str, starter_user: User, db: AsyncSession,
+    client: AsyncClient, business_token: str, business_user: User, db: AsyncSession,
 ):
     """The same key from two accounts is two independent requests: one account's
     key can neither replay nor block another's run."""
+    other = User(
+        id=str(uuid.uuid4()), email=f"idem_{uuid.uuid4().hex[:10]}@test.bridgeleads.io",
+        password_hash=hash_password("TestPass123!"), plan="business",
+        records_used=0, records_limit=5000,
+    )
+    db.add(other)
+    await db.commit()
     key = _key()
     mine = await _config(db, business_user)
-    theirs = await _config(db, starter_user)
+    theirs = await _config(db, other)
     a = await client.post(
         "/jobs", json={"scraper_config_id": mine, "trigger": "manual", "idempotency_key": key},
         headers=_auth(business_token))
-    assert a.status_code == 201, a.text
     b = await client.post(
         "/jobs", json={"scraper_config_id": theirs, "trigger": "manual", "idempotency_key": key},
-        headers=_auth(starter_token))
-    # Whatever the starter plan's own gates answer, it is never the other
-    # account's job and never a key-reuse refusal.
-    assert b.status_code != 422 or b.json().get("detail", {}).get("code") != "idempotency_key_reused"
-    if b.status_code == 201:
-        assert b.json()["id"] != a.json()["id"]
+        headers=_auth(create_secure_token(other.id)))
+    assert (a.status_code, b.status_code) == (201, 201), (a.text, b.text)
+    assert a.json()["id"] != b.json()["id"]
+    assert await _jobs_for(db, mine) == [a.json()["id"]]
+    assert await _jobs_for(db, theirs) == [b.json()["id"]]
+
+
+async def test_a_replay_is_answered_even_at_the_create_limit(
+    client: AsyncClient, business_token: str, business_user: User, db: AsyncSession
+):
+    """The create limit (5 a minute) spends only on creates: a client whose create
+    response was lost can still get its job back when the limit is used up."""
+    first_key = _key()
+    first_cfg = await _config(db, business_user)
+    first = await client.post(
+        "/jobs", json={"scraper_config_id": first_cfg, "trigger": "manual", "idempotency_key": first_key},
+        headers=_auth(business_token))
+    assert first.status_code == 201, first.text
+    for _ in range(4):
+        cfg = await _config(db, business_user)
+        ok = await client.post(
+            "/jobs", json={"scraper_config_id": cfg, "trigger": "manual", "idempotency_key": _key()},
+            headers=_auth(business_token))
+        assert ok.status_code == 201, ok.text
+    blocked = await client.post(
+        "/jobs", json={"scraper_config_id": await _config(db, business_user), "trigger": "manual",
+                       "idempotency_key": _key()},
+        headers=_auth(business_token))
+    assert blocked.status_code == 429, blocked.text
+    replay = await client.post(
+        "/jobs", json={"scraper_config_id": first_cfg, "trigger": "manual", "idempotency_key": first_key},
+        headers=_auth(business_token))
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["id"] == first.json()["id"]
+
+
+async def test_replay_matches_a_canonical_uuid_and_the_default_trigger(
+    client: AsyncClient, business_token: str, business_user: User, db: AsyncSession
+):
+    config_id = await _config(db, business_user)
+    key = _key()
+    first = await client.post(
+        "/jobs", json={"scraper_config_id": config_id.upper(), "idempotency_key": key},
+        headers=_auth(business_token))
+    assert first.status_code == 201, first.text
+    again = await client.post(
+        "/jobs", json={"scraper_config_id": config_id, "trigger": "manual", "idempotency_key": key},
+        headers=_auth(business_token))
+    assert again.status_code == 201, again.text
+    assert again.json()["id"] == first.json()["id"]
 
 
 @pytest.mark.parametrize("bad", ["short", "has space in it", "x" * 65, "semi;colon-key"])
@@ -196,32 +248,31 @@ async def test_without_a_key_nothing_changes(
     assert job.idempotency_key is None
 
 
-@pytest.mark.parametrize("winner_status", ["done", "queued"])
+def _hold_then_commit(job: Job, inserted: threading.Event, hold_s: float = 4.0):
+    """Insert ``job`` on another connection and hold its transaction open, so a
+    request started meanwhile cannot see it, then commit."""
+    with SyncSessionLocal() as s:
+        s.add(job)
+        s.flush()
+        inserted.set()
+        threading.Event().wait(hold_s)
+        s.commit()
+
+
 async def test_a_concurrent_create_with_the_same_key_is_replayed(
-    winner_status, client: AsyncClient, business_token: str, business_user: User, db: AsyncSession
+    client: AsyncClient, business_token: str, business_user: User, db: AsyncSession
 ):
-    """Forces the race deterministically, as test_run_in_flight_guard does. Another
-    connection inserts a job carrying the same key and holds its transaction open,
-    so POST /jobs passes its replay read and run gate (it cannot see uncommitted
-    rows), then blocks on a unique index until that commits. A finished winner
-    trips the key index; an active one may trip the one-active index first. Either
-    way the answer is the winner's job, 201, never a 409, 500 or a second run."""
+    """Forces the key-index race, as test_run_in_flight_guard forces the other. A
+    FINISHED winner holds no run slot, so only the key index can fire: POST /jobs
+    passes its replay read and run gate (the winner is uncommitted), blocks on the
+    key index until the winner commits, and must replay it: 201, one job."""
     config_id = await _config(db, business_user)
-    user_id = business_user.id
     key = _key()
     winner_id = str(uuid.uuid4())
     inserted = threading.Event()
-
-    def _hold_then_commit():
-        with SyncSessionLocal() as s:
-            s.add(Job(id=winner_id, user_id=user_id, scraper_config_id=config_id,
-                      status=winner_status, trigger="manual", idempotency_key=key))
-            s.flush()
-            inserted.set()
-            threading.Event().wait(2.0)  # POST /jobs runs and blocks meanwhile
-            s.commit()
-
-    holder = threading.Thread(target=_hold_then_commit)
+    holder = threading.Thread(target=_hold_then_commit, args=(
+        Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
+            status="done", trigger="manual", idempotency_key=key), inserted))
     holder.start()
     assert inserted.wait(10)
     resp = await client.post(
@@ -232,6 +283,30 @@ async def test_a_concurrent_create_with_the_same_key_is_replayed(
     assert resp.json()["id"] == winner_id
     assert await _jobs_for(db, config_id) == [winner_id]
     assert (await client.get("/jobs", headers=_auth(business_token))).status_code == 200
+
+
+async def test_an_active_run_under_another_key_still_refuses_with_its_id(
+    client: AsyncClient, business_token: str, business_user: User, db: AsyncSession
+):
+    """The one-active-run index fires for a winner holding a DIFFERENT key: the
+    keyed request finds nothing to replay and keeps the plain 409 naming the run
+    that holds the slot, never a replay of someone else's job."""
+    config_id = await _config(db, business_user)
+    winner_id = str(uuid.uuid4())
+    inserted = threading.Event()
+    holder = threading.Thread(target=_hold_then_commit, args=(
+        Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
+            status="queued", trigger="manual", idempotency_key=_key()), inserted))
+    holder.start()
+    assert inserted.wait(10)
+    resp = await client.post(
+        "/jobs", json={"scraper_config_id": config_id, "trigger": "manual", "idempotency_key": _key()},
+        headers=_auth(business_token))
+    holder.join(10)
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "run_in_flight"
+    assert resp.json()["detail"]["job_id"] == winner_id
+    assert await _jobs_for(db, config_id) == [winner_id]
 
 
 def test_the_key_index_is_partial_and_per_user():
@@ -245,3 +320,73 @@ def test_the_key_index_is_partial_and_per_user():
     assert unique and valid
     assert "(user_id, idempotency_key)" in indexdef
     assert "idempotency_key IS NOT NULL" in indexdef
+
+
+def _mig181():
+    path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "181_jobs_idempotency_key.py"
+    spec = importlib.util.spec_from_file_location("_mig181", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    return mig
+
+
+def _autocommit():
+    return sync_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+
+
+def _index_row(conn):
+    return conn.execute(text(
+        "SELECT pg_get_indexdef(i.indexrelid), i.indisvalid FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'uq_jobs_user_idempotency_key'"
+    )).first()
+
+
+def _has_column(conn) -> bool:
+    return conn.execute(text(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' "
+        "AND table_name = 'jobs' AND column_name = 'idempotency_key'"
+    )).first() is not None
+
+
+def test_migration_181_runs_down_and_up_again_and_reruns_cleanly():
+    """Up, down and up on the suite's (guarded) test database; a second upgrade on
+    a finished one is a no-op. The schema is always left as 181 builds it."""
+    mig = _mig181()
+    with _autocommit() as conn:
+        try:
+            mig._drop(conn)
+            assert not _has_column(conn) and _index_row(conn) is None
+            mig._add_column(conn)
+            mig._build_index(conn)
+            mig._add_column(conn)  # restart after the column already exists
+            mig._build_index(conn)
+            assert _has_column(conn)
+            assert _index_row(conn) == (mig._INDEX_DEF, True)
+        finally:
+            mig._add_column(conn)
+            mig._build_index(conn)
+
+
+def test_migration_181_rebuilds_a_same_named_index_of_another_shape():
+    mig = _mig181()
+    with _autocommit() as conn:
+        try:
+            conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS public.{mig._INDEX}"))
+            # Not unique and no predicate: same name, wrong index.
+            conn.execute(text(f"CREATE INDEX CONCURRENTLY {mig._INDEX} ON public.jobs (user_id)"))
+            mig._build_index(conn)
+            assert _index_row(conn) == (mig._INDEX_DEF, True)
+        finally:
+            mig._build_index(conn)
+
+
+def test_the_model_declares_what_the_migration_builds_and_autogenerate_skips_it():
+    import re
+
+    idx = {i.name: i for i in Job.__table__.indexes}["uq_jobs_user_idempotency_key"]
+    assert idx.unique
+    assert [c.name for c in idx.columns] == ["user_id", "idempotency_key"]
+    assert "idempotency_key IS NOT NULL" in str(idx.dialect_options["postgresql"]["where"])
+    env = (Path(__file__).resolve().parents[1] / "alembic" / "env.py").read_text()
+    block = re.search(r"CONCURRENT_INDEXES = \{(.*?)\}", env, re.S).group(1)
+    assert '"uq_jobs_user_idempotency_key"' in block
