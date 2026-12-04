@@ -1,3 +1,44 @@
+# Idempotent run start: POST /jobs idempotency key (branch feat/job-create-idempotency, off main 8d46116c)
+
+Owner, 2026-12-04: close the dashboard's last open item — a lost POST /jobs response plus a retry must
+never start a second run — with full server-side idempotency, AND make the dashboard treat
+409 run_in_flight as "your run is already going" (bridgeleads-web, Phase 2).
+
+Today: `enqueue_scrape_job` already refuses a second ACTIVE run per config (409 run_in_flight, unique
+index uq_jobs_one_active_per_config, migration 104). The gap is a retry that arrives after the first
+run FINISHED (or was cancelled): it starts a new run.
+
+## Plan
+### Phase 1 — backend (this repo)
+- [ ] Migration 181: `jobs.idempotency_key VARCHAR(64) NULL` (metadata-only add, lock_timeout) + UNIQUE
+      index `uq_jobs_user_idempotency_key (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
+      built CONCURRENTLY in an autocommit block (pattern of 130/178).
+- [ ] `JobCreate.idempotency_key: str | None` (body field, not a header: the BFF forwards only
+      content-type/accept). 8-64 chars, `[A-Za-z0-9_-]`.
+- [ ] `create_job`: with a key, look up the user's job with that key FIRST (before every gate):
+      found + same scraper_config_id -> return it (201, same JobResponse; audit `job_create_replayed`;
+      no enqueue, no quota/billing effect); found + different config -> 422 `idempotency_key_reused`.
+      Not found -> existing path, job row carries the key. Concurrent same-key insert -> the unique
+      index raises; rollback, re-read, return the winner (the one-active index already handles the
+      same-config race as 409; the key index is checked first).
+- [ ] Model column + `_integrity_error_fields` handling for the new index name.
+- [ ] Tests (real Postgres): replay returns same job after it finished; replay while active; key
+      reused for another config -> 422; no key -> unchanged (409 run_in_flight, new run after done);
+      keys are per user (another user's same key is independent); invalid key -> 422; migration
+      up/down via MigrationContext.
+### Phase 2 — bridgeleads-web
+- [ ] `createJob(..., { idempotencyKey })`; Quick start keeps one key per stranded attempt in
+      `_quick-start.ts` (reused across retries, cleared on success).
+- [ ] 409 `run_in_flight` from Quick start -> open `/live/{job_id}`, clear the stranded attempt.
+- [ ] Regenerate API types if the schema drift check needs it.
+
+## Risks
+- Deploy order: backend (migration + accepting the field) BEFORE the frontend sends it; an older
+  backend would 422 an unknown field? -> check JobCreate extra handling (extra="ignore" vs forbid).
+- Key retention: keys live as long as job rows (no TTL); uniqueness is per user, clients send UUIDs.
+
+---
+
 # Dedup scoped by record type (branch feat/dedup-by-record-type, off main a3bf9d83)
 
 Owner decision 2026-11-30: each record type is its own lead. Today delivered_records is UNIQUE(user_id, dedup_hash), so a property delivered as probate hides it from that user's later tax run. dedup_hash itself stays FROZEN (property_identity.legacy_strong_signature).
