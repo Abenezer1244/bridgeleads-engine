@@ -19,6 +19,80 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-04 — Sign-in page fixes: honest errors, focus, lost messages (FE #403, #405, #406)
+
+**Built / Shipped:** frontend only (bridgeleads-web `app/(auth)/` and `lib/password-length.ts`). Three phases, each
+merged after green CI and the owner's OK. Each production deploy was checked with `vercel inspect bridgeleads.io`,
+which showed it Ready on production: #403 merge f49847ee (dpl_F6UCk7su), #405 f574d8a1 (dpl_3e8kTiHM), #406
+8a3b249c (dpl_H1iTB7xo).
+- **#403 Honest errors.**
+  - Reset password used to call every error an "invalid link". It now matches the backend's exact 400 detail:
+    only "Invalid or expired reset link" and "Reset link already used" show the dead-link view; the two reuse
+    details say "Choose a password you haven't used recently."; a 422 shows "Check the password rules and try
+    again." (UI copy: a 422 can also come from other request validation); rate limits, outages and network errors
+    keep their own messages, and anything else stays generic.
+  - Confirm email: the frontend shows the dead-link view on 400 and "Changing your email isn't available right
+    now." on 404. This backend's `POST /auth/email/confirm` has no feature flag and never answers 404 itself; a 404
+    would come from outside the handler (for example a deployment without the route, or a proxy).
+  - Password length counts code points like the backend (`passwordLength`), 10–72, with one checklist item for
+    both bounds.
+  - Reset and verify ignore submit until the link token is read.
+  - On success the done view shows first. Sign-out then runs; no Sign in link appears while it is pending, and a
+    plain full-load link appears only if it fails.
+- **#405 Focus.** When a form is replaced (register "Check your email", the reset and confirm done views, the
+  invalid-link views), focus moves to the new h1. It uses `focusOnMount`, a module-level ref callback in
+  `_components/AuthMessage.tsx`, with `tabIndex={-1}` and the default `:focus-visible` ring kept.
+- **#406 Lost messages.**
+  - When the account was created but the session could not start, register set "Account created" and then
+    navigated, so the message was lost. Verify sent `?verified=1`, which login never read.
+  - Both now `router.replace` to `/login?account=created` or `/login?verified=1`.
+  - Login shows one notice, by precedence: deletion scheduled > email changed > password reset > account created >
+    verified without a session. It appears only in the password step, and the email field's `aria-describedby`
+    includes it.
+  - The register handoff runs before the plan-pick save, which it starts without awaiting.
+  - The forgot-password heading takes focus too.
+
+**Tried / Decided:**
+- Codex was consulted before code and reviewed every phase.
+- The owner skipped the username field on verify-email. The link token uses the pending-registration ID as `sub`
+  and carries no email address; showing the email would turn a valid link into a bearer credential that reads it.
+- Hydration warnings were closed as not reproduced: none on the six auth pages checked in Chromium on master.
+- The focus ring on a focused heading was kept (Codex). In the Chromium run, keyboard navigation showed the ring
+  and the tested mouse path did not.
+- A notice still reappears on reload or after backing out of MFA, as the existing ones did (Codex Low, not changed).
+
+**Failed / Blocked:**
+- Safari and VoiceOver were not tested; all browser checks ran in Chromium.
+- Rig dead ends:
+  - The first register and verify runs answered `/auth/register` on the backend port, but both post to the
+    same-origin `/api/session/login`.
+  - The sign-up test hit the generic error before submitting when its `GET /auth/config` stub omitted
+    `legal_versions`. The real endpoint returns `legal_versions.terms` and `legal_versions.privacy`.
+  - A stub that stalled every `crypto.subtle.digest` also stalled Next's client navigation. The stall had to target
+    only the plan-pick hash of the test email.
+
+**Caught & fixed:** Codex NO-GOs before merge:
+- a client `<Link>` on the done view let the old sign-out keep running after navigation
+- a Sign in opened in a new tab left the sign-out running in this tab
+- the register handoff still waited on the awaited plan-pick save
+- the login notice could go unannounced while focus sat on the email field
+
+**Pending / Handoff:**
+- Reported to the owner, not fixed (predates this work): `signOutSafely` in one tab can race a sign-in the user
+  starts by hand in another tab.
+- The merged `claude/auth-*` branches are still on GitHub. Deleting them is the owner's call (unassigned).
+
+**Facts learned:**
+- A password-reuse rejection from `POST /auth/reset-password` leaves the reset link unconsumed: retry with a
+  compliant password while the link is still valid and unused. A failure after the token is consumed can require
+  a new link even though the password did not change.
+- Register and verify-email post to the same-origin `/api/session/login` (`step: "register" | "verify-email"`).
+  `SESSION_START_FAILED` ("session-start-failed") means the account exists but no session started.
+- A module-level ref callback has a stable identity, so React 19 calls it on mount and not on every re-render
+  (development Strict Mode may replay it).
+
+---
+
 ## 2026-12-03 → 12-04 — Dashboard redesign: one headline, territory banner, design audit (FE #399–#402, #404)
 
 **Built / Shipped:** frontend only (bridgeleads-web `app/(dashboard)/dashboard/` plus the two dashboard notices,
