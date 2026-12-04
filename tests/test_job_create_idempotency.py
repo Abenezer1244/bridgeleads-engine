@@ -380,6 +380,23 @@ def test_migration_181_rebuilds_a_same_named_index_of_another_shape():
             mig._build_index(conn)
 
 
+def test_migration_181_refuses_a_name_owned_by_something_else():
+    """A table (or view, sequence...) holding the index's name in public would make
+    CREATE INDEX IF NOT EXISTS skip the build and the migration pass without the
+    guarantee. It must fail instead, and leave that object alone."""
+    mig = _mig181()
+    with _autocommit() as conn:
+        try:
+            conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS public.{mig._INDEX}"))
+            conn.execute(text(f"CREATE TABLE public.{mig._INDEX} (id int)"))
+            with pytest.raises(RuntimeError, match="not an index on public.jobs"):
+                mig._build_index(conn)
+            assert conn.execute(text(f"SELECT to_regclass('public.{mig._INDEX}')")).scalar()
+        finally:
+            conn.execute(text(f"DROP TABLE IF EXISTS public.{mig._INDEX}"))
+            mig._build_index(conn)
+
+
 def test_the_model_declares_what_the_migration_builds_and_autogenerate_skips_it():
     import re
 

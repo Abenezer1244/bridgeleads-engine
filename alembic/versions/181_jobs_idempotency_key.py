@@ -46,12 +46,16 @@ _CREATE = (
     f"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {_INDEX} "
     "ON public.jobs (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
 )
-_EXISTING = text(
-    "SELECT pg_get_indexdef(i.indexrelid), i.indisvalid FROM pg_class c "
-    "JOIN pg_index i ON i.indexrelid = c.oid "
-    "JOIN pg_class t ON t.oid = i.indrelid "
-    "JOIN pg_namespace n ON n.oid = t.relnamespace "
-    "WHERE n.nspname = 'public' AND t.relname = 'jobs' AND c.relname = :name"
+# Whatever owns this name in the public schema: (kind, table it indexes or NULL,
+# indexdef or NULL, valid or NULL). Names are unique per schema across tables,
+# indexes, sequences and views, so an unrelated object would silently satisfy
+# CREATE INDEX IF NOT EXISTS; it is refused instead.
+_OWNER = text(
+    "SELECT c.relkind, t.relname, pg_get_indexdef(i.indexrelid), i.indisvalid "
+    "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "LEFT JOIN pg_index i ON i.indexrelid = c.oid "
+    "LEFT JOIN pg_class t ON t.oid = i.indrelid "
+    "WHERE n.nspname = 'public' AND c.relname = :name"
 )
 
 
@@ -65,15 +69,27 @@ def _add_column(conn) -> None:
         conn.execute(text("RESET lock_timeout"))
 
 
+def _owner(conn):
+    return conn.execute(_OWNER, {"name": _INDEX}).first()
+
+
 def _build_index(conn) -> None:
-    existing = conn.execute(_EXISTING, {"name": _INDEX}).first()
-    if existing is not None and (not existing[1] or existing[0] != _INDEX_DEF):
-        conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS public.{_INDEX}"))
+    owner = _owner(conn)
+    if owner is not None and (owner[0] != "i" or owner[1] != "jobs"):
+        raise RuntimeError(
+            f"public.{_INDEX} exists and is not an index on public.jobs; refusing to touch it"
+        )
     conn.execute(text("SET lock_timeout = '5s'"))
     try:
+        if owner is not None and (not owner[3] or owner[2] != _INDEX_DEF):
+            # INVALID (an interrupted build) or another shape: rebuild it.
+            conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS public.{_INDEX}"))
         conn.execute(text(_CREATE))
     finally:
         conn.execute(text("RESET lock_timeout"))
+    built = _owner(conn)
+    if built is None or not built[3] or built[2] != _INDEX_DEF:
+        raise RuntimeError(f"public.{_INDEX} is not the valid unique index this migration builds")
 
 
 def _drop(conn) -> None:
