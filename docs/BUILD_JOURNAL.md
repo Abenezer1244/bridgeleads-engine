@@ -19,6 +19,64 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-04 — Idempotent run start: a lost "start run" answer can't make a second run (BE #716, FE #407)
+
+**Built / Shipped:** closes the open item from the dashboard redesign entry (a lost `POST /jobs` response could
+start a second run on retry). Both merged after green CI with the owner's OK, backend first.
+- **BE #716** (merge e2c6eabb, Railway api/worker/beat SUCCESS; log shows `Running upgrade 180 -> 181`).
+  - `POST /jobs` takes an optional `idempotency_key` (8–64 of `[A-Za-z0-9_-]`, body field because the BFF
+    forwards only content-type/accept). A repeat with the same key returns the job it already made, in any
+    status, and starts nothing; the same key for another scraper or trigger is 422 `idempotency_key_reused`.
+  - Migration 181: nullable `jobs.idempotency_key` + partial unique index `uq_jobs_user_idempotency_key
+    (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL`, built CONCURRENTLY under a 5 s lock_timeout,
+    restartable, rebuilds an invalid or wrong-shaped index, refuses a name owned by another object, verifies the
+    result. Listed in `CONCURRENT_INDEXES`.
+  - Replays have their own rate-limit zone `job_requests` (30/min) so a retry isn't refused by the 5/min create
+    limit; a 429 or a 409 `run_in_flight` with a key re-checks for a committed twin; a key-index 23505 race is
+    answered with the winner.
+  - `GET /jobs?scraper_config_id=` filters before the newest-100 limit (owner scope unchanged).
+- **FE #407** (merge c10de3dc, Vercel dpl_9W1rfmkr on bridgeleads.io / app. / www.).
+  - Quick start mints one key per intended run before creating the scraper, stores `{configId, key}` per user in
+    sessionStorage, and resends it on every retry.
+  - An unconfirmed start shows "Your quick scrape didn't finish starting. Continue"; Continue replays the key and
+    opens whatever run the attempt made. Only the attempt's own answer settles it (run, 404, or 422 key rotation).
+  - A record left by #404 (bare scraper id, no key) is marked legacy and looks up that scraper's runs with the new
+    filter before its first keyed start; an unscoped answer from an older API is refused and the record kept.
+
+**Tried / Decided:**
+- Header `Idempotency-Key` rejected: the BFF `/api/backend` proxy drops unknown headers.
+- Polling-based clearing of a stranded attempt (when a run for its scraper appears) was built and removed: it left
+  edge cases Codex kept finding (a run seen active that later fails; a scraper outside the 8 visible rows). One
+  Continue that replays the key covers every case.
+- Keys live for the life of the job row (no TTL); keyless callers (scheduler, batches, API users) are unchanged.
+
+**Failed / Blocked:**
+- First CI run of #716: 1 of 9,796 tests failed, `test_jobs_completed_count::test_a_stalled_limiter_proceeds_without_holding_a_db_transaction`
+  (`assert 1 == 0`, an idle-in-transaction connection seen during a 1 s window). Not reproduced locally in the same
+  file order; no earlier failure in CI history; this PR doesn't touch that endpoint. Re-ran the failed job, it
+  passed. Watch for a repeat: if it recurs it is a real timing flake to fix, not to re-run.
+- Running the backend tests locally against the rig DB wiped the rig user (shared `bridgeleads_idem_test`); had to
+  re-register, reseed and accept terms. Keep rig and pytest on separate databases.
+
+**Caught & fixed:** Codex: backend 3 passes, frontend 7 passes, plus a joint review of the filter. Notable:
+replay traffic counted against the create limit; a 429 hiding a committed twin; migration hardening (invalid
+index, name owned by another object); 409 catch too broad; key minted after scraper creation; stored values not
+validated; 422 retry loop; legacy #404 records starting a duplicate run; the legacy lookup limited to the newest
+100 runs; an older API ignoring the filter opening another scraper's run.
+
+**Pending / Handoff:**
+- Edge config, unchanged: nginx 5/min per-IP bucket on `/jobs`; prod Compose publishes port 8000 on all
+  interfaces.
+- The shared rate limiter retains rejected hits (pre-existing).
+- No recovery test under a non-BYPASSRLS role (needs the cutover roles).
+
+**Facts learned:**
+- React Query v5 runs options-level mutation callbacks after unmount; per-call `mutate(…, {onSettled})` ones don't.
+- `codex exec` needs `< /dev/null`; with `-i image` the prompt must go on stdin.
+- The FE regenerates API types from backend main, so a backend contract change must merge first.
+
+---
+
 ## 2026-12-04 — Sign-in page fixes: honest errors, focus, lost messages (FE #403, #405, #406)
 
 **Built / Shipped:** frontend only (bridgeleads-web `app/(auth)/` and `lib/password-length.ts`). Three phases, each
