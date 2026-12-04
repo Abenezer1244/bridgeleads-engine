@@ -275,9 +275,18 @@ async def list_jobs(
             "newest-100 window. The batch shows as one combined row instead."
         ),
     ),
+    scraper_config_id: uuid.UUID | None = Query(
+        None,
+        description=(
+            "Only this scraper's runs, filtered before the newest-100 limit, so a "
+            "scraper's runs are found however many newer runs the account has."
+        ),
+    ),
     db: AsyncSession = Depends(get_rls_db),
 ) -> list[JobResponse]:
     stmt = select(Job).where(Job.user_id == current_user.id)
+    if scraper_config_id is not None:
+        stmt = stmt.where(Job.scraper_config_id == str(scraper_config_id))
     if exclude_batch_children:
         # Filter batch children out BEFORE the LIMIT (Codex P1) — annotating
         # batch_id post-fetch would let a large batch's children fill the window
