@@ -3048,6 +3048,8 @@ class UsageResponse(BaseModel):
 class TrendPoint(BaseModel):
     date: str  # ISO date (YYYY-MM-DD) in ANALYTICS_TIMEZONE
     leads: int
+    # Of `leads`, those from a scraper's first productive run (see FirstRun).
+    first_run_leads: int = 0
 
 
 class RecordTypeCount(BaseModel):
@@ -3059,6 +3061,19 @@ class CountyCount(BaseModel):
     county: str  # lowercased county, or 'other' / 'unknown'
     state: str | None  # uppercased 2-letter, None for 'other'/'unknown' buckets
     leads: int
+
+
+class FirstRun(BaseModel):
+    """Leads in the window from a scraper's FIRST PRODUCTIVE RUN: the scraper's
+    earliest-created DONE job with at least one qualifying lead, all time. Such a
+    run usually loads a backlog, so the dashboard can tell it from the steady flow.
+    Recomputed on every read from the leads that qualify now. One entry per
+    county + state + record type (two scrapers with the same three are merged)."""
+    county: str | None  # lowercased; None when the scraper's county is missing
+    state: str | None  # uppercased
+    record_type: str  # 'unknown' when missing
+    first_day: str  # ISO local date of the run's first lead INSIDE the window
+    leads: int  # the run's leads inside the window
 
 
 class SkipTraceStats(BaseModel):
@@ -3075,3 +3090,5 @@ class AnalyticsSummary(BaseModel):
     by_record_type: list[RecordTypeCount]
     by_county: list[CountyCount]
     skip_trace: SkipTraceStats
+    # first_day asc, then leads desc, then county/state/type (missing last)
+    first_runs: list[FirstRun] = Field(default_factory=list)
