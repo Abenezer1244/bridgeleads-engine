@@ -1019,6 +1019,12 @@ class Job(Base):
     # POST /jobs / run-once), exempt because Postgres treats NULLs as distinct.
     # Mirrors BatchRun.scheduled_for + uq_batch_runs_occurrence.
     scheduled_for = Column(DateTime(timezone=True), nullable=True)
+    # Migration 181: the client's idempotency key for POST /jobs. A create whose
+    # response was lost can be retried with the same key and gets the original
+    # job back instead of a second run (even after that run finished). Unique per
+    # user (uq_jobs_user_idempotency_key, partial on NOT NULL). NULL = created
+    # without one: scheduled and batch runs, and clients that send none.
+    idempotency_key = Column(String(64), nullable=True)
 
     # PERF (migration 033): list_jobs filters user_id and orders by created_at.
     __table_args__ = (
@@ -1042,6 +1048,14 @@ class Job(Base):
             "scraper_config_id",
             "scheduled_for",
             unique=True,
+        ),
+        # Migration 181, built CONCURRENTLY (alembic/env.py CONCURRENT_INDEXES).
+        Index(
+            "uq_jobs_user_idempotency_key",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
     )
 

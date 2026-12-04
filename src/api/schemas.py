@@ -1596,6 +1596,13 @@ class BatchLeadsPage(BaseModel):
 class JobCreate(BaseModel):
     scraper_config_id: str = Field(max_length=64)  # UUID string
     trigger: str = Field(default="manual", max_length=16)  # manual | test
+    # Optional idempotency key (migration 181). Send one per intended run (a UUID)
+    # and reuse it when retrying a create whose response was lost: the original
+    # job comes back instead of a second run. A body field, not a header: the
+    # dashboard's same-origin proxy forwards only content-type and accept.
+    idempotency_key: str | None = Field(
+        default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
 
     @field_validator("trigger")
     @classmethod

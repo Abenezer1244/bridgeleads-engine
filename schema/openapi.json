@@ -3319,6 +3319,20 @@
       },
       "JobCreate": {
         "properties": {
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 8,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
           "scraper_config_id": {
             "maxLength": 64,
             "title": "Scraper Config Id",
