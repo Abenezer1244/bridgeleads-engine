@@ -135,10 +135,14 @@ async def analytics_summary(
     window: WindowDays = 30,
     db: AsyncSession = Depends(get_rls_db),
 ) -> AnalyticsSummary:
+    uid = current_user.id
+    # Auth and the RLS bind ran SQL, so a transaction is open. End it before waiting
+    # on Redis: a stalled limiter must not hold a database connection per dashboard
+    # load. The after_begin listener re-binds RLS when the first query opens the next.
+    await db.commit()
     # Per-route throttle (2 aggregate queries per call). Matches the read-endpoint
     # pattern in jobs.py; the app rate-limits per-route, not via global middleware.
-    await rate_limit(request, zone="general", identifier=current_user.id)
-    uid = current_user.id
+    await rate_limit(request, zone="general", identifier=uid)
     tz_name = settings.ANALYTICS_TIMEZONE
     tz = ZoneInfo(tz_name)
 

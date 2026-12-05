@@ -517,3 +517,48 @@ def test_rollup_collapses_missing_counties_into_one_unknown():
     assert [(c.county, c.state, c.leads) for c in by_county] == [("king", "WA", 5), ("unknown", None, 5)]
     assert [(t.record_type, t.leads) for t in by_type] == [("probate", 9), ("unknown", 1)]
     assert [(r.county, r.state, r.leads) for r in runs] == [("king", "WA", 4), (None, "OR", 3)]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_limiter_waits_without_an_open_transaction(
+    client, starter_user, starter_token, business_user, monkeypatch
+):
+    """A Redis stall must not pin a Postgres connection per dashboard load: when the
+    limiter is called, THIS request's session has no open transaction, and the queries
+    after it still answer with the caller's leads. (The RLS re-bind itself is proven
+    by tests/test_rls_guc_reapply.py; these queries also filter by user_id.)"""
+    from contextlib import asynccontextmanager
+    from importlib import import_module
+
+    from main import app
+
+    from src.db.session import get_db
+
+    analytics_routes = import_module("src.api.routes.analytics")
+    _seed_result(starter_user.id, county="king", state="WA", record_type="probate")
+    _seed_result(business_user.id, county="pierce", state="WA", record_type="probate")
+
+    sessions = []
+
+    async def capturing_get_db():
+        async with asynccontextmanager(get_db)() as session:
+            sessions.append(session)
+            yield session
+
+    seen = {}
+    real_rate_limit = analytics_routes.rate_limit
+
+    async def observed_rate_limit(request, *, zone, identifier):
+        seen["zone"] = zone
+        seen["in_transaction"] = [s.in_transaction() for s in sessions]
+        await real_rate_limit(request, zone=zone, identifier=identifier)
+
+    monkeypatch.setattr(analytics_routes, "rate_limit", observed_rate_limit)
+    monkeypatch.setitem(app.dependency_overrides, get_db, capturing_get_db)
+
+    body = await _summary(client, starter_token)
+    assert seen.get("zone") == "general", seen
+    assert seen["in_transaction"] == [False], seen  # one session: auth and RLS share it
+    assert sum(p["leads"] for p in body["trend"]) == 1
+    assert [(c["county"], c["leads"]) for c in body["by_county"]] == [("king", 1)]
