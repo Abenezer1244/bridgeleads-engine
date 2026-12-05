@@ -1,3 +1,40 @@
+# Dashboard lead charts redesign (2026-12-04; Phase 1 LIVE, Phase 2 in PRs, Phase 3 not started; owner OK needed per phase)
+
+Goal: the three lead charts (daily trend, top counties, record types) read correctly on real data: mostly-zero days with a few spikes from new counties loading their backlog. Inspiration: Vercel status / GitHub Pulse (a bar per day), Plausible (bar behind each row), Simple Analytics (labels on spike days), GitHub Pulse (one summary sentence).
+
+Codex consult 2026-12-04, reconciled:
+- A county's first lead day can NOT identify a backfill (a first run can span midnight; routine leads land the same day; a new record type in an old county is a second backfill). Use job attribution instead: a "first productive run" = the first DONE job (ordered by created_at, id) with at least one qualifying lead, per scraper config (= county + record type). Plain `first_lead_date` was dropped.
+- Excluding whole days for an "ongoing" comparison is wrong: subtract first-run leads in BOTH periods and keep every day.
+- One county-by-day aggregate statement feeds trend, county totals and ranks, so they can't disagree when a job flips to done between two queries.
+- Sparklines per row: deferred (90 bars in a tiny strip is unreadable; the 'other' row mixes counties).
+
+## Phase 1: frontend only (bridgeleads-web, 3 files, ships alone)
+- [x] LeadsTrendChart.tsx: LineChart -> BarChart, one bar per day; empty days stay empty; busiest-day marker kept with its text; keyboard walk of days + "Daily counts" table kept; all-zero window still shows the empty note.
+- [x] TopCountiesBars.tsx, RecordTypeMix.tsx: light bar behind each row (fill = share of the largest rendered row, since 'other' can be the largest), "227 · 30%" on the right (percent of the window total). Check narrow widths, long names, text contrast over the fill.
+- [x] Title (OWNER DECISION): keep "Leads down 69%" until Phase 3, or a neutral "Leads per day" now (Codex recommends neutral; it would also stop the extra 90-day fetch until Phase 3).
+- [x] Rig check (desktop + 375px, light + dark), tsc + eslint + build, Codex review, PR, CI, owner merge OK, verify prod.
+
+Phase 1 review: LIVE as bridgeleads-web #409 (f89a22e5, dpl_CWeYtkkZ). Owner chose the neutral title "Leads per day"; the 90-day comparison fetch and compareLast30/comparisonCopy were removed. Row fills and shares were done in RankedBars (_lib.tsx), not the two list files. Codex FAIL then PASS: share text moved to text-primary, chart-local --lead-bar (#004041 light / #52c4c3 dark) for 3:1 bars, Bar shape instead of the deprecated Cell. Not tested: Safari, real account data.
+
+## Phase 2: backend (bridgeleads-engine, 3 files: analytics.py, schemas.py, tests/test_analytics.py)
+- [x] One county-by-day aggregate (same base filters, tenant-scoped joins) derives trend, by_county and its ranking; top 8 ranked once by window total, ties broken by county then state; tail summed per day into 'other'.
+- [x] Additive fields: TrendPoint.first_run_leads (leads that day from first productive runs); AnalyticsSummary.first_runs: [{county, state, record_type, first_day, leads}] (all such runs whose leads fall in the window, computed BEFORE the top-8 fold); CountyCount.daily is NOT added (no sparklines yet).
+- [x] Pre-existing bug found by Codex (owner OK, fixed in 2b): NULL-county rows group by state, so the API can emit several 'unknown' rows. Collapse to one.
+- [ ] Performance: EXPLAIN (ANALYZE, BUFFERS) of the first-productive-run lookup on the largest tenant, read-only on production, before merge. Eligibility looked up only for configs that have leads in the window.
+- [x] Tests (real test DB): first run spanning midnight; routine leads on a first-run day; new record type in an existing county; first run of a county folded into 'other'; tie across states at rank 8; a config's earlier DONE job with zero qualifying leads is skipped; sum(trend) == sum(by_county); cross-tenant isolation (another user's earlier job never makes a run "not first").
+- [ ] Self-review + security §14, Codex review, PR, CI, owner merge OK, deploy check.
+
+Phase 2 review (2026-12-04): built, split in two PRs for the 5-file rule. 2a = migration 182 partial index jobs(user_id, scraper_config_id, created_at, id) WHERE status='done' (CONCURRENTLY, pattern of 178) + model + env.py + tests. 2b = one grouped statement (win CTE -> per-scraper LATERAL first-productive-run probe on plain `results` -> MATERIALIZED first_jobs -> group by day/scraper/first BEFORE the scraper_configs join), pure _rollup, additive schema (first_run_leads, first_runs), openapi.json, 8 new tests. Fixed the one-'unknown'-per-state bug. Synthetic EXPLAIN (local): 24-65 ms normal account; 200-scraper/70k-row account 24 ms (30d) / 177 ms (90d), also under force_generic_plan. Dead ends: inlined first_jobs CTE ran the probe per lead (36,520x, 10 s); per-lead scraper_configs join cost ~400 ms; status bound as a parameter would defeat the partial index in a generic plan (now a SQL literal). Codex: consult reconciled, review FAIL -> fixed -> PASS. OPEN GATE (Codex High): production EXPLAIN before merging 2b. The app role has RLS enforced and users is not readable to it, so the owner's account id is needed; or the owner accepts the synthetic evidence. Integration tests are excluded from CI's default run; run locally on a guarded test DB (17 analytics, 216 job/analytics tests pass).
+
+## Phase 3: frontend (after Phase 2 is live; <=5 files: api-types.generated.ts, lib/api.ts, LeadsTrendChart.tsx, _lib.tsx, page.tsx)
+- [ ] One marker per first-run day; county and record type in the tooltip and in a text list for screen readers.
+- [ ] Summary sentence: "759 leads in 30 days; 455 came from first runs of 3 new scrapers."
+- [ ] Optional (OWNER DECISION): "Ongoing leads up/down X%" with first-run leads subtracted in both periods (from the same 90-day answer).
+- [ ] Old-response guard: missing new fields -> Phase 1 chart, no crash.
+- [ ] Same verification and ship steps as Phase 1.
+
+---
+
 # Idempotent run start: POST /jobs idempotency key (branch feat/job-create-idempotency, off main 8d46116c)
 
 Owner, 2026-12-04: close the dashboard's last open item — a lost POST /jobs response plus a retry must

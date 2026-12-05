@@ -7,15 +7,21 @@ through jobs -> scraper_configs (tenant-scoped on every hop); missing metadata
 buckets as 'unknown'. No PII is read: phone/email presence is a NULL check on
 the encrypted scalar columns. Queries run sequentially on the one async session
 (the session is not concurrency-safe).
+
+The trend, the record-type mix, the county ranking and the first-run figures all
+come from ONE grouped statement, so they always describe the same set of leads: a
+job finishing between two separate statements used to make their totals disagree.
 """
-from datetime import datetime, time, timedelta
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BeforeValidator
-from sqlalchemy import Select, and_, func, select
+from sqlalchemy import and_, func, literal, literal_column, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from src.api.auth import CurrentUser
 from src.api.deps import get_rls_db
@@ -24,6 +30,7 @@ from src.api.middleware import rate_limit
 from src.api.schemas import (
     AnalyticsSummary,
     CountyCount,
+    FirstRun,
     RecordTypeCount,
     SkipTraceStats,
     TrendPoint,
@@ -55,16 +62,70 @@ def _coerce_window(value: object) -> object:
 WindowDays = Annotated[Literal[30, 90], BeforeValidator(_coerce_window), Query()]
 
 
-def _with_meta_join(stmt: Select, uid: str) -> Select:
-    """LEFT JOIN results -> jobs -> scraper_configs, tenant-scoped on every hop."""
-    return (
-        stmt.select_from(Result)
-        .outerjoin(Job, and_(Job.id == Result.job_id, Job.user_id == uid))
-        .outerjoin(
-            ScraperConfig,
-            and_(ScraperConfig.id == Job.scraper_config_id, ScraperConfig.user_id == uid),
+# One grouped row of the summary statement: local day, county (lower, or None),
+# state (upper, or None), record type ('unknown' when missing), whether the lead
+# came from its scraper's first productive run, and the lead count.
+SummaryRow = tuple[date, str | None, str | None, str, bool, int]
+
+
+def _rollup(
+    rows: list[SummaryRow], start: date, window: int
+) -> tuple[list[TrendPoint], list[RecordTypeCount], list[CountyCount], list[FirstRun]]:
+    """Every figure from the same grouped rows. Several rows share a day (they
+    differ by county, type or first-run), so every count is ADDED, never assigned.
+
+    by_county: known counties ranked once by window total, then county, then state
+    (missing state last); the top 8 kept, the rest summed into ONE 'other' row, and
+    every row with a missing county summed into ONE 'unknown' row (it used to be one
+    'unknown' per state). Order: named, then 'other', then 'unknown'.
+    first_runs: grouped by county + state + type BEFORE the fold, so a first run in
+    a county folded into 'other' is still listed."""
+    day_total: dict[date, int] = defaultdict(int)
+    day_first: dict[date, int] = defaultdict(int)
+    by_type: dict[str, int] = defaultdict(int)
+    by_place: dict[tuple[str, str | None], int] = defaultdict(int)
+    unknown = 0
+    runs: dict[tuple[str | None, str | None, str], list] = {}
+    for day, county, state, rt, first, n in rows:
+        day_total[day] += n
+        by_type[rt] += n
+        if county is None:
+            unknown += n
+        else:
+            by_place[(county, state)] += n
+        if first:
+            day_first[day] += n
+            run = runs.setdefault((county, state, rt), [day, 0])
+            run[0] = min(run[0], day)
+            run[1] += n
+
+    trend = []
+    for i in range(window):
+        d = start + timedelta(days=i)
+        trend.append(TrendPoint(date=d.isoformat(), leads=day_total[d], first_run_leads=day_first[d]))
+
+    by_record_type = [
+        RecordTypeCount(record_type=rt, leads=n)
+        for rt, n in sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    ranked = sorted(by_place.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1] is None, kv[0][1] or ""))
+    by_county = [CountyCount(county=c, state=st, leads=n) for (c, st), n in ranked[:_TOP_COUNTIES]]
+    other = sum(n for _, n in ranked[_TOP_COUNTIES:])
+    if other:
+        by_county.append(CountyCount(county="other", state=None, leads=other))
+    if unknown:
+        by_county.append(CountyCount(county="unknown", state=None, leads=unknown))
+
+    first_runs = [
+        FirstRun(county=c, state=st, record_type=rt, first_day=d.isoformat(), leads=n)
+        for (c, st, rt), (d, n) in sorted(
+            runs.items(),
+            key=lambda kv: (kv[1][0], -kv[1][1], kv[0][0] is None, kv[0][0] or "",
+                            kv[0][1] is None, kv[0][1] or "", kv[0][2]),
         )
-    )
+    ]
+    return trend, by_record_type, by_county, first_runs
 
 
 @router.get("/summary", response_model=AnalyticsSummary)
@@ -74,10 +135,14 @@ async def analytics_summary(
     window: WindowDays = 30,
     db: AsyncSession = Depends(get_rls_db),
 ) -> AnalyticsSummary:
-    # Per-route throttle (4 aggregate queries per call). Matches the read-endpoint
-    # pattern in jobs.py; the app rate-limits per-route, not via global middleware.
-    await rate_limit(request, zone="general", identifier=current_user.id)
     uid = current_user.id
+    # Auth and the RLS bind ran SQL, so a transaction is open. End it before waiting
+    # on Redis: a stalled limiter must not hold a database connection per dashboard
+    # load. The after_begin listener re-binds RLS when the first query opens the next.
+    await db.commit()
+    # Per-route throttle (2 aggregate queries per call). Matches the read-endpoint
+    # pattern in jobs.py; the app rate-limits per-route, not via global middleware.
+    await rate_limit(request, zone="general", identifier=uid)
     tz_name = settings.ANALYTICS_TIMEZONE
     tz = ZoneInfo(tz_name)
 
@@ -114,65 +179,99 @@ async def analytics_summary(
         local_day <= today,
     )
 
-    # 1. trend — results only, grouped by local day.
-    trend_rows = (
-        await db.execute(
-            select(local_day.label("day"), func.count().label("n"))
-            .where(*base)
-            .group_by("day")
+    # 1. The window's leads, then each of their scrapers' FIRST PRODUCTIVE RUN: the
+    # earliest-created DONE job (created_at, then id) with at least one qualifying
+    # lead, all time. A DONE job whose rows are all duplicates or not actionable is
+    # skipped. created_at is queue order: a later-queued job that finishes first
+    # owns the first-run leads until the earlier one completes with a qualifying
+    # lead. One ordered probe per scraper (LATERAL ... LIMIT 1), so a scraper with
+    # hundreds of runs stops at its first productive one.
+    win = select(Result.job_id.label("job_id"), local_day.label("day")).where(*base).cte("win")
+    cfg = (
+        select(Job.scraper_config_id.label("config_id"))
+        .select_from(win.join(Job, and_(Job.id == win.c.job_id, Job.user_id == uid)))
+        .distinct()
+        .cte("cfg")
+    )
+    run = aliased(Job, name="run")
+    # The plain `results` table, not an alias: actionable_condition() is written
+    # against it (qualified_condition() names it literally). Correlated only to the
+    # candidate run, so the predicate is tested on that run's own rows.
+    qualifying = (
+        select(literal(1))
+        .select_from(Result)
+        .where(
+            Result.job_id == run.id,
+            Result.user_id == uid,
+            Result.is_duplicate.is_(False),
+            actionable_condition(),
         )
-    ).all()
-    counts_by_day = {r.day.isoformat(): r.n for r in trend_rows}
-    trend = [
-        TrendPoint(
-            date=(d := (start + timedelta(days=i)).isoformat()),
-            leads=counts_by_day.get(d, 0),
+        .correlate(run)
+    )
+    first_run = (
+        select(run.id.label("job_id"))
+        .where(
+            run.user_id == uid,
+            run.scraper_config_id == cfg.c.config_id,
+            # A SQL literal, not a bound parameter: a generic prepared plan can only
+            # use the partial index (migration 182, WHERE status = 'done') when the
+            # predicate is visible in the statement itself.
+            run.status == literal_column("'done'"),
+            qualifying.exists(),
         )
-        for i in range(window)
-    ]
+        .order_by(run.created_at, run.id)
+        .limit(1)
+        .lateral("first_run")
+    )
+    # MATERIALIZED: the planner estimates `win` at about one row (the actionable
+    # predicate defeats its estimate), and an inlined lookup was re-run for every
+    # lead in a nested loop: 36k probes instead of 40 on a synthetic account
+    # (EXPLAIN, 2026-12-04). Computed once, it is one probe per scraper.
+    first_jobs = (
+        select(first_run.c.job_id)
+        .select_from(cfg.join(first_run, true()))
+        .cte("first_jobs")
+        .prefix_with("MATERIALIZED")
+    )
 
-    # 2. by_record_type
-    rt_col = func.coalesce(ScraperConfig.record_type, "unknown")
-    rt_rows = (
-        await db.execute(
-            _with_meta_join(select(rt_col.label("rt"), func.count().label("n")), uid)
-            .where(*base)
-            .group_by("rt")
-            .order_by(func.count().desc(), rt_col.asc())
+    # Grouped by (day, scraper, first run) BEFORE the scraper metadata is joined:
+    # the planner under-estimates `win` and joined scraper_configs once per lead
+    # through the user_id index (about 400 ms for 12k leads on a 200-scraper
+    # synthetic account, EXPLAIN 2026-12-04); grouped first, that join sees a
+    # few rows per day.
+    is_first = first_jobs.c.job_id.isnot(None)
+    grouped = (
+        select(
+            win.c.day.label("day"),
+            Job.scraper_config_id.label("config_id"),
+            is_first.label("first_run"),
+            func.count().label("n"),
         )
-    ).all()
-    by_record_type = [RecordTypeCount(record_type=r.rt, leads=r.n) for r in rt_rows]
-
-    # 3. by_county — county+state key; top 8 then fold the tail into 'other'.
-    # NULL county (missing metadata) is emitted separately and does NOT consume
-    # a top-8 rank slot — it goes straight to the 'unknown' bucket.
+        .select_from(
+            win.outerjoin(Job, and_(Job.id == win.c.job_id, Job.user_id == uid))
+            .outerjoin(first_jobs, first_jobs.c.job_id == win.c.job_id)
+        )
+        .group_by(win.c.day, Job.scraper_config_id, is_first)
+        .subquery("grouped")
+    )
     county_col = func.lower(ScraperConfig.county)
     state_col = func.upper(ScraperConfig.state)
-    county_rows = (
+    rt_col = func.coalesce(ScraperConfig.record_type, "unknown")
+    rows = (
         await db.execute(
-            _with_meta_join(
-                select(county_col.label("c"), state_col.label("s"), func.count().label("n")),
-                uid,
+            select(grouped.c.day, county_col, state_col, rt_col, grouped.c.first_run, func.sum(grouped.c.n))
+            .select_from(
+                grouped.outerjoin(
+                    ScraperConfig,
+                    and_(ScraperConfig.id == grouped.c.config_id, ScraperConfig.user_id == uid),
+                )
             )
-            .where(*base)
-            .group_by("c", "s")
-            .order_by(func.count().desc(), county_col.asc())
+            .group_by(grouped.c.day, county_col, state_col, rt_col, grouped.c.first_run)
         )
     ).all()
-    by_county: list[CountyCount] = []
-    other = 0
-    rank = 0
-    for r in county_rows:
-        if r.c is None:  # missing metadata (safety net; ~never with the NOT NULL FK chain)
-            by_county.append(CountyCount(county="unknown", state=None, leads=r.n))
-            continue
-        if rank < _TOP_COUNTIES:
-            by_county.append(CountyCount(county=r.c, state=r.s, leads=r.n))
-            rank += 1
-        else:
-            other += r.n
-    if other:
-        by_county.append(CountyCount(county="other", state=None, leads=other))
+    trend, by_record_type, by_county, first_runs = _rollup(
+        [(r[0], r[1], r[2], r[3], bool(r[4]), int(r[5])) for r in rows], start, window
+    )
 
     # 4. skip_trace — results only; presence = scalar primary IS NOT NULL.
     # Verified: phone/email absent == SQL NULL in the skip-trace writer.
@@ -210,4 +309,5 @@ async def analytics_summary(
         by_record_type=by_record_type,
         by_county=by_county,
         skip_trace=skip_trace,
+        first_runs=first_runs,
     )

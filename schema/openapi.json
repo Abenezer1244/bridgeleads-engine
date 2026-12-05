@@ -294,6 +294,13 @@
             "title": "By Record Type",
             "type": "array"
           },
+          "first_runs": {
+            "items": {
+              "$ref": "#/components/schemas/FirstRun"
+            },
+            "title": "First Runs",
+            "type": "array"
+          },
           "skip_trace": {
             "$ref": "#/components/schemas/SkipTraceStats"
           },
@@ -3259,6 +3266,54 @@
           }
         },
         "title": "FieldsConfig",
+        "type": "object"
+      },
+      "FirstRun": {
+        "description": "Leads in the window from a scraper's FIRST PRODUCTIVE RUN: the scraper's\nearliest-created DONE job with at least one qualifying lead, all time. Such a\nrun usually loads a backlog, so the dashboard can tell it from the steady flow.\nRecomputed on every read from the leads that qualify now. One entry per\ncounty + state + record type (two scrapers with the same three are merged).",
+        "properties": {
+          "county": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "County"
+          },
+          "first_day": {
+            "title": "First Day",
+            "type": "string"
+          },
+          "leads": {
+            "title": "Leads",
+            "type": "integer"
+          },
+          "record_type": {
+            "title": "Record Type",
+            "type": "string"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          }
+        },
+        "required": [
+          "county",
+          "state",
+          "record_type",
+          "first_day",
+          "leads"
+        ],
+        "title": "FirstRun",
         "type": "object"
       },
       "ForgotPasswordRequest": {
@@ -6450,6 +6505,11 @@
           "date": {
             "title": "Date",
             "type": "string"
+          },
+          "first_run_leads": {
+            "default": 0,
+            "title": "First Run Leads",
+            "type": "integer"
           },
           "leads": {
             "title": "Leads",
