@@ -1031,6 +1031,13 @@ class Job(Base):
         Index("ix_jobs_user_created", "user_id", "created_at"),
         # Migration 178: GET /jobs/completed-count, a per-account finished_at range.
         Index("ix_jobs_user_status_finished", "user_id", "status", "finished_at"),
+        # Migration 182: /analytics/summary's first-productive-run lookup reads one
+        # scraper's DONE runs in (created_at, id) order and stops at the first match.
+        Index(
+            "ix_jobs_user_config_done_created",
+            "user_id", "scraper_config_id", "created_at", "id",
+            postgresql_where=text("status = 'done'"),
+        ),
         # UNIQUE(id, user_id) is what lets contact_lookup_actions reference a job
         # via a tenant-scoped COMPOSITE FK (migration 101, finding 16-1). id is
         # already unique (PK); this exists solely to be the FK target. Unlike the

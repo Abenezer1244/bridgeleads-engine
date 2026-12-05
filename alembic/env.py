@@ -93,6 +93,7 @@ CONCURRENT_INDEXES = {
     "ix_pending_skip_trace_account_spent",    # migration 105, CONCURRENTLY
     "ix_jobs_user_status_finished",           # migration 178, CONCURRENTLY
     "uq_jobs_user_idempotency_key",           # migration 181, CONCURRENTLY
+    "ix_jobs_user_config_done_created",       # migration 182, CONCURRENTLY
 }
 
 
