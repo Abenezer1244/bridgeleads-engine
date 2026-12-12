@@ -1,4 +1,4 @@
-# Dashboard lead charts redesign (2026-12-04; Phase 1 LIVE, Phase 2 in PRs, Phase 3 not started; owner OK needed per phase)
+# Dashboard lead charts redesign (2026-12-04 → 12-12; ALL PHASES LIVE, see BUILD_JOURNAL)
 
 Goal: the three lead charts (daily trend, top counties, record types) read correctly on real data: mostly-zero days with a few spikes from new counties loading their backlog. Inspiration: Vercel status / GitHub Pulse (a bar per day), Plausible (bar behind each row), Simple Analytics (labels on spike days), GitHub Pulse (one summary sentence).
 
@@ -20,18 +20,20 @@ Phase 1 review: LIVE as bridgeleads-web #409 (f89a22e5, dpl_CWeYtkkZ). Owner cho
 - [x] One county-by-day aggregate (same base filters, tenant-scoped joins) derives trend, by_county and its ranking; top 8 ranked once by window total, ties broken by county then state; tail summed per day into 'other'.
 - [x] Additive fields: TrendPoint.first_run_leads (leads that day from first productive runs); AnalyticsSummary.first_runs: [{county, state, record_type, first_day, leads}] (all such runs whose leads fall in the window, computed BEFORE the top-8 fold); CountyCount.daily is NOT added (no sparklines yet).
 - [x] Pre-existing bug found by Codex (owner OK, fixed in 2b): NULL-county rows group by state, so the API can emit several 'unknown' rows. Collapse to one.
-- [ ] Performance: EXPLAIN (ANALYZE, BUFFERS) of the first-productive-run lookup on the largest tenant, read-only on production, before merge. Eligibility looked up only for configs that have leads in the window.
+- [x] Performance: EXPLAIN (ANALYZE, BUFFERS) of the first-productive-run lookup on the largest tenant, read-only on production, before merge. Eligibility looked up only for configs that have leads in the window.
 - [x] Tests (real test DB): first run spanning midnight; routine leads on a first-run day; new record type in an existing county; first run of a county folded into 'other'; tie across states at rank 8; a config's earlier DONE job with zero qualifying leads is skipped; sum(trend) == sum(by_county); cross-tenant isolation (another user's earlier job never makes a run "not first").
-- [ ] Self-review + security §14, Codex review, PR, CI, owner merge OK, deploy check.
+- [x] Self-review + security §14, Codex review, PR, CI, owner merge OK, deploy check.
 
 Phase 2 review (2026-12-04): built, split in two PRs for the 5-file rule. 2a = migration 182 partial index jobs(user_id, scraper_config_id, created_at, id) WHERE status='done' (CONCURRENTLY, pattern of 178) + model + env.py + tests. 2b = one grouped statement (win CTE -> per-scraper LATERAL first-productive-run probe on plain `results` -> MATERIALIZED first_jobs -> group by day/scraper/first BEFORE the scraper_configs join), pure _rollup, additive schema (first_run_leads, first_runs), openapi.json, 8 new tests. Fixed the one-'unknown'-per-state bug. Synthetic EXPLAIN (local): 24-65 ms normal account; 200-scraper/70k-row account 24 ms (30d) / 177 ms (90d), also under force_generic_plan. Dead ends: inlined first_jobs CTE ran the probe per lead (36,520x, 10 s); per-lead scraper_configs join cost ~400 ms; status bound as a parameter would defeat the partial index in a generic plan (now a SQL literal). Codex: consult reconciled, review FAIL -> fixed -> PASS. OPEN GATE (Codex High): production EXPLAIN before merging 2b. The app role has RLS enforced and users is not readable to it, so the owner's account id is needed; or the owner accepts the synthetic evidence. Integration tests are excluded from CI's default run; run locally on a guarded test DB (17 analytics, 216 job/analytics tests pass).
 
 ## Phase 3: frontend (after Phase 2 is live; <=5 files: api-types.generated.ts, lib/api.ts, LeadsTrendChart.tsx, _lib.tsx, page.tsx)
-- [ ] One marker per first-run day; county and record type in the tooltip and in a text list for screen readers.
-- [ ] Summary sentence: "759 leads in 30 days; 455 came from first runs of 3 new scrapers."
-- [ ] Optional (OWNER DECISION): "Ongoing leads up/down X%" with first-run leads subtracted in both periods (from the same 90-day answer).
-- [ ] Old-response guard: missing new fields -> Phase 1 chart, no crash.
-- [ ] Same verification and ship steps as Phase 1.
+- [x] One marker per first-run day; county and record type in the tooltip and in a text list for screen readers.
+- [x] Summary sentence: "759 leads in 30 days; 455 came from first runs of 3 new scrapers."
+- [x] Optional (OWNER DECISION): "Ongoing leads up/down X%" with first-run leads subtracted in both periods (from the same 90-day answer).
+- [x] Old-response guard: missing new fields -> Phase 1 chart, no crash.
+- [x] Same verification and ship steps as Phase 1.
+
+Phase 2/3 review (2026-12-12): LIVE. BE #719 (migration 182), #720 (one statement + first runs), #723 (per-day first-run counts), #724 (ongoing comparison, periods end yesterday); FE #416 (first-run marks), #417 (per-day names), #418 (ongoing line), #419 (arrow-key announcements). Production EXPLAIN on the owner's account (read-only): 30d 21 ms, 90d 130 ms. Codex reviewed every PR; all findings fixed before merge. Not tested: real screen reader, Safari.
 
 ---
 
