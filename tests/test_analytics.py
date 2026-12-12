@@ -682,3 +682,23 @@ async def test_ongoing_comparison_history_starts_on_the_baseline_first_day(clien
     _leads(uid, _job(uid, sc, _at(59, 1)), _at(59, 2), 3)
     cmp = (await _summary(client, starter_token))["ongoing_comparison"]
     assert cmp["history_complete"] is False
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ongoing_comparison_history_ignores_today(client, starter_user, starter_token):
+    """An older scraper's lead TODAY must not open the history gate of two closed
+    periods: only scrapers with leads inside the periods count."""
+    uid = starter_user.id
+    old = _config(uid, county="pierce")
+    _leads(uid, _job(uid, old, _at(80)), _at(80), 2)  # before both periods
+    young = _config(uid)
+    _leads(uid, _job(uid, young, _at(50)), _at(50), 1)  # first run inside the baseline
+    _leads(uid, _job(uid, young, _at(40)), _at(40), 25)
+    _leads(uid, _job(uid, young, _at(5)), _at(5), 30)
+
+    cmp = (await _summary(client, starter_token))["ongoing_comparison"]
+    assert cmp["history_complete"] is False
+    _leads(uid, _job(uid, old, _at(0, 1)), _at(0, 2), 1)
+    cmp_after = (await _summary(client, starter_token))["ongoing_comparison"]
+    assert cmp_after == cmp

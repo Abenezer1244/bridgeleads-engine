@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BeforeValidator
-from sqlalchemy import and_, func, literal, literal_column, select, true
+from sqlalchemy import and_, false, func, literal, literal_column, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -102,12 +102,14 @@ def _rollup(
     totals = {cur: [0, 0], prev: [0, 0]}
     first_ever: date | None = None
     for day, county, state, rt, first, n, first_at in rows:
-        if first_at is not None and (first_ever is None or first_at < first_ever):
-            first_ever = first_at
         for (lo, hi), t in totals.items():
             if lo <= day <= hi:
                 t[0] += n
                 t[1] += n if first else 0
+                # Only scrapers with leads in a period speak for its history: a
+                # lead today must not change a comparison of two closed periods.
+                if first_at is not None and (first_ever is None or first_at < first_ever):
+                    first_ever = first_at
         if day < start:
             continue
         day_total[day] += n
@@ -281,21 +283,20 @@ async def analytics_summary(
     # through the user_id index (about 400 ms for 12k leads on a 200-scraper
     # synthetic account, EXPLAIN 2026-12-04); grouped first, that join sees a
     # few rows per day.
-    is_first = first_jobs.c.job_id.isnot(None)
-    # The same CTE again, by scraper: when its first productive run was queued.
-    scraper_first = first_jobs.alias("scraper_first")
+    # Joined once, by scraper: whether the lead's job IS its first productive run,
+    # and when that run was queued (for the comparison's history gate).
+    is_first = func.coalesce(first_jobs.c.job_id == win.c.job_id, false())
     grouped = (
         select(
             win.c.day.label("day"),
             Job.scraper_config_id.label("config_id"),
             is_first.label("first_run"),
             func.count().label("n"),
-            func.min(scraper_first.c.created_at).label("first_at"),
+            func.min(first_jobs.c.created_at).label("first_at"),
         )
         .select_from(
             win.outerjoin(Job, and_(Job.id == win.c.job_id, Job.user_id == uid))
-            .outerjoin(first_jobs, first_jobs.c.job_id == win.c.job_id)
-            .outerjoin(scraper_first, scraper_first.c.config_id == Job.scraper_config_id)
+            .outerjoin(first_jobs, first_jobs.c.config_id == Job.scraper_config_id)
         )
         .group_by(win.c.day, Job.scraper_config_id, is_first)
         .subquery("grouped")
