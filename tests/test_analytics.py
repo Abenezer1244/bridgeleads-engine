@@ -355,6 +355,14 @@ async def _summary(client, token: str, window: int = 30) -> dict:
         for d in f["days"]:
             named[d["date"]] += d["leads"]
     assert named == {p["date"]: p["first_run_leads"] for p in body["trend"]}
+    # The comparison: two complete-day periods of the window's length, back to back,
+    # the current one ending yesterday.
+    cmp = body["ongoing_comparison"]
+    w = body["window_days"]
+    assert (cmp["current"]["start"], cmp["current"]["end"]) == (_day(w), _day(1))
+    assert (cmp["previous"]["start"], cmp["previous"]["end"]) == (_day(2 * w), _day(w + 1))
+    for period in (cmp["current"], cmp["previous"]):
+        assert 0 <= period["first_run_leads"] <= period["leads"]
     return body
 
 
@@ -550,12 +558,12 @@ def test_rollup_collapses_missing_counties_into_one_unknown():
     on a shared day are added, never overwritten."""
     d = date(2026, 11, 20)
     rows = [
-        (d, None, "WA", "probate", False, 2),
-        (d, None, "OR", "probate", True, 3),
-        (d, "king", "WA", "unknown", False, 1),
-        (d, "king", "WA", "probate", True, 4),
+        (d, None, "WA", "probate", False, 2, None),
+        (d, None, "OR", "probate", True, 3, None),
+        (d, "king", "WA", "unknown", False, 1, None),
+        (d, "king", "WA", "probate", True, 4, None),
     ]
-    trend, by_type, by_county, runs = _rollup(rows, d, 1)
+    trend, by_type, by_county, runs, _ = _rollup(rows, d, 1)
     assert [(p.leads, p.first_run_leads) for p in trend] == [(10, 7)]
     assert [(c.county, c.state, c.leads) for c in by_county] == [("king", "WA", 5), ("unknown", None, 5)]
     assert [(t.record_type, t.leads) for t in by_type] == [("probate", 9), ("unknown", 1)]
@@ -606,3 +614,91 @@ async def test_limiter_waits_without_an_open_transaction(
     assert seen["in_transaction"] == [False], seen  # one session: auth and RLS share it
     assert sum(p["leads"] for p in body["trend"]) == 1
     assert [(c["county"], c["leads"]) for c in body["by_county"]] == [("king", 1)]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ongoing_comparison_periods_and_split(client, starter_user, starter_token):
+    """30 days: current is days 30..1, previous 60..31. Today counts only in the
+    window; day 61 counts nowhere. First-run leads are counted apart."""
+    uid = starter_user.id
+    sc = _config(uid)
+    first = _job(uid, sc, _at(70))
+    _leads(uid, first, _at(70), 3)  # before both periods
+    for days_ago, n in ((61, 50), (60, 2), (31, 4), (30, 8), (1, 16), (0, 32)):
+        _leads(uid, _job(uid, sc, _at(days_ago, 6)), _at(days_ago, 9), n)
+    tax = _config(uid, record_type="tax_delinquent")
+    _leads(uid, _job(uid, tax, _at(45)), _at(45), 5)  # a first run in the previous period
+    _leads(uid, _job(uid, tax, _at(10)), _at(10), 7)  # tax's second run: ongoing
+
+    body = await _summary(client, starter_token)
+    cmp = body["ongoing_comparison"]
+    assert (cmp["previous"]["leads"], cmp["previous"]["first_run_leads"]) == (2 + 4 + 5, 5)
+    assert (cmp["current"]["leads"], cmp["current"]["first_run_leads"]) == (8 + 16 + 7, 0)
+    assert cmp["history_complete"] is True
+    # The window's own figures still start 29 days ago and include today.
+    assert sum(p["leads"] for p in body["trend"]) == 16 + 32 + 7
+
+    body = await _summary(client, starter_token, window=90)
+    cmp = body["ongoing_comparison"]
+    assert (cmp["current"]["leads"], cmp["current"]["first_run_leads"]) == (2 + 4 + 5 + 8 + 16 + 7 + 3 + 50, 5 + 3)
+    assert (cmp["previous"]["leads"], cmp["history_complete"]) == (0, False)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ongoing_comparison_young_account_is_not_complete(client, starter_user, starter_token):
+    """The only scraper's first productive run is inside the previous period, so
+    the baseline did not have a scraper delivering for all of it."""
+    uid = starter_user.id
+    sc = _config(uid)
+    _leads(uid, _job(uid, sc, _at(59)), _at(59), 4)
+    _leads(uid, _job(uid, sc, _at(5)), _at(5), 6)
+
+    cmp = (await _summary(client, starter_token))["ongoing_comparison"]
+    assert cmp["history_complete"] is False
+    assert (cmp["previous"]["leads"], cmp["previous"]["first_run_leads"]) == (4, 4)
+    assert (cmp["current"]["leads"], cmp["current"]["first_run_leads"]) == (6, 0)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ongoing_comparison_history_starts_on_the_baseline_first_day(client, starter_user, starter_token):
+    """A first run queued on the previous period's first day is a complete history;
+    an unproductive earlier run does not count."""
+    uid = starter_user.id
+    sc = _config(uid)
+    _leads(uid, _job(uid, sc, _at(80)), _at(80), 1, is_duplicate=True)
+    _leads(uid, _job(uid, sc, _at(60, 1)), _at(60, 2), 3)
+
+    cmp = (await _summary(client, starter_token))["ongoing_comparison"]
+    assert cmp["history_complete"] is True
+    assert cmp["previous"]["first_run_leads"] == 3
+
+    with system_sync_session() as db:
+        db.execute(text("DELETE FROM results WHERE user_id = :u AND created_at > :t"),
+                   {"u": uid, "t": _at(70)})
+        db.commit()
+    _leads(uid, _job(uid, sc, _at(59, 1)), _at(59, 2), 3)
+    cmp = (await _summary(client, starter_token))["ongoing_comparison"]
+    assert cmp["history_complete"] is False
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ongoing_comparison_history_ignores_today(client, starter_user, starter_token):
+    """An older scraper's lead TODAY must not open the history gate of two closed
+    periods: only scrapers with leads inside the periods count."""
+    uid = starter_user.id
+    old = _config(uid, county="pierce")
+    _leads(uid, _job(uid, old, _at(80)), _at(80), 2)  # before both periods
+    young = _config(uid)
+    _leads(uid, _job(uid, young, _at(50)), _at(50), 1)  # first run inside the baseline
+    _leads(uid, _job(uid, young, _at(40)), _at(40), 25)
+    _leads(uid, _job(uid, young, _at(5)), _at(5), 30)
+
+    cmp = (await _summary(client, starter_token))["ongoing_comparison"]
+    assert cmp["history_complete"] is False
+    _leads(uid, _job(uid, old, _at(0, 1)), _at(0, 2), 1)
+    cmp_after = (await _summary(client, starter_token))["ongoing_comparison"]
+    assert cmp_after == cmp
