@@ -3087,6 +3087,25 @@ class FirstRun(BaseModel):
     days: list[FirstRunDay] = Field(default_factory=list)
 
 
+class PeriodTotals(BaseModel):
+    start: str  # ISO local date, inclusive
+    end: str  # ISO local date, inclusive
+    leads: int
+    first_run_leads: int  # of `leads`, those from scrapers' first productive runs
+
+
+class OngoingComparison(BaseModel):
+    """Leads NOT from first runs ("ongoing") in the window's last complete days
+    against the same number of days before them. `current` ends yesterday, so a
+    day still filling never reads as a drop; the window's headline figures still
+    include today. history_complete: the account's earliest first productive run
+    (of a scraper with leads in either period) was queued on or before
+    previous.start, so a scraper was delivering for the whole baseline."""
+    current: PeriodTotals
+    previous: PeriodTotals
+    history_complete: bool
+
+
 class SkipTraceStats(BaseModel):
     total: int
     enriched: int  # skip_trace_status == 'hit' (trace found contact)
@@ -3103,3 +3122,4 @@ class AnalyticsSummary(BaseModel):
     skip_trace: SkipTraceStats
     # first_day asc, then leads desc, then county/state/type (missing last)
     first_runs: list[FirstRun] = Field(default_factory=list)
+    ongoing_comparison: OngoingComparison | None = None

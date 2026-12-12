@@ -301,6 +301,16 @@
             "title": "First Runs",
             "type": "array"
           },
+          "ongoing_comparison": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OngoingComparison"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "skip_trace": {
             "$ref": "#/components/schemas/SkipTraceStats"
           },
@@ -4333,6 +4343,28 @@
         "title": "NotificationType",
         "type": "string"
       },
+      "OngoingComparison": {
+        "description": "Leads NOT from first runs (\"ongoing\") in the window's last complete days\nagainst the same number of days before them. `current` ends yesterday, so a\nday still filling never reads as a drop; the window's headline figures still\ninclude today. history_complete: the account's earliest first productive run\n(of a scraper with leads in either period) was queued on or before\nprevious.start, so a scraper was delivering for the whole baseline.",
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/PeriodTotals"
+          },
+          "history_complete": {
+            "title": "History Complete",
+            "type": "boolean"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/PeriodTotals"
+          }
+        },
+        "required": [
+          "current",
+          "previous",
+          "history_complete"
+        ],
+        "title": "OngoingComparison",
+        "type": "object"
+      },
       "PasswordChange": {
         "properties": {
           "current_password": {
@@ -4350,6 +4382,34 @@
           "new_password"
         ],
         "title": "PasswordChange",
+        "type": "object"
+      },
+      "PeriodTotals": {
+        "properties": {
+          "end": {
+            "title": "End",
+            "type": "string"
+          },
+          "first_run_leads": {
+            "title": "First Run Leads",
+            "type": "integer"
+          },
+          "leads": {
+            "title": "Leads",
+            "type": "integer"
+          },
+          "start": {
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "leads",
+          "first_run_leads"
+        ],
+        "title": "PeriodTotals",
         "type": "object"
       },
       "PhoneContact": {

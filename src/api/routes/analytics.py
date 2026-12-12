@@ -32,6 +32,8 @@ from src.api.schemas import (
     CountyCount,
     FirstRun,
     FirstRunDay,
+    OngoingComparison,
+    PeriodTotals,
     RecordTypeCount,
     SkipTraceStats,
     TrendPoint,
@@ -65,15 +67,20 @@ WindowDays = Annotated[Literal[30, 90], BeforeValidator(_coerce_window), Query()
 
 # One grouped row of the summary statement: local day, county (lower, or None),
 # state (upper, or None), record type ('unknown' when missing), whether the lead
-# came from its scraper's first productive run, and the lead count.
-SummaryRow = tuple[date, str | None, str | None, str, bool, int]
+# came from its scraper's first productive run, the lead count, and the local day
+# the earliest first productive run among the row's scrapers was queued.
+SummaryRow = tuple[date, str | None, str | None, str, bool, int, date | None]
 
 
 def _rollup(
     rows: list[SummaryRow], start: date, window: int
-) -> tuple[list[TrendPoint], list[RecordTypeCount], list[CountyCount], list[FirstRun]]:
+) -> tuple[list[TrendPoint], list[RecordTypeCount], list[CountyCount], list[FirstRun], OngoingComparison]:
     """Every figure from the same grouped rows. Several rows share a day (they
     differ by county, type or first-run), so every count is ADDED, never assigned.
+
+    The rows reach back two windows before today. Days from `start` feed the
+    window's figures; the comparison reads its own complete-day periods from the
+    same rows (yesterday feeds both, today only the window).
 
     by_county: known counties ranked once by window total, then county, then state
     (missing state last); the top 8 kept, the rest summed into ONE 'other' row, and
@@ -89,7 +96,20 @@ def _rollup(
     by_place: dict[tuple[str, str | None], int] = defaultdict(int)
     unknown = 0
     runs: dict[tuple[str | None, str | None, str], dict[date, int]] = defaultdict(lambda: defaultdict(int))
-    for day, county, state, rt, first, n in rows:
+    today = start + timedelta(days=window - 1)
+    cur = (today - timedelta(days=window), today - timedelta(days=1))
+    prev = (today - timedelta(days=2 * window), today - timedelta(days=window + 1))
+    totals = {cur: [0, 0], prev: [0, 0]}
+    first_ever: date | None = None
+    for day, county, state, rt, first, n, first_at in rows:
+        if first_at is not None and (first_ever is None or first_at < first_ever):
+            first_ever = first_at
+        for (lo, hi), t in totals.items():
+            if lo <= day <= hi:
+                t[0] += n
+                t[1] += n if first else 0
+        if day < start:
+            continue
         day_total[day] += n
         by_type[rt] += n
         if county is None:
@@ -130,7 +150,14 @@ def _rollup(
         key=lambda r: (r.first_day, -r.leads, r.county is None, r.county or "",
                        r.state is None, r.state or "", r.record_type),
     )
-    return trend, by_record_type, by_county, first_runs
+    comparison = OngoingComparison(
+        current=PeriodTotals(start=cur[0].isoformat(), end=cur[1].isoformat(),
+                             leads=totals[cur][0], first_run_leads=totals[cur][1]),
+        previous=PeriodTotals(start=prev[0].isoformat(), end=prev[1].isoformat(),
+                              leads=totals[prev][0], first_run_leads=totals[prev][1]),
+        history_complete=first_ever is not None and first_ever <= prev[0],
+    )
+    return trend, by_record_type, by_county, first_runs, comparison
 
 
 @router.get("/summary", response_model=AnalyticsSummary)
@@ -154,35 +181,38 @@ async def analytics_summary(
     now_tz = datetime.now(tz)
     today = now_tz.date()
     start = today - timedelta(days=window - 1)
-    # Redundant bare-column lower bound (1-day TZ slack) so the partial
-    # (user_id, created_at) index range is usable; local_day does the exact filter.
-    start_dt = datetime.combine(start, time.min, tzinfo=tz) - timedelta(days=1)
     local_day = func.date(func.timezone(tz_name, Result.created_at))
 
-    base = (
-        Result.user_id == uid,
-        Result.is_duplicate.is_(False),
-        # Standing product rule: a row with no property AND no mailing address is
-        # not a lead anywhere the customer looks (see lead_actionability).
-        actionable_condition(),
-        # A run that never finished delivered nothing, so its rows are not leads
-        # the customer has. Without this, a job that scraped 17k records and then
-        # failed on the plan cap still counted every one of them on the dashboard
-        # -- rows the customer was never charged for, never emailed, and cannot
-        # download, because /download requires an export_key the failed run never
-        # wrote. Found 2026-09-08 when repairing that exact incident made the
-        # same leads count twice: once on the failed run and once on the
-        # completed run that now owns them (Codex).
-        Result.job_id.in_(
-            select(Job.id).where(Job.user_id == uid, Job.status == "done")
-        ),
-        Result.created_at >= start_dt,
-        local_day >= start,
-        # Upper bound at today's local day so a future-dated created_at (clock
-        # skew) can't inflate by_record_type/county/skip_trace beyond the trend
-        # (which only spans start..today) — keeps every aggregate's total consistent.
-        local_day <= today,
-    )
+    def leads_since(first_day: date) -> tuple:
+        # Redundant bare-column lower bound (1-day TZ slack) so the partial
+        # (user_id, created_at) index range is usable; local_day does the exact filter.
+        since_dt = datetime.combine(first_day, time.min, tzinfo=tz) - timedelta(days=1)
+        return (
+            Result.user_id == uid,
+            Result.is_duplicate.is_(False),
+            # Standing product rule: a row with no property AND no mailing address is
+            # not a lead anywhere the customer looks (see lead_actionability).
+            actionable_condition(),
+            # A run that never finished delivered nothing, so its rows are not leads
+            # the customer has. Without this, a job that scraped 17k records and then
+            # failed on the plan cap still counted every one of them on the dashboard
+            # -- rows the customer was never charged for, never emailed, and cannot
+            # download, because /download requires an export_key the failed run never
+            # wrote. Found 2026-09-08 when repairing that exact incident made the
+            # same leads count twice: once on the failed run and once on the
+            # completed run that now owns them (Codex).
+            Result.job_id.in_(
+                select(Job.id).where(Job.user_id == uid, Job.status == "done")
+            ),
+            Result.created_at >= since_dt,
+            local_day >= first_day,
+            # Upper bound at today's local day so a future-dated created_at (clock
+            # skew) can't inflate by_record_type/county/skip_trace beyond the trend
+            # (which only spans start..today) — keeps every aggregate's total consistent.
+            local_day <= today,
+        )
+
+    base = leads_since(start)
 
     # 1. The window's leads, then each of their scrapers' FIRST PRODUCTIVE RUN: the
     # earliest-created DONE job (created_at, then id) with at least one qualifying
@@ -191,7 +221,14 @@ async def analytics_summary(
     # owns the first-run leads until the earlier one completes with a qualifying
     # lead. One ordered probe per scraper (LATERAL ... LIMIT 1), so a scraper with
     # hundreds of runs stops at its first productive one.
-    win = select(Result.job_id.label("job_id"), local_day.label("day")).where(*base).cte("win")
+    # The statement reaches back two windows before today: the window's figures
+    # read days from `start`, and the ongoing comparison reads complete-day periods
+    # from the same rows (_rollup).
+    win = (
+        select(Result.job_id.label("job_id"), local_day.label("day"))
+        .where(*leads_since(today - timedelta(days=2 * window)))
+        .cte("win")
+    )
     cfg = (
         select(Job.scraper_config_id.label("config_id"))
         .select_from(win.join(Job, and_(Job.id == win.c.job_id, Job.user_id == uid)))
@@ -214,7 +251,7 @@ async def analytics_summary(
         .correlate(run)
     )
     first_run = (
-        select(run.id.label("job_id"))
+        select(run.id.label("job_id"), run.created_at.label("created_at"))
         .where(
             run.user_id == uid,
             run.scraper_config_id == cfg.c.config_id,
@@ -233,7 +270,7 @@ async def analytics_summary(
     # lead in a nested loop: 36k probes instead of 40 on a synthetic account
     # (EXPLAIN, 2026-12-04). Computed once, it is one probe per scraper.
     first_jobs = (
-        select(first_run.c.job_id)
+        select(cfg.c.config_id, first_run.c.job_id, first_run.c.created_at)
         .select_from(cfg.join(first_run, true()))
         .cte("first_jobs")
         .prefix_with("MATERIALIZED")
@@ -245,16 +282,20 @@ async def analytics_summary(
     # synthetic account, EXPLAIN 2026-12-04); grouped first, that join sees a
     # few rows per day.
     is_first = first_jobs.c.job_id.isnot(None)
+    # The same CTE again, by scraper: when its first productive run was queued.
+    scraper_first = first_jobs.alias("scraper_first")
     grouped = (
         select(
             win.c.day.label("day"),
             Job.scraper_config_id.label("config_id"),
             is_first.label("first_run"),
             func.count().label("n"),
+            func.min(scraper_first.c.created_at).label("first_at"),
         )
         .select_from(
             win.outerjoin(Job, and_(Job.id == win.c.job_id, Job.user_id == uid))
             .outerjoin(first_jobs, first_jobs.c.job_id == win.c.job_id)
+            .outerjoin(scraper_first, scraper_first.c.config_id == Job.scraper_config_id)
         )
         .group_by(win.c.day, Job.scraper_config_id, is_first)
         .subquery("grouped")
@@ -264,7 +305,10 @@ async def analytics_summary(
     rt_col = func.coalesce(ScraperConfig.record_type, "unknown")
     rows = (
         await db.execute(
-            select(grouped.c.day, county_col, state_col, rt_col, grouped.c.first_run, func.sum(grouped.c.n))
+            select(
+                grouped.c.day, county_col, state_col, rt_col, grouped.c.first_run,
+                func.sum(grouped.c.n), func.date(func.timezone(tz_name, func.min(grouped.c.first_at))),
+            )
             .select_from(
                 grouped.outerjoin(
                     ScraperConfig,
@@ -274,8 +318,8 @@ async def analytics_summary(
             .group_by(grouped.c.day, county_col, state_col, rt_col, grouped.c.first_run)
         )
     ).all()
-    trend, by_record_type, by_county, first_runs = _rollup(
-        [(r[0], r[1], r[2], r[3], bool(r[4]), int(r[5])) for r in rows], start, window
+    trend, by_record_type, by_county, first_runs, comparison = _rollup(
+        [(r[0], r[1], r[2], r[3], bool(r[4]), int(r[5]), r[6]) for r in rows], start, window
     )
 
     # 4. skip_trace — results only; presence = scalar primary IS NOT NULL.
@@ -315,4 +359,5 @@ async def analytics_summary(
         by_county=by_county,
         skip_trace=skip_trace,
         first_runs=first_runs,
+        ongoing_comparison=comparison,
     )
