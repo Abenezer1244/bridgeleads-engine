@@ -344,6 +344,17 @@ async def _summary(client, token: str, window: int = 30) -> dict:
     assert total == sum(t["leads"] for t in body["by_record_type"])
     assert sum(p["first_run_leads"] for p in body["trend"]) == sum(f["leads"] for f in body["first_runs"])
     assert all(0 <= p["first_run_leads"] <= p["leads"] for p in body["trend"])
+    # Each first run's per-day leads: unique, ascending, inside the window, positive,
+    # matching its first_day and total, and adding up to every day's first_run_leads.
+    named = dict.fromkeys((p["date"] for p in body["trend"]), 0)
+    for f in body["first_runs"]:
+        dates = [d["date"] for d in f["days"]]
+        assert dates == sorted(set(dates)) and dates, f
+        assert all(d["leads"] > 0 and d["date"] in named for d in f["days"]), f
+        assert dates[0] == f["first_day"] and sum(d["leads"] for d in f["days"]) == f["leads"], f
+        for d in f["days"]:
+            named[d["date"]] += d["leads"]
+    assert named == {p["date"]: p["first_run_leads"] for p in body["trend"]}
     return body
 
 
@@ -369,7 +380,8 @@ async def test_first_run_spans_midnight_and_later_runs_are_routine(client, start
     assert days[_day(4)] == (2, 2)
     assert days[_day(3)] == (7, 3)
     assert body["first_runs"] == [
-        {"county": "king", "state": "WA", "record_type": "probate", "first_day": _day(4), "leads": 5}
+        {"county": "king", "state": "WA", "record_type": "probate", "first_day": _day(4), "leads": 5,
+         "days": [{"date": _day(4), "leads": 2}, {"date": _day(3), "leads": 3}]}
     ]
 
 
@@ -430,7 +442,8 @@ async def test_first_run_is_clipped_to_the_window(client, starter_user, starter_
 
     body = await _summary(client, starter_token)
     assert body["first_runs"] == [
-        {"county": "king", "state": "WA", "record_type": "probate", "first_day": _day(10), "leads": 2}
+        {"county": "king", "state": "WA", "record_type": "probate", "first_day": _day(10), "leads": 2,
+         "days": [{"date": _day(10), "leads": 2}]}
     ]
 
 
@@ -444,8 +457,38 @@ async def test_same_county_and_type_from_two_scrapers_are_merged(client, starter
     _leads(uid, b, _at(6), 3)
 
     body = await _summary(client, starter_token)
+    # The second scraper's first run keeps its own day, so day 6 can be named.
     assert body["first_runs"] == [
-        {"county": "king", "state": "WA", "record_type": "probate", "first_day": _day(8), "leads": 5}
+        {"county": "king", "state": "WA", "record_type": "probate", "first_day": _day(8), "leads": 5,
+         "days": [{"date": _day(8), "leads": 2}, {"date": _day(6), "leads": 3}]}
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_merged_row_skips_a_scraper_whose_first_run_is_before_the_window(
+    client, starter_user, starter_token
+):
+    """Two scrapers share county and type. One's first run is 60 days ago, so its
+    leads now are routine and add nothing to the row; the other's first run is in
+    the window and is the row's only day. 90 days counts the old run too."""
+    uid = starter_user.id
+    old = _config(uid)
+    _leads(uid, _job(uid, old, _at(60)), _at(60), 4)
+    _leads(uid, _job(uid, old, _at(5)), _at(5), 7)
+    new = _config(uid)
+    _leads(uid, _job(uid, new, _at(5)), _at(5), 2)
+
+    body = await _summary(client, starter_token)
+    assert _by_day(body)[_day(5)] == (9, 2)
+    assert body["first_runs"] == [
+        {"county": "king", "state": "WA", "record_type": "probate", "first_day": _day(5), "leads": 2,
+         "days": [{"date": _day(5), "leads": 2}]}
+    ]
+
+    body = await _summary(client, starter_token, window=90)
+    assert [(f["first_day"], f["leads"], f["days"]) for f in body["first_runs"]] == [
+        (_day(60), 6, [{"date": _day(60), "leads": 4}, {"date": _day(5), "leads": 2}])
     ]
 
 
@@ -517,6 +560,7 @@ def test_rollup_collapses_missing_counties_into_one_unknown():
     assert [(c.county, c.state, c.leads) for c in by_county] == [("king", "WA", 5), ("unknown", None, 5)]
     assert [(t.record_type, t.leads) for t in by_type] == [("probate", 9), ("unknown", 1)]
     assert [(r.county, r.state, r.leads) for r in runs] == [("king", "WA", 4), (None, "OR", 3)]
+    assert [[(x.date, x.leads) for x in r.days] for r in runs] == [[(d.isoformat(), 4)], [(d.isoformat(), 3)]]
 
 
 @pytest.mark.integration

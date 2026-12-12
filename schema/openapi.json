@@ -3282,6 +3282,13 @@
             ],
             "title": "County"
           },
+          "days": {
+            "items": {
+              "$ref": "#/components/schemas/FirstRunDay"
+            },
+            "title": "Days",
+            "type": "array"
+          },
           "first_day": {
             "title": "First Day",
             "type": "string"
@@ -3314,6 +3321,24 @@
           "leads"
         ],
         "title": "FirstRun",
+        "type": "object"
+      },
+      "FirstRunDay": {
+        "properties": {
+          "date": {
+            "title": "Date",
+            "type": "string"
+          },
+          "leads": {
+            "title": "Leads",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "date",
+          "leads"
+        ],
+        "title": "FirstRunDay",
         "type": "object"
       },
       "ForgotPasswordRequest": {

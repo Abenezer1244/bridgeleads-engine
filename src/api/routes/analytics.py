@@ -31,6 +31,7 @@ from src.api.schemas import (
     AnalyticsSummary,
     CountyCount,
     FirstRun,
+    FirstRunDay,
     RecordTypeCount,
     SkipTraceStats,
     TrendPoint,
@@ -79,13 +80,15 @@ def _rollup(
     every row with a missing county summed into ONE 'unknown' row (it used to be one
     'unknown' per state). Order: named, then 'other', then 'unknown'.
     first_runs: grouped by county + state + type BEFORE the fold, so a first run in
-    a county folded into 'other' is still listed."""
+    a county folded into 'other' is still listed. Each keeps its leads per day, so a
+    day's first-run leads can be named even when the merged scrapers' first runs
+    fall on different days."""
     day_total: dict[date, int] = defaultdict(int)
     day_first: dict[date, int] = defaultdict(int)
     by_type: dict[str, int] = defaultdict(int)
     by_place: dict[tuple[str, str | None], int] = defaultdict(int)
     unknown = 0
-    runs: dict[tuple[str | None, str | None, str], list] = {}
+    runs: dict[tuple[str | None, str | None, str], dict[date, int]] = defaultdict(lambda: defaultdict(int))
     for day, county, state, rt, first, n in rows:
         day_total[day] += n
         by_type[rt] += n
@@ -95,9 +98,7 @@ def _rollup(
             by_place[(county, state)] += n
         if first:
             day_first[day] += n
-            run = runs.setdefault((county, state, rt), [day, 0])
-            run[0] = min(run[0], day)
-            run[1] += n
+            runs[(county, state, rt)][day] += n
 
     trend = []
     for i in range(window):
@@ -117,14 +118,18 @@ def _rollup(
     if unknown:
         by_county.append(CountyCount(county="unknown", state=None, leads=unknown))
 
-    first_runs = [
-        FirstRun(county=c, state=st, record_type=rt, first_day=d.isoformat(), leads=n)
-        for (c, st, rt), (d, n) in sorted(
-            runs.items(),
-            key=lambda kv: (kv[1][0], -kv[1][1], kv[0][0] is None, kv[0][0] or "",
-                            kv[0][1] is None, kv[0][1] or "", kv[0][2]),
-        )
-    ]
+    first_runs = sorted(
+        (
+            FirstRun(
+                county=c, state=st, record_type=rt,
+                first_day=min(per_day).isoformat(), leads=sum(per_day.values()),
+                days=[FirstRunDay(date=d.isoformat(), leads=n) for d, n in sorted(per_day.items())],
+            )
+            for (c, st, rt), per_day in runs.items()
+        ),
+        key=lambda r: (r.first_day, -r.leads, r.county is None, r.county or "",
+                       r.state is None, r.state or "", r.record_type),
+    )
     return trend, by_record_type, by_county, first_runs
 
 
