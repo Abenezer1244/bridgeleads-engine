@@ -3063,6 +3063,11 @@ class CountyCount(BaseModel):
     leads: int
 
 
+class FirstRunDay(BaseModel):
+    date: str  # ISO local date inside the window
+    leads: int  # this entry's first-run leads on that day (always > 0)
+
+
 class FirstRun(BaseModel):
     """Leads in the window from a scraper's FIRST PRODUCTIVE RUN: the scraper's
     earliest-created DONE job with at least one qualifying lead, all time. Such a
@@ -3074,6 +3079,12 @@ class FirstRun(BaseModel):
     record_type: str  # 'unknown' when missing
     first_day: str  # ISO local date of the run's first lead INSIDE the window
     leads: int  # the run's leads inside the window
+    # The same leads by local day, ascending, days with none left out. A day's
+    # entries across first_runs add up to that day's trend first_run_leads, so the
+    # chart can name what a day's first-run leads came from. first_day is the first
+    # entry's date and leads their sum; merged scrapers' first runs can fall on
+    # different days, and one run can span midnight.
+    days: list[FirstRunDay] = Field(default_factory=list)
 
 
 class SkipTraceStats(BaseModel):
