@@ -19,6 +19,65 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-04 → 12-12 — Dashboard lead charts: daily bars, first runs, ongoing change, chart announcements (BE #719–#724, FE #409–#419)
+
+**Built / Shipped:** all merged after green CI with the owner's OK, backend before frontend; Railway api/worker/beat
+and Vercel production checked after each.
+- **FE #409** (f89a22e5): daily bars instead of a line, a light bar behind each county and record-type row, the
+  neutral title "Leads per day" (owner's choice; the 90-day comparison fetch was dropped).
+- **BE #719** (e97ea238): migration 182, partial index `jobs(user_id, scraper_config_id, created_at, id) WHERE
+  status='done'`, built CONCURRENTLY, for the first-run lookup.
+- **BE #720** (1e4e710b): `/analytics/summary` comes from one grouped statement. Additive fields:
+  `TrendPoint.first_run_leads` and `first_runs` (county, state, record type, first day, leads). A "first productive
+  run" is a scraper's earliest DONE job with at least one qualifying lead, all time. Also fixed: NULL-county rows
+  made one 'unknown' row per state; now there is one.
+- **BE #721** (83ed3e33): the flaky stalled-limiter test checks the request's own session.
+- **FE #416** (f8ce125c): first-run days get a hollow mark; the tooltip names the counties.
+- **BE #723 / FE #417** (a7c3383b / 3a754f5e): a scraper's first run can land leads on several days, but only its
+  first day was named. `FirstRun.days` now carries per-day counts; the tooltip names each day's runs by that day's
+  counts, three at most, then "+N more" with their count.
+- **BE #724 / FE #418** (ea0637b7 / e2211d40): `ongoing_comparison` (the window's complete days through yesterday vs
+  the same number of days before, each with leads and first-run leads, plus `history_complete`). The dashboard shows
+  one line under the total, e.g. "Excluding first runs: 217 in the 30 days through yesterday, up 109% vs the prior
+  30 days". The percentage needs a complete history and at least 20 prior leads; under 1% reads "up <1%".
+- **FE #419** (cc6f1c7a): a polite status region outside the chart says "Dec 4: 101 leads, 101 from first runs"
+  when Left/Right moves the chart's day. Hover, focus alone and other keys stay silent; leaving the chart clears it.
+  The chart is named by its heading and described with how to use it.
+
+**Tried / Decided:**
+- A county's first lead day can't identify a backfill (runs span midnight; routine leads land the same day; a new
+  record type in an old county is a second backfill). Job attribution instead.
+- Whole days aren't dropped for the ongoing change: first-run leads are subtracted in both periods.
+- The ongoing periods end yesterday (today is still filling). `history_complete` reads only rows inside the two
+  periods, so a lead today can't change a comparison of two closed periods.
+- Announcements: only Left/Right count, since recharts ignores Up/Down/Home/End and those would have spoken the
+  hovered day. County names stay in the Daily counts table, not in each spoken step.
+
+**Failed / Blocked:**
+- Production EXPLAIN (owner's account, read-only): 30 days 21 ms; 90 days 130 ms (60–68 ms before #724). Codex's
+  single-join change didn't help (131 ms): the cost is reading ~14k leads over 180 days. Accepted.
+- The first production EXPLAIN runs had `transaction_read_only = off` (a connect-time listener didn't apply). Only
+  SELECTs and rolled-back EXPLAINs ran, so nothing changed; the script now sets READ ONLY per transaction and checks it.
+- GitHub Actions was billing-locked for a while; the owner cleared it. The #720 main CI/CD run never ran; the next
+  main run (a7c3383b) passed in full.
+- Not tested with a real screen reader (NVDA, VoiceOver) or Safari.
+
+**Caught & fixed:**
+- Codex review of #723/#417: three names hid a day's other counts ("+N more" now has a count); a per-row fallback
+  to `first_day`; a partial count when any left-out run was uncounted.
+- Codex review of #724/#418: a lead today could open the percentage; the copy didn't name the current period; a
+  change under 1% read "no change".
+- Codex review of #419: leaving the plot after an arrow press could announce the keyboard's day; ignored keys could
+  announce the hovered day.
+
+**Pending / Handoff:** nothing open from this work. Integration tests stay out of CI's default run; run
+`tests/test_analytics.py` locally on a guarded test DB (23 pass).
+
+**Facts learned:**
+- recharts 3.8: keyboard moves and hover take separate paths, and an active hover wins over the keyboard index;
+  `useIsTooltipActive` + `useActiveTooltipLabel` in a null child inside the chart give the active day.
+- FE CI checks API types against BE main, so the FE PR's type check fails until the BE PR merges; rerun it after.
+
 ## 2026-12-04 — Idempotent run start: a lost "start run" answer can't make a second run (BE #716, FE #407)
 
 **Built / Shipped:** closes the open item from the dashboard redesign entry (a lost `POST /jobs` response could
