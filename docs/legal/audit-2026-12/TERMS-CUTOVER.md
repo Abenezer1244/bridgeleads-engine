@@ -33,6 +33,10 @@ cancellation, refund and price-change terms. That is a material change, so it sh
 - **No Terms grace window exists.** Only Privacy has one (`PREVIOUS_PRIVACY_*`). It isn't needed,
   because signups submit the BE's versions. The cost is that during the deploy gap, someone may
   accept the new version while looking at the old page text.
+- **The gap affects existing customers too, not only signups** (independent review, 2026-12-15).
+  From the BE merge onward, every signed-in customer gets 403 `legal_acceptance_required`. The
+  re-acceptance dialog links `/terms`, which still serves the old text, so a customer could record
+  acceptance of a version they were never shown. Steps 0 and 4b below close that gap.
 
 ## Ordering constraint (why the steps below are in this order)
 
@@ -44,6 +48,9 @@ cancellation, refund and price-change terms. That is a material change, so it sh
 
 ## Steps
 
+0. **Before the BE merge**, with the owner's approval, set `LEGAL_REACCEPT_ENFORCED=false` on the
+   Railway api service. Signup still records acceptance; existing customers just aren't blocked
+   during the gap.
 1. **BE PR** (one commit):
    - In `src/config/constants.py`, set `LEGAL_DOCUMENT_VERSIONS["terms"]` to the publish date.
    - Regenerate `schema/openapi.json` (the `LegalVersions` literal).
@@ -60,13 +67,34 @@ cancellation, refund and price-change terms. That is a material change, so it sh
 4. Re-run FE CI right away. It goes green against the new `main` schema. Merge, then verify that the
    Vercel production deployment serves the new `/terms` date (see the Vercel deploy pitfalls note in
    memory: confirm the domain with `vercel inspect`).
+   4b. Only once production `/terms` shows the new date, set `LEGAL_REACCEPT_ENFORCED=true` again.
 5. Smoke test with a **test account only**:
    - a fresh signup records `terms` with the new version;
    - an existing test account gets the re-acceptance screen, accepts it, and is unblocked.
-6. Rollback: revert the BE constant first. That unblocks users at once, because their old rows match
-   again. Then revert the FE.
+6. Rollback:
+   - set `LEGAL_REACCEPT_ENFORCED=false` first, which unblocks everyone at once;
+   - then revert the BE constant and the FE together (while BE `main` carries the new literal, every
+     unrelated FE PR's CI fails);
+   - then re-enable enforcement.
+   Accounts that signed up or accepted only the new version have no row for the old one, so they will
+   be asked to re-accept the old version. That is expected after a rollback.
 
-## Open question for counsel
+## Open questions for counsel and the owner
+
+- Whether re-acceptance-on-login is adequate notice of a material change for existing subscribers.
+  See the next paragraph.
+- **Purchase confirmation:** our code sends no acknowledgment email after a paid subscription starts
+  (only welcome, trial and similar messages). California's ARL and similar laws expect one that
+  states the renewal terms and how to cancel. Decide whether Stripe receipts (a dashboard setting,
+  not in code) are enough, or whether we add our own.
+- **Refund versus termination:** Terms section 12 lets either party terminate at any time. With
+  "non-refundable", that would let us end an annual plan without cause and keep the fee. Counsel
+  should add a pro-rata refund when we terminate without cause, or narrow section 12.
+- **Cancellation by email:** `/cancellation-policy` and `/refund-policy` give legal@bridgeleads.io
+  as the fallback. The footer calls privacy@ "the one published, monitored inbox". Confirm legal@ is
+  read before publishing, or switch to privacy@.
+- **Proration, part answered by the code:** a downgrade gets no credit (`proration_behavior` "none",
+  BillingTab.tsx). The portal's cancel timing is still unknown.
 
 Whether re-acceptance-on-login is adequate notice of a material change for existing subscribers, or
 whether advance email notice is also needed. This is relevant to state auto-renewal laws, for example

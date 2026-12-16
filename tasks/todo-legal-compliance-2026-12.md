@@ -41,6 +41,34 @@ Live gaps, measured on bridgeleads.io:
   - Owner gaps are marked with `<Fill>`.
   - The three pages are deliberately left out of the GA path allowlist.
   - They are not in the sitemap until the owner gaps are closed.
+- [x] **P6 done 2026-12-16 (local commits, not pushed). Codex was unavailable (usage limit until
+  2026-12-19), so the Codex review gate is STILL OPEN.** An independent Claude subagent reviewed the
+  diffs instead: NO-GO, 3 High.
+  - Fixed: the 3 new routes were missing from `route-access.ts` (CI test red).
+  - Fixed: Terms and Refund wrongly said every lookup is quoted; the per-search add-on bills
+    automatically.
+  - Fixed: production cookie prefixes (`__Secure-`/`__Host-`, verified live with curl).
+  - Fixed: the 7-day failed-payment grace.
+  - Fixed: /cookies storage list and lifetimes.
+  - Runbook gains the `LEGAL_REACCEPT_ENFORCED` off/on steps around the cutover, a fuller rollback,
+    and counsel items (purchase confirmation, termination vs refund, legal@ inbox, proration).
+  - Still open, next phase: `Proof.tsx:29,36` "not from a list broker" claim; a CI guard that fails
+    on `<Fill` in `/terms` and `/privacy` (High 3: merging as-is would publish placeholders and a
+    material change with no version bump, so any PR stays draft and do-not-merge).
+- [x] **P5 done 2026-12-15 (local FE commit 7d7bd69, not pushed).**
+  - Method: axe-core 4.14.1 on 13 pages (WCAG 2.0-2.2 A/AA), run from a scratchpad copy that was not
+    committed.
+  - Fixed: the cookie notice hid focused controls (2.4.11); low-contrast muted text over the pillar
+    on the auth pages (1.4.3, about 4.4:1 by visual estimate); the /cookies table could not be
+    scrolled by keyboard (2.1.1).
+  - Not covered: the "incomplete" contrast items over images and the canvas on marketing pages were
+    not hand-verified; no screen reader pass; the signed-in app was out of scope.
+- [x] **P4 done 2026-12-15 (local FE commit, not pushed).**
+  - "Never a resold list" is qualified with the skip-trace source in the FAQ (2 answers) and the
+    about page's meta description.
+  - LightPillar is confirmed by diff as React Bits commit 1eeb6f1 (MIT + Commons Clause). Notice
+    headers are added and the full licence is in `components/LightPillar.LICENSE.md`.
+  - The FE repo is private, so the source is not redistributed.
 - [x] **P3 done 2026-12-15 (local FE commit, not pushed).** Terms section 3 now covers plans, the
   free trial, automatic renewal, cancellation, refunds and price changes, with owner gaps marked
   `<Fill>`.
