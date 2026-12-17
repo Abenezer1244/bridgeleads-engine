@@ -19,6 +19,60 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-15 → 12-16 — Website compliance audit (delta on 2026-11): legal sub-pages, Terms §3, claims, a11y
+
+**Built / Shipped:** nothing shipped. Local branches `audit/bridgeleads-legal-compliance` in both repos, unpushed.
+- **FE** 61ff8cd, 39c9952, c31318f, 7d7bd69, 36db038, 369ff16:
+  - `/cookies`, `/refund-policy` and `/cancellation-policy` as unversioned sub-pages, with footer and banner links;
+  - the Terms §3 rewrite (renewal, trial, cancellation, refunds, price changes, automatic lookups), with owner `<Fill>`s;
+  - "never a resold list" qualified in 5 places;
+  - the React Bits Light Pillar licence notice;
+  - three WCAG fixes (2.4.11 cookie-notice focus, 1.4.3 auth text, 2.1.1 table scroll);
+  - a CI guard pinning the Terms/Privacy page source to its version by sha256.
+- **BE (docs):** `docs/legal/audit-2026-12/` (00 executive report and risk matrix, 01 technical evidence, P1-FINDINGS,
+  TERMS-CUTOVER runbook) and `tasks/todo-legal-compliance-2026-12.md`.
+
+**Tried / Decided:**
+- Codex P0 consult: refund, cancellation and cookie pages are explanations of the Terms/Privacy, not separately
+  versioned. The Terms version is the publish date, so the bump is not prepared ahead.
+- The Terms bump order is forced by FE CI pinning types to BE `main`: BE first, with `LEGAL_REACCEPT_ENFORCED`
+  off during the gap, because otherwise every customer re-accepts text that isn't live yet.
+- The guard makes this branch's CI red on purpose until the cutover.
+
+**Failed / Blocked:**
+- The Codex adversarial review could not run (usage limit until 2026-12-19); an independent Claude subagent stood in.
+  **The Codex gate is still open.**
+- WA CCFS search was inconclusive: the positive control also returned 0.
+- My first 2.4.11 fix did nothing: a failed CRLF script edit dropped `ref={ref}`, so the effect returned early. The
+  in-browser measurement caught it.
+- Next servers stopped by TaskStop orphaned their node process on :3107; stop them by PID after checking the command line.
+
+**Caught & fixed:**
+- The reviewer found: Terms and Refund claimed every lookup is quoted, but the `skip_trace_enabled` add-on bills each
+  run automatically; the new routes were missing from `route-access.ts` (CI test); the payment grace is 7 days, not
+  immediate.
+- I found myself: unprefixed Auth.js cookie names (prod uses `__Secure-`/`__Host-`, verified with curl); my own
+  /cookies table was not keyboard-scrollable.
+
+**Pending / Handoff:** see the owner decisions in `00-EXECUTIVE-REPORT.md`:
+- entity and UBI;
+- portal cancel timing and proration;
+- the refund rule and price notice;
+- the EU/UK scope;
+- whether legal@ is monitored;
+- whether to email customers before the bump.
+
+Counsel items: dispute clause, purchase confirmation email, termination vs non-refundable, auto-renewal notice.
+After those, the Codex review, then a draft PR.
+
+**Facts learned:**
+- Auth.js sets `__Host-authjs.csrf-token` and `__Secure-authjs.callback-url` on every `/api/auth/*` call.
+- The Light Pillar is React Bits commit 1eeb6f1.
+- axe misreads contrast over the auth pages' WebGL pillar (it measures the light body behind it).
+- Downgrades get no proration (`proration_behavior` "none").
+
+---
+
 ## 2026-12-04 → 12-12 — Dashboard lead charts: daily bars, first runs, ongoing change, chart announcements (BE #719–#724, FE #409–#419)
 
 **Built / Shipped:** all merged after green CI with the owner's OK, backend before frontend; Railway api/worker/beat
