@@ -31,6 +31,7 @@ def _materialize_dialer_outbox(db, job, config, vendor_id: str, leads: list[dict
             "scraper_config_id": config.id,
             "vendor_id": vendor_id,
             "status": "pending",
+            "touched_at": datetime.now(UTC),
         }
         for ld in leads
     ]
@@ -147,6 +148,65 @@ def _alert_rows_naming_missing_queues(db) -> None:
         )
     except Exception as exc:  # noqa: BLE001 — alerting is best-effort
         _logger.warning("missing-queue dialer alert failed: %s", str(exc)[:120])
+
+
+_PENDING_STALE_AFTER = timedelta(minutes=30)
+# Longer than any drain can live (task_time_limit, 60 min): its worker is gone by then.
+_SENDING_STALE_AFTER = timedelta(minutes=90)
+_REDRIVE_JOBS = 50
+
+
+def redrive_stranded_dialer_rows() -> None:
+    """Recover outbox rows whose drain was lost (a failed publish, a killed worker).
+
+    'pending' too long: drain the job again; a drain still running is harmless, since
+    each row is claimed. 'sending' too long: its worker died around the POST and nobody
+    knows whether the contact landed: 'unknown', which a replay must ask for by name.
+    """
+    from sqlalchemy import bindparam, text
+
+    from src.config.constants import BUSINESS_FEATURES_PLANS
+    from src.db.session import system_sync_session
+    from src.workers.dialer_outbox import process_dialer_outbox
+
+    now = datetime.now(UTC)
+    with system_sync_session() as db:
+        lost = db.execute(
+            text("UPDATE dialer_deliveries SET status = 'unknown', "
+                 "last_error = 'worker lost: may already be in the dialer' "
+                 "WHERE status = 'sending' AND touched_at < :cutoff"),
+            {"cutoff": now - _SENDING_STALE_AFTER},
+        ).rowcount
+        # The drain's own plan and vendor rules, so a job it would refuse is not sent to
+        # it forever. Stamped and committed first: each job at most once per interval.
+        job_ids = set(db.execute(
+            text("""
+                WITH stranded AS (
+                    SELECT d.job_id
+                      FROM dialer_deliveries d
+                      JOIN scraper_configs c ON c.id = d.scraper_config_id
+                                            AND c.user_id = d.user_id
+                      JOIN users u ON u.id = d.user_id
+                     WHERE d.status = 'pending' AND d.touched_at < :cutoff
+                       AND c.deliver->>'dialer_type' = d.vendor_id
+                       AND lower(trim(u.plan)) IN :plans
+                     GROUP BY d.job_id ORDER BY min(d.touched_at) LIMIT :jobs)
+                UPDATE dialer_deliveries d SET touched_at = :now FROM stranded s
+                 WHERE d.job_id = s.job_id AND d.status = 'pending' AND d.touched_at < :cutoff
+                RETURNING d.job_id
+            """).bindparams(bindparam("plans", expanding=True)),
+            {"cutoff": now - _PENDING_STALE_AFTER, "now": now, "jobs": _REDRIVE_JOBS,
+             "plans": sorted(BUSINESS_FEATURES_PLANS)},
+        ).scalars())
+        db.commit()
+    for job_id in job_ids:
+        try:
+            process_dialer_outbox.delay(str(job_id))
+        except Exception as exc:  # noqa: BLE001 — the next interval tries it again
+            _logger.warning("Dialer redrive: job %s not queued (%s)", job_id, type(exc).__name__)
+    if lost or job_ids:
+        _logger.warning("Dialer redrive: %d job(s) with stranded rows re-queued, %d row(s) "
+                        "marked unknown", len(job_ids), lost)
 
 
 def _dialer_push_sweep_impl() -> None:

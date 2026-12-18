@@ -4,6 +4,7 @@ from celery import Celery
 from kombu import Exchange, Queue
 
 from src.config import settings
+from src.config.constants import RUN_SCRAPE_TIME_LIMIT_S, SCRAPE_TRANSIENT_BACKOFF_SECONDS
 from src.config.stripe_client import configure_stripe
 
 # Every Stripe call a worker makes (skip-trace metering, trial expiry) gets the
@@ -156,7 +157,25 @@ app.conf.update(
     # file handles + RAM and prevents a slow memory creep that
     # ends in OOM on long-running Railway deploys.
     worker_max_tasks_per_child=25,
+    # Nothing reads task results. Storing them made every API publish also SUBSCRIBE
+    # on the result backend (one connection per publishing thread, never read).
+    task_ignore_result=True,
 )
+
+# With acks_late, Redis hands an unacked task to another worker once the visibility
+# timeout passes, even while the first one still runs it. The clock starts at
+# delivery, so it must outlast the longest wait plus run: a scrape retry reserved
+# with its countdown (largest backoff + 60 s jitter) and then run to the hard limit,
+# plus margin. Every worker and beat must share this value (one Redis DB, one
+# unacked set). Cost: a task lost with its worker is redelivered only after it.
+VISIBILITY_TIMEOUT_S = RUN_SCRAPE_TIME_LIMIT_S + max(SCRAPE_TRANSIENT_BACKOFF_SECONDS) + 60 + 600
+app.conf.broker_transport_options = {
+    "visibility_timeout": VISIBILITY_TIMEOUT_S,
+    "socket_timeout": settings.BROKER_SOCKET_TIMEOUT_S,
+    "socket_connect_timeout": settings.BROKER_SOCKET_TIMEOUT_S,
+}
+app.conf.redis_socket_timeout = settings.BROKER_SOCKET_TIMEOUT_S
+app.conf.redis_socket_connect_timeout = settings.BROKER_SOCKET_TIMEOUT_S
 
 
 # ─── SSRF allowlist bootstrap ────────────────────────────────────────────────
@@ -274,16 +293,15 @@ def _bootstrap_ssrf_allowlist(sender=None, **_kwargs) -> None:
     """
     import logging
 
-    # BACKLOG §4: API_BASE_URL is required in production so delivery emails mint
-    # revocable app download-token links instead of the broken R2/S3 presign
-    # fallback (which 401s). _delivery_download_url() hard-fails the delivery if
-    # it is missing; surface the misconfig at BOOT — before the first delivery
-    # job — so env drift is caught immediately rather than per-job.
-    if settings.ENVIRONMENT.strip().lower() == "production" and not settings.API_BASE_URL:
+    # BACKLOG §4: API_BASE_URL is required so delivery emails mint revocable app
+    # download-token links; there is no storage-presign fallback in any
+    # environment. _delivery_download_url() hard-fails the delivery if it is
+    # missing; surface the misconfig at BOOT — before the first delivery job — so
+    # env drift is caught immediately rather than per-job.
+    if not settings.API_BASE_URL:
         logging.getLogger("worker.bootstrap").error(
-            "API_BASE_URL is UNSET in production — delivery emails/webhooks "
-            "will FAIL (the R2/S3 presign fallback is broken). Set API_BASE_URL "
-            "on the worker service."
+            "API_BASE_URL is UNSET — delivery emails/webhooks will FAIL. Set "
+            "API_BASE_URL on the worker service."
         )
 
     # Fail fast at boot if field encryption is misconfigured (production/strict with

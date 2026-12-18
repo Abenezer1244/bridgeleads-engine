@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import ClassVar, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,6 +38,17 @@ class Settings(BaseSettings):
     # non-publicly-trusted cert. "none" disables MITM protection — avoid.
     REDIS_SSL_CERT_REQS: str = "required"
     REDIS_SSL_CA_CERTS: str = ""  # optional explicit CA bundle path
+    # Socket connect/read timeout of the request-path Redis clients (rate limiter,
+    # auth hardening): a stalled Redis fails in seconds instead of hanging every
+    # request. Kept ABOVE the 2 s deadlines those clients run under a users row
+    # lock, so the deadline's 503 still wins there (see the validator).
+    REDIS_REQUEST_TIMEOUT_S: float = 3.0
+    # After a failed connect to Redis, the request-path clients fail fast for this many
+    # seconds instead of reconnecting per call (src/utils/redis_breaker.py).
+    REDIS_BREAKER_OPEN_S: float = 5.0
+    # Socket timeout of Celery's broker and result-backend connections (workers,
+    # beat, and every API publish).
+    BROKER_SOCKET_TIMEOUT_S: float = 10.0
 
     # ─── Security ─────────────────────────────────────────────────────────────
     SECRET_KEY: str
@@ -287,9 +298,9 @@ class Settings(BaseSettings):
     RLS_ENFORCE: bool = False
     FRONTEND_URL: str = "https://bridgeleads.io"
     # Public base URL of THIS API (the host serving /jobs/{id}/download).
-    # When set, delivery emails/webhooks send a revocable app download-token
-    # link instead of a raw 48h R2 presigned URL. Empty = fall back to the
-    # presigned URL (so delivery keeps working until this is configured).
+    # Delivery emails/webhooks send a revocable app download-token link built on
+    # it. Empty = no delivery link at all (the delivery fails loudly); there is no
+    # raw storage-presign fallback, which no sign-out could revoke.
     API_BASE_URL: str = ""
     ALLOWED_ORIGINS: str = "https://bridgeleads.io,https://app.bridgeleads.io,https://bridgeleads-web.vercel.app"
     # Number of trusted reverse-proxy hops in front of the API (each appends one
@@ -310,7 +321,33 @@ class Settings(BaseSettings):
     ANALYTICS_TIMEZONE: str = "America/Los_Angeles"
 
     # ─── Worker scaling ──────────────────────────────────────────────────────
+    # bcrypt (cost 12, ~0.2 s CPU each) runs off the event loop on this many
+    # threads per kind (signup, login) per API process. Size to the replica's CPUs.
+    PASSWORD_HASH_WORKERS: int = 1
+    # Signups / logins admitted at once per process; the next gets a fast 503 +
+    # Retry-After. Worst wait ~ slots x 0.2 s / PASSWORD_HASH_WORKERS.
+    SIGNUP_HASH_SLOTS: int = 10
+    LOGIN_HASH_SLOTS: int = 10
     WORKER_CONCURRENCY: int = 2
+    # API database connections per process (D4). 0 = unbounded (one per session,
+    # the old behaviour). N: replicas x 2 (deploy overlap) x (N + 1 for /ready) must fit the
+    # Supavisor session pool size (dashboard), with headroom. Past N a request
+    # waits API_DB_CONNECT_WAIT_S for one, then gets a 503.
+    API_DB_CONNECTIONS_PER_PROCESS: int = 0
+    API_DB_CONNECT_WAIT_S: float = 5.0
+    # Max wait per database lock acquisition by an API statement, in ms. Past it the
+    # statement fails (55P03) and the request answers 503 + Retry-After, so a locked
+    # table cannot hold a pool slot or a connection indefinitely. 0 = leave the
+    # connection's own lock_timeout unchanged (the old behaviour). Must be below
+    # API_DB_CONNECT_WAIT_S (in ms). It applies to each lock separately, so it bounds
+    # neither a statement's total time nor how long a request holds its pool slot.
+    API_DB_LOCK_TIMEOUT_MS: int = 2000
+    # Scrape slots across ALL worker services (replicas x WORKER_CONCURRENCY). One
+    # account runs at most half of them; the rest of its jobs wait (owner, 2026-12-12).
+    # 0 = no cap (default): turn it on only once every worker runs this code, and
+    # set it to the deployed capacity. shortcut: set by hand, so it must follow every
+    # worker scale change.
+    SCRAPE_SLOTS_TOTAL: int = 0
     # start.sh reads WORKER_QUEUES from the environment; this mirrors its default.
     WORKER_QUEUES: str = "celery,scrape-priority,scrape,enrichment"
 
@@ -371,6 +408,9 @@ class Settings(BaseSettings):
     # event; the rest are held. OFF until the readers (2c) and late release (2d) exist.
     # Turning it off later keeps rows already stamped under the policy.
     SNOHOMISH_STRICT_QUALIFICATION: bool = False
+    # Comma-separated STATE:county:record_type whose daily scrape may be reused by another
+    # run asking the same question (src/workers/shared_scrape.py). Empty = off.
+    SHARED_SCRAPE_TYPES: str = ""
     # Background delivery of held code violations that became complete after their run
     # (src/workers/cv_late_delivery.py): each is delivered and billed once, against the
     # quota window it is delivered in. Kill switch: False delivers and bills nothing.
@@ -494,6 +534,54 @@ class Settings(BaseSettings):
     def low_balance_threshold_is_not_negative(cls, v: int) -> int:
         if v < 0:
             raise ValueError("TRACERFY_LOW_BALANCE_CREDITS must be 0 (off) or more")
+        return v
+
+    @field_validator("REDIS_URL")
+    @classmethod
+    def redis_url_sets_no_socket_timeout(cls, v: str) -> str:
+        """redis-py and Celery's result backend let URL query options override the
+        keyword timeouts, which would bypass REDIS_REQUEST_TIMEOUT_S (and its bound)."""
+        from urllib.parse import parse_qs, urlsplit
+        given = {k.lower() for k in parse_qs(urlsplit(v).query)}
+        if given & {"socket_timeout", "socket_connect_timeout"}:
+            raise ValueError(
+                "REDIS_URL must not set socket_timeout or socket_connect_timeout; use "
+                "REDIS_REQUEST_TIMEOUT_S and BROKER_SOCKET_TIMEOUT_S"
+            )
+        return v
+
+    @field_validator("REDIS_REQUEST_TIMEOUT_S")
+    @classmethod
+    def request_redis_timeout_outlasts_the_lock_deadlines(cls, v: float) -> float:
+        """At or under the 2 s row-lock deadlines, a socket timeout can fire first and be
+        swallowed as a Redis error inside a locked call that must answer 503 instead."""
+        if not 2 < v <= 30:
+            raise ValueError("REDIS_REQUEST_TIMEOUT_S must be above 2 and at most 30")
+        return v
+
+    @field_validator("API_DB_LOCK_TIMEOUT_MS")
+    @classmethod
+    def api_lock_timeout_fits_the_pool_wait(cls, v: int, info: ValidationInfo) -> int:
+        if v < 0:
+            raise ValueError("API_DB_LOCK_TIMEOUT_MS must be 0 (off) or positive")
+        wait_s = info.data.get("API_DB_CONNECT_WAIT_S")
+        if v and wait_s is not None and v >= wait_s * 1000:
+            raise ValueError("API_DB_LOCK_TIMEOUT_MS must be below API_DB_CONNECT_WAIT_S")
+        return v
+
+    @field_validator("REDIS_BREAKER_OPEN_S")
+    @classmethod
+    def redis_breaker_window_is_short(cls, v: float) -> float:
+        """Long enough to stop a reconnect storm, short enough that recovery is quick."""
+        if not 1 <= v <= 60:
+            raise ValueError("REDIS_BREAKER_OPEN_S must be between 1 and 60")
+        return v
+
+    @field_validator("BROKER_SOCKET_TIMEOUT_S")
+    @classmethod
+    def broker_socket_timeout_is_bounded(cls, v: float) -> float:
+        if not 1 <= v <= 60:
+            raise ValueError("BROKER_SOCKET_TIMEOUT_S must be 1..60")
         return v
 
     @field_validator("SKIP_TRACE_DISPATCH_INTERVAL_SECONDS")
@@ -680,6 +768,15 @@ class Settings(BaseSettings):
                 if ca:
                     kwargs["ssl_ca_certs"] = ca
         return kwargs
+
+    def redis_request_kwargs(self) -> dict:
+        """redis_kwargs() plus the request-path socket timeouts. Only for clients that
+        run short commands: a blocking read or a long pubsub wait would time out."""
+        return {
+            **self.redis_kwargs(),
+            "socket_timeout": self.REDIS_REQUEST_TIMEOUT_S,
+            "socket_connect_timeout": self.REDIS_REQUEST_TIMEOUT_S,
+        }
 
     def ensure_dirs(self) -> None:
         self.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)

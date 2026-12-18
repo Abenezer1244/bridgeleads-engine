@@ -100,6 +100,12 @@ async def test_a_recent_consumption_without_a_published_pair_burns_nothing(
     _, s = await _new_session(client)
     jti = jwt.decode(s["refresh_token"], options={"verify_signature": False})["jti"]
     redis_client.set(f"bl:jti:{jti}", f"c:{int(time.time())}", ex=3600)  # consumed just now
+    # Moments after the claim the winner may still be rotating: told to retry.
+    in_flight = await client.post("/auth/refresh", json={"refresh_token": s["refresh_token"]})
+    assert in_flight.status_code == 503 and in_flight.headers["retry-after"] == "3"
+    # Past that window the claim is refused, still without burning the family.
+    aged = int(time.time()) - login_helpers._ROTATION_IN_FLIGHT_SECONDS - 1
+    redis_client.set(f"bl:jti:{jti}", f"c:{aged}", ex=3600)
     refused = await client.post("/auth/refresh", json={"refresh_token": s["refresh_token"]})
     assert refused.status_code == 401
     assert (await client.get("/auth/me", headers=_bearer(s["access_token"]))).status_code == 200

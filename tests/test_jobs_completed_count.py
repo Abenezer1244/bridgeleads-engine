@@ -220,13 +220,15 @@ async def test_a_stalled_limiter_proceeds_without_holding_a_db_transaction(
                 headers={"Authorization": f"Bearer {starter_token}"},
             )
             elapsed = time.monotonic() - started
+            # The per-account check (R1a) meets the stall first and pauses this client.
+            paused = rate_limit_module._redis_down[0] is stalled
         finally:
             rate_limit_module._redis_client = good
             await stalled.aclose()
     assert seen.get("zone") == "dashboard_read", seen
     assert seen["sessions"] == 1, seen  # auth and the RLS bind share one session
     assert seen["in_transaction"] == [False], seen
-    assert seen.get("cancelled") is True, seen  # the limiter really stalled
+    assert seen.get("cancelled") is True or paused, seen  # the limiter really stalled
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"count": 3}
     assert elapsed < 3.0, elapsed

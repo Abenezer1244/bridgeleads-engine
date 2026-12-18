@@ -176,8 +176,20 @@ async def test_losing_the_race_at_the_index_is_a_clean_409_every_time(
             s.add(Job(id=winner_id, user_id=user_id, scraper_config_id=config_id,
                       status="queued", trigger="scheduled"))
             s.flush()
+            pid = s.execute(text("SELECT pg_backend_pid()")).scalar_one()
             inserted.set()
-            threading.Event().wait(2.0)  # POST /jobs runs and blocks meanwhile
+            # commit once POST /jobs is seen blocked on this insert: inside its lock_timeout
+            with SyncSessionLocal() as probe:
+                for _ in range(1000):
+                    if probe.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                                          "AND wait_event_type = 'Lock' AND wait_event = 'transactionid' "
+                                          "AND :p = ANY(pg_blocking_pids(pid))"),
+                                     {"p": pid}).scalar_one():
+                        break
+                    probe.rollback()
+                    threading.Event().wait(0.01)
+                else:
+                    raise AssertionError("POST /jobs never waited on the held insert")
             s.commit()
 
     holder = threading.Thread(target=_hold_then_commit)
@@ -268,7 +280,7 @@ def test_scheduler_waits_for_a_cancelled_run_to_stop_too():
     """The run-slot rule is shared: the scheduler must not start a scraper whose
     last run was cancelled mid-scrape and has not stopped, and may once the hard
     time limit has passed."""
-    from src.workers.scheduler_helpers.dispatch import _scheduled_dispatch_blocker_exists
+    from src.workers.scheduler_helpers.dispatch import _scheduled_dispatch_blockers
 
     now = datetime.now(UTC)
     with SyncSessionLocal() as db:
@@ -284,8 +296,8 @@ def test_scheduler_waits_for_a_cancelled_run_to_stop_too():
                    status="cancelled", trigger="manual",
                    started_at=long_ago, last_heartbeat_at=long_ago, finished_at=long_ago))
         db.commit()
-        assert _scheduled_dispatch_blocker_exists(db, recent.id, now) is True
-        assert _scheduled_dispatch_blocker_exists(db, old.id, now) is False
+        assert bool(_scheduled_dispatch_blockers(db, {recent.id: now}, now)) is True
+        assert bool(_scheduled_dispatch_blockers(db, {old.id: now}, now)) is False
 
 
 def test_batch_reports_a_child_that_is_still_stopping():

@@ -22,9 +22,9 @@ import argparse
 import os
 import sys
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 
 from src.db.models import MfaBreakGlassCode, User
 from src.db.session import SyncSessionLocal
@@ -45,8 +45,6 @@ def _operator_identity() -> str:
 
 
 def run(email: str, count: int, reason: str, expires_days: int | None, keep_existing: bool) -> int:
-    now = datetime.now(UTC)
-    expires_at = now + timedelta(days=expires_days) if expires_days else None
     operator = _operator_identity()
     batch_id = str(uuid.uuid4())
 
@@ -58,6 +56,26 @@ def run(email: str, count: int, reason: str, expires_days: int | None, keep_exis
         if user is None:
             print(f"ERROR: no user with email {email} — nothing generated.", file=sys.stderr)
             return 2
+        # Recovery codes recover an MFA enrollment: none for an account without one,
+        # or one that is deactivated or being deleted. A code is bound to the current
+        # enrollment by its created_at (the redeem requires >= mfa_enrolled_at).
+        if (not user.is_active or user.deletion_state is not None or not user.mfa_enabled
+                or user.mfa_enrolled_at is None):
+            print(f"ERROR: {email} is not an active account with MFA on — nothing generated.",
+                  file=sys.stderr)
+            return 2
+        # The database clock, read ONCE under the user lock: the check below and
+        # every code's created_at use this same value (Codex). An enrollment time an
+        # older build stamped from a clock ahead of it would make every new code
+        # fail the redeem check: refuse before revoking anything, so the previous
+        # batch stays intact.
+        issued_at = db.execute(select(func.clock_timestamp())).scalar_one()
+        expires_at = issued_at + timedelta(days=expires_days) if expires_days else None
+        if user.mfa_enrolled_at > issued_at:
+            print(f"ERROR: {email}'s MFA enrollment time is ahead of the database clock; "
+                  "retry once the database clock passes it — nothing generated.",
+                  file=sys.stderr)
+            return 3
         user_id = user.id
         db.execute(
             text("SELECT set_config('app.current_user_id', :uid, true)"),
@@ -75,7 +93,7 @@ def run(email: str, count: int, reason: str, expires_days: int | None, keep_exis
                     MfaBreakGlassCode.used_at.is_(None),
                     MfaBreakGlassCode.revoked_at.is_(None),
                 )
-                .values(revoked_at=now)
+                .values(revoked_at=issued_at)
             )
 
         plaintext, hashes = generate_break_glass_codes(count)
@@ -89,6 +107,9 @@ def run(email: str, count: int, reason: str, expires_days: int | None, keep_exis
                     created_by=operator,
                     created_reason=reason[:500],
                     expires_at=expires_at,
+                    # database clock read under the user lock (not the transaction
+                    # start), the clock mfa_enrolled_at is written with
+                    created_at=issued_at,
                 )
             )
         db.commit()

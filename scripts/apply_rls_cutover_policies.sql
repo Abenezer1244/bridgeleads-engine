@@ -368,6 +368,22 @@ DROP POLICY IF EXISTS stripe_webhook_events_app_insert ON public.stripe_webhook_
 CREATE POLICY stripe_webhook_events_app_insert ON public.stripe_webhook_events
     FOR INSERT TO bridgeleads_app WITH CHECK (true);
 
+-- ── mfa_challenge_claims (184): app SELECT + INSERT (a redeem claims its
+--    challenge jti with INSERT ... RETURNING), every row: jtis only, no tenant
+--    data. The system role reads and deletes expired claims (hourly beat).
+DROP POLICY IF EXISTS mfa_challenge_claims_app_select ON public.mfa_challenge_claims;
+CREATE POLICY mfa_challenge_claims_app_select ON public.mfa_challenge_claims
+    FOR SELECT TO bridgeleads_app USING (true);
+DROP POLICY IF EXISTS mfa_challenge_claims_app_insert ON public.mfa_challenge_claims;
+CREATE POLICY mfa_challenge_claims_app_insert ON public.mfa_challenge_claims
+    FOR INSERT TO bridgeleads_app WITH CHECK (true);
+DROP POLICY IF EXISTS mfa_challenge_claims_system_select ON public.mfa_challenge_claims;
+CREATE POLICY mfa_challenge_claims_system_select ON public.mfa_challenge_claims
+    FOR SELECT TO bridgeleads_system USING (true);
+DROP POLICY IF EXISTS mfa_challenge_claims_system_delete ON public.mfa_challenge_claims;
+CREATE POLICY mfa_challenge_claims_system_delete ON public.mfa_challenge_claims
+    FOR DELETE TO bridgeleads_system USING (true);
+
 -- ── contact_lookup_* (101): the "look up contacts" action ledger ───────────
 --    Tenant tables the app reads and creates but never transitions. Explicit
 --    per-verb policies, never FOR ALL: the app's UPDATE right exists only on the

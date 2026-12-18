@@ -15,11 +15,10 @@ _logger = setup_logger("worker.scheduler")
 # Track A durability tunables.
 BATCH_LEASE_MINUTES = 30              # finalize claim lease TTL (> worst-case CSV+R2 build)
 BATCH_FORCE_MINUTES = 90             # force-finalize a run whose unfinished children are all missing
-# Force-finalize a run 'running' past this age whatever its children are doing. A
-# child is never cut off while it can still finish: four attempts (initial + three
-# watchdog re-queues) of a 65-min Celery limit, three 15-min stale-heartbeat waits and
-# the 5+20 min transient backoffs come to ~330 min; the rest is queue and sweep slack.
-BATCH_HARD_FORCE_MINUTES = 360
+# Force-finalize a run 'running' past this age whatever its children are doing. One
+# child's attempts take up to ~330 min; the rest is waiting for a worker slot, which a
+# 250-child batch on a busy fleet can do for hours (owner decision 2026-12-10, was 6 h).
+BATCH_HARD_FORCE_MINUTES = 1440
 BATCH_PENDING_REDISPATCH_MINUTES = 3  # re-dispatch a 'pending' run not materialized in time
 
 
@@ -176,7 +175,8 @@ def _batch_recovery_sweep_impl() -> None:
                hasn't materialized after BATCH_FORCE_MINUTES, give up and mark it
                'failed' so it can't sit 'pending' forever.
       Gap 3a — a 'running' run with children still 'pending' (a lost child .delay):
-               re-enqueue them every sweep (the atomic claim dedupes in-flight).
+               re-enqueue them (redeliver: at most hourly each; the atomic claim
+               dedupes in-flight).
 
     All enqueues happen AFTER commit (commit-before-delay). dispatch_batch_run is
     idempotent (FOR UPDATE + UNIQUE(batch_id)); run_scrape_job's atomic claim makes
@@ -187,7 +187,7 @@ def _batch_recovery_sweep_impl() -> None:
     from src.db.models import BatchRun, Job, ScraperConfig
     from src.db.session import system_sync_session
     from src.workers.batch_tasks import dispatch_batch_run
-    from src.workers.tasks import run_scrape_job
+    from src.workers.scheduler_helpers.dispatch import redeliver
 
     _BATCH = 50
     now = datetime.now(UTC)
@@ -196,7 +196,7 @@ def _batch_recovery_sweep_impl() -> None:
     hard_cutoff = now - timedelta(minutes=BATCH_HARD_FORCE_MINUTES)
 
     redispatch_run_ids: list[str] = []
-    reenqueue_job_ids: list[str] = []
+    reenqueue: list[tuple[str, int]] = []
     # M6: give-up alert payloads, dispatched only AFTER the commit below.
     give_up_alerts: list[tuple[str, str, str, str]] = []
     with system_sync_session() as db:
@@ -241,8 +241,8 @@ def _batch_recovery_sweep_impl() -> None:
         from sqlalchemy import text as _sql_text
         stuck_children = db.execute(
             select(
-                Job.id, BatchRun.id, BatchRun.running_at, BatchRun.created_at,
-                BatchRun.child_job_ids,
+                Job.id, Job.retry_count, BatchRun.id, BatchRun.running_at,
+                BatchRun.created_at, BatchRun.child_job_ids,
             )
             .join(ScraperConfig, ScraperConfig.id == Job.scraper_config_id)
             .join(BatchRun, BatchRun.batch_id == ScraperConfig.batch_id)
@@ -268,13 +268,13 @@ def _batch_recovery_sweep_impl() -> None:
             .limit(_BATCH)
         ).all()
         bumped_run_ids: set[str] = set()
-        for job_id, run_id, running_at, created_at, child_job_ids in stuck_children:
+        for job_id, retry_count, run_id, running_at, created_at, child_job_ids in stuck_children:
             if str(job_id) not in (child_job_ids or []):
                 continue  # job belongs to a different (older) run of this batch
             stuck_since = running_at or created_at
             if stuck_since is not None and stuck_since < hard_cutoff:
                 continue  # force-finalize will cancel this child — don't re-enqueue
-            reenqueue_job_ids.append(str(job_id))
+            reenqueue.append((str(job_id), retry_count or 0))
             bumped_run_ids.add(run_id)
         if bumped_run_ids:
             # One dispatch_attempts bump per affected run (observability counter).
@@ -326,15 +326,11 @@ def _batch_recovery_sweep_impl() -> None:
             dispatch_batch_run.delay(rid)
         except Exception as exc:  # noqa: BLE001 — recovered next sweep
             _logger.warning("batch_recovery_sweep: re-dispatch of %s failed: %s", rid, str(exc)[:200])
-    for jid in reenqueue_job_ids:
-        try:
-            run_scrape_job.delay(jid)
-        except Exception as exc:  # noqa: BLE001 — recovered next sweep
-            _logger.warning("batch_recovery_sweep: re-enqueue of %s failed: %s", jid, str(exc)[:200])
-    if redispatch_run_ids or reenqueue_job_ids:
+    resent = redeliver(reenqueue)
+    if redispatch_run_ids or resent:
         _logger.info(
             "batch_recovery_sweep: re-dispatched %d run(s), re-enqueued %d child job(s)",
-            len(redispatch_run_ids), len(reenqueue_job_ids),
+            len(redispatch_run_ids), resent,
         )
     # M6: alerts only after the give-up terminalizations durably committed.
     from src.workers.ops_alerts import send_ops_alert

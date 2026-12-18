@@ -64,7 +64,7 @@ def swap_engine(monkeypatch):
     """
 
     def _swap(engine):
-        monkeypatch.setattr(_db_session, "async_engine", engine)
+        monkeypatch.setattr(_db_session, "readiness_engine", engine)
 
     return _swap
 

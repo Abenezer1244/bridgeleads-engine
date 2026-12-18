@@ -15,6 +15,7 @@ from src.scrapers.pierce_wa_probate import PierceWAProbateScraper
 from src.scrapers.reliability import TransientScrapeError
 
 _SELECT_ID = "cphNoMargin_cphNoMargin_OptionsBar1_ItemList"
+_SHOWN = f"<span id='{arms._INSTRUMENT_ID}'>{{}}</span>"  # the filing a detail page prints
 
 
 def _html(on_first_click: str, *, with_button: bool = True) -> str:
@@ -104,7 +105,7 @@ async def test_a_single_page_search_needs_no_reset(scraper):
 _INST = "202611010001"
 _DETAIL = (
     f"<select id='cphNoMargin_OptionsBar1_ItemList'><option value='1'>{_INST}</option></select>"
-    "<span>Legal Description</span><table><tr><th>Parcel Id:</th><td>0123456789</td></tr></table>"
+    + _SHOWN.format(_INST) + "<span>Legal Description</span><table><tr><th>Parcel Id:</th><td>0123456789</td></tr></table>"
 )
 
 
@@ -162,7 +163,7 @@ def _two_pages(page_one_link: bool = True) -> str:
 
     def detail(inst: str, parcel: str) -> str:
         return (f"<select id='cphNoMargin_OptionsBar1_ItemList'><option value='1'>{inst}</option>"
-                f"</select><span>Legal Description</span><table><tr><th>Parcel Id:</th>"
+                f"</select>{_SHOWN.format(inst)}<span>Legal Description</span><table><tr><th>Parcel Id:</th>"
                 f"<td>{parcel}</td></tr></table><a href='#' onclick=\"document.body.innerHTML ="
                 f" window.RESULTS; return false;\">Back to Results</a>")
     p1, p2 = results(0, _INST, True, page_one_link), results(1, _INST2, False)
@@ -214,3 +215,228 @@ async def test_a_next_page_that_never_advances_retries_the_run(scraper, monkeypa
     with pytest.raises(TransientScrapeError):
         await scraper._fetch_parcels_from_detail([rec, on_page_two])
     assert rec.parcel_id == "0123456789"  # page 1 was read before the failure
+
+
+# ── a parcel always belongs to the filing it is filed under ──────────────────
+# ARMS can apply a dropdown change late. How it brings the new filing in is unknown, so
+# each way is tried: a whole new page, a new panel, or new text in the same cell.
+_SWAPS = {
+    "page": "document.body.innerHTML = detail(i)",
+    "panel": "document.getElementById('panel').innerHTML = panel(i); shown(i)",
+    "text": "document.getElementById('pin').textContent = pins[i]; shown(i)",
+}
+
+
+def _slow_detail(how: str, pins: list[str], delay_ms: int) -> str:
+    """One results row per pin; the detail dropdown shows pin i only after delay_ms."""
+    insts = [f"20261101000{i}" for i in range(len(pins))]
+    # Attributes are single-quoted so the page can sit inside a script's double quotes.
+    return f"""<html><body></body><script>
+const pins = {pins!r}, insts = {insts!r};
+const panel = i => "<table><tr><th>Parcel Id:</th><td><span id='pin'>" + pins[i] + "</span></td></tr></table>";
+const detail = i => "<select id='cphNoMargin_OptionsBar1_ItemList' onchange='pick(this.selectedIndex)'>"
+  + insts.map((t, n) => "<option value='" + n + "'" + (n == i ? " selected" : "") + ">" + t + "</option>").join("")
+  + "</select><span>Legal Description</span><div id='panel'>" + panel(i) + "</div>"
+  + "<a href='#' onclick='results(); return false;'>Back to Results</a>"
+  + "<span id='{arms._INSTRUMENT_ID}'>" + insts[i] + "</span>";
+const shown = i => document.getElementById('{arms._INSTRUMENT_ID}').textContent = insts[i];
+function pick(i) {{ if ({delay_ms} >= 0) setTimeout(() => {{ {_SWAPS[how]}; }}, {delay_ms}); }}
+function results() {{ document.body.innerHTML = "<table>" + insts.map((t, n) =>
+  "<tr><td class='fauxDetailLink' onclick='document.body.innerHTML = detail(" + n + ")'>" + t + "</td></tr>").join("") + "</table>"; }}
+results();
+</script></html>"""
+
+
+def _leads(n: int) -> list:
+    return [arms.ScrapedRecord(enrichment_data={"instrument_number": f"20261101000{i}"})
+            for i in range(n)]
+
+
+@pytest.mark.parametrize("how", _SWAPS)
+@pytest.mark.parametrize("delay_ms", [0, 900])
+async def test_a_late_filing_gets_its_own_parcel(scraper, how, delay_ms):
+    leads = _leads(3)
+    await scraper.page.set_content(
+        _slow_detail(how, ["1111111111", "2222222222", "3333333333"], delay_ms))
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", "2222222222", "3333333333"]
+    assert scraper._detail_failures == 0
+
+
+async def test_two_filings_on_one_parcel_both_get_it(scraper):
+    leads = _leads(2)
+    await scraper.page.set_content(_slow_detail("text", ["1111111111"] * 2, 900))
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111"] * 2
+
+
+@pytest.mark.parametrize("how", _SWAPS)
+async def test_a_blank_field_does_not_take_the_filing_before_it(scraper, how):
+    leads = _leads(3)
+    await scraper.page.set_content(
+        _slow_detail(how, ["1111111111", "", "3333333333"], 900))
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", None, "3333333333"]
+
+
+async def test_filings_that_never_open_get_no_parcel(scraper, monkeypatch):
+    """One filing opened, the rest never did: theirs stay empty, and it is counted."""
+    monkeypatch.setattr(arms, "_LANDING_POLLS", 3)
+    leads = _leads(3)
+    await scraper.page.set_content(_slow_detail("text", ["1111111111", "2", "3"], -1))
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", None, None]
+    assert scraper._detail_failures == 2
+
+
+async def test_when_no_filing_ever_opens_the_run_retries(scraper, monkeypatch):
+    monkeypatch.setattr(arms, "_LANDING_POLLS", 3)
+    await scraper.page.set_content(_slow_detail("text", ["1111111111", "2", "3"], -1))
+    with pytest.raises(TransientScrapeError):
+        await scraper._fetch_parcels_from_detail(_leads(3)[1:])
+
+
+async def test_a_filing_without_the_field_does_not_hide_the_next_one(scraper):
+    leads = _leads(3)
+    html = _slow_detail("panel", ["1111111111", "", "3333333333"], 900).replace(
+        "const panel = i => ", "const panel = i => !pins[i] ? 'No legal description' : ")
+    await scraper.page.set_content(html)
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", None, "3333333333"]
+
+
+async def test_the_filing_on_screen_is_read_before_the_others(scraper):
+    """The dropdown lists another filing first: the opened one is still never re-selected."""
+    leads = _leads(3)
+    html = _slow_detail("text", ["1111111111", "2222222222", "3333333333"], 900).replace(
+        "insts.map((t, n) => \"<option", "insts.map((t, n) => [t, n]).reverse().map(([t, n]) => \"<option"
+    ).replace("pick(this.selectedIndex)", "pick(Number(this.value))")
+    await scraper.page.set_content(html)
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", "2222222222", "3333333333"]
+
+
+async def test_the_value_below_the_label_is_read_fresh_too(scraper):
+    """The other layout the reader supports: a short cell beside, the parcel in the next row."""
+    leads = _leads(3)
+    html = _slow_detail("text", ["1111111111", "2222222222", "3333333333"], 900).replace(
+        "<td><span id='pin'>", "<td>#</td></tr><tr><td><span id='pin'>")
+    await scraper.page.set_content(html)
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", "2222222222", "3333333333"]
+
+
+async def test_a_late_page_that_opens_on_another_tab_is_still_read(scraper):
+    leads = _leads(2)
+    html = _slow_detail("page", ["1111111111", "2222222222"], 900).replace(
+        "<span>Legal Description</span><div id='panel'>\" + panel(i)",
+        "<span onclick='document.getElementById(`panel`).innerHTML = panel(\" + i + \")'>"
+        "Legal Description</span><div id='panel'>\" + ''")
+    await scraper.page.set_content(html)
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", "2222222222"]
+
+
+async def test_a_page_showing_another_filing_is_never_read(scraper, monkeypatch):
+    """The dropdown moves but the page keeps printing the filing before it: no parcel."""
+    monkeypatch.setattr(arms, "_LANDING_POLLS", 3)
+    leads = _leads(2)
+    html = _slow_detail("text", ["1111111111", "2222222222"], 0).replace("; shown(i)", "")
+    await scraper.page.set_content(html)
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", None]
+
+
+async def test_a_page_without_its_instrument_number_retries_the_run(scraper, monkeypatch):
+    """ARMS stops printing the number: nothing can be confirmed, so nothing is read."""
+    monkeypatch.setattr(arms, "_LANDING_POLLS", 3)
+    html = _slow_detail("page", ["1111111111", "2222222222"], 0).replace(
+        f"id='{arms._INSTRUMENT_ID}'", "id='gone'")
+    await scraper.page.set_content(html)
+    with pytest.raises(TransientScrapeError):
+        await scraper._fetch_parcels_from_detail(_leads(2))
+
+
+# ── as on the live site: each filing is a new document, served late ──────────
+_SITE = "http://arms.test"
+
+
+async def _serve(page, pins: list[str], delay_ms: int, held=None) -> None:
+    """Results and detail pages as real navigations. Every detail page but the first is
+    answered delay_ms late (or only once ``held`` is set), so the filing before stays on
+    screen meanwhile."""
+    import asyncio
+    insts = [f"20261101000{i}" for i in range(len(pins))]
+
+    async def handle(route):
+        url = route.request.url
+        if "/detail" in url:
+            i = int(url.rsplit("=", 1)[1])
+            if i:
+                await (held.wait() if held else asyncio.sleep(delay_ms / 1000))
+            opts = "".join(f"<option value='{n}'{' selected' if n == i else ''}>{t}</option>"
+                           for n, t in enumerate(insts))
+            body = (f"<select id='cphNoMargin_OptionsBar1_ItemList' "
+                    f"onchange=\"location.href='/detail?i=' + this.value\">{opts}</select>"
+                    f"{_SHOWN.format(insts[i])}<span>Legal Description</span><table><tr>"
+                    f"<th>Parcel Id:</th><td>{pins[i]}</td></tr></table>"
+                    "<a href='/results'>Back to Results</a>")
+        else:
+            body = "<table>" + "".join(
+                f"<tr><td class='fauxDetailLink' onclick=\"location.href='/detail?i={n}'\">"
+                f"{t}</td></tr>" for n, t in enumerate(insts)) + "</table>"
+        await route.fulfill(content_type="text/html", body=f"<html><body>{body}</body></html>")
+
+    await page.route(f"{_SITE}/**", handle)
+    await page.goto(f"{_SITE}/results")
+
+
+async def test_late_new_pages_each_get_their_own_parcel(scraper):
+    leads = _leads(3)
+    await _serve(scraper.page, ["1111111111", "2222222222", "3333333333"], 900)
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", "2222222222", "3333333333"]
+    assert scraper._detail_failures == 0
+
+
+async def test_a_portal_that_stops_answering_retries_the_run(scraper, monkeypatch):
+    """The next filing is never served: nothing hangs, the filing still on screen is never
+    filed under it, and the run retries rather than deliver rows without parcels."""
+    import asyncio
+    monkeypatch.setattr(arms, "_LANDING_POLLS", 3)
+    leads, held = _leads(3), asyncio.Event()
+    await _serve(scraper.page, ["1111111111", "2222222222", "3333333333"], 0, held)
+    try:
+        with pytest.raises(TransientScrapeError):
+            await asyncio.wait_for(scraper._fetch_parcels_from_detail(leads), 60)
+    finally:
+        held.set()
+    assert [r.parcel_id for r in leads] == ["1111111111", None, None]
+
+
+@pytest.mark.parametrize("fill_ms", [0, 600])
+@pytest.mark.parametrize("hidden", [" hidden", ""])
+async def test_an_empty_field_opens_its_tab_before_counting_as_blank(scraper, hidden, fill_ms):
+    leads = _leads(2)
+    html = _slow_detail("page", ["1111111111", "2222222222"], 900).replace(
+        "<div id='panel'>\" + panel(i)",
+        "<div id='panel'>\" + (i ? `<table" + hidden + "><tr><th>Parcel Id:</th><td></td></tr></table>`"
+        " : panel(i))"
+    ).replace("<span>Legal Description</span>",
+              "<span onclick='setTimeout(() => document.getElementById(`panel`).innerHTML = panel(\""
+              " + i + \"), " + str(fill_ms) + ")'>"
+              "Legal Description</span>")
+    await scraper.page.set_content(html)
+    await scraper._fetch_parcels_from_detail(leads)
+    assert [r.parcel_id for r in leads] == ["1111111111", "2222222222"]
+
+
+async def test_running_out_of_time_on_an_empty_field_is_not_a_blank(scraper, monkeypatch):
+    """The wait ends before the field wait does: no parcel, and counted as unread."""
+    monkeypatch.setattr(arms, "_LANDING_POLLS", 3)
+    monkeypatch.setattr(arms, "_FIELD_POLLS", 1_000)
+    leads = _leads(1)
+    await scraper.page.set_content(_slow_detail("page", [""], 0))
+    await scraper._fetch_parcels_from_detail(leads)
+    assert leads[0].parcel_id is None
+    assert scraper._detail_failures == 1

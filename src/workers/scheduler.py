@@ -6,7 +6,7 @@ break the prod beat schedule. Each task BODY is delegated to a thin helper in
 src/workers/scheduler_helpers/ (grouped by theme); the task is the wrapper.
 
 Re-exports (kept importable from src.workers.scheduler for callers/tests):
-  _should_run_now, _dispatch_due_batches, _materialize_dialer_outbox,
+  _dispatch_due_batches, _materialize_dialer_outbox,
   _canary_scrape, BATCH_LEASE_MINUTES, BATCH_FORCE_MINUTES,
   BATCH_PENDING_REDISPATCH_MINUTES.
 """
@@ -36,12 +36,12 @@ from src.workers.scheduler_helpers.county import _purge_old_records_impl
 from src.workers.scheduler_helpers.dialer import (  # noqa: F401
     _dialer_push_sweep_impl,
     _materialize_dialer_outbox,
+    redrive_stranded_dialer_rows,
 )
 from src.workers.scheduler_helpers.dispatch import (  # noqa: F401
     _dispatch_due_batches,
     _dispatch_scheduled_batches_impl,
     _dispatch_scheduled_jobs_impl,
-    _should_run_now,
 )
 from src.workers.scheduler_helpers.health import (  # noqa: F401
     _canary_check_impl,
@@ -54,6 +54,7 @@ from src.workers.scheduler_helpers.onboarding import _send_onboarding_emails_imp
 from src.workers.scheduler_helpers.public_cache import _refresh_public_sample_cache_impl
 from src.workers.scheduler_helpers.registration import (
     _dispatch_pending_verification_emails_impl,
+    _purge_expired_mfa_challenge_claims_impl,
     _purge_expired_pending_registrations_impl,
 )
 from src.workers.scheduler_helpers.retention import _purge_skip_trace_pii_impl
@@ -135,6 +136,14 @@ app.conf.beat_schedule = {
         "schedule": 300.0,  # every 5 minutes
         "options": {"expires": 240},
     },
+    "ops-metrics-check": {
+        # Phase 5: 5xx / 429 / signup-failure rates from the API's counters, queue depth
+        # and a silent-pipeline check (src/workers/ops_metrics.py). expires: a check that
+        # waited past the next tick would judge a stale window twice.
+        "task": "src.workers.scheduler.ops_metrics_check",
+        "schedule": 300.0,  # every 5 minutes
+        "options": {"expires": 240},
+    },
     "enrichment-source-canary": {
         # The recovery half of external_source_health, which shipped without one:
         # probe each blocked enrichment source whose cooldown has expired and
@@ -200,6 +209,12 @@ app.conf.beat_schedule = {
         # window lapsed so the table can't grow from abandoned/sprayed signups.
         "task": "src.workers.scheduler.purge_expired_pending_registrations",
         "schedule": crontab(minute=39),  # hourly at :39
+    },
+    "purge-expired-mfa-challenge-claims": {
+        # MFA / break-glass challenge claims (migration 184) outlive their 5-min
+        # challenge by a margin; drop the expired ones so the table stays small.
+        "task": "src.workers.scheduler.purge_expired_mfa_challenge_claims",
+        "schedule": crontab(minute=41),  # hourly at :41
     },
     "drive-account-deletions": {
         # Account deletion (src/workers/account_deletion_beat.py): Stripe cancel /
@@ -644,6 +659,15 @@ def ops_heartbeat() -> bool:
     return ping_heartbeat()
 
 
+@app.task(name="src.workers.scheduler.ops_metrics_check")
+def ops_metrics_check() -> int:
+    """Phase 5: alert on API rates and queue depth; see src/workers/ops_metrics.py.
+    Never raises. Returns the number of alerts raised this tick."""
+    from src.workers.ops_metrics import check_ops_metrics
+
+    return len(check_ops_metrics())
+
+
 # ─── Task 4: Entitlement-window reconciliation + skip-trace reset ────────────
 
 @app.task(name="src.workers.scheduler.reconcile_quota_periods")
@@ -708,6 +732,12 @@ def purge_expired_pending_registrations() -> None:
     unbounded from abandoned or sprayed signups.
     """
     return _purge_expired_pending_registrations_impl()
+
+
+@app.task(name="src.workers.scheduler.purge_expired_mfa_challenge_claims")
+def purge_expired_mfa_challenge_claims() -> None:
+    """Delete expired MFA challenge claims (migration 184). Hourly."""
+    return _purge_expired_mfa_challenge_claims_impl()
 
 
 @app.task(name="src.workers.scheduler.purge_skip_trace_pii")
@@ -933,6 +963,10 @@ def dialer_push_sweep() -> None:
     deliver_dialer_push (row ids only; privacy check, SSRF re-validate, HMAC,
     retry, non-fatal). No-op when no config has a dialer_webhook_url.
     """
+    try:
+        redrive_stranded_dialer_rows()
+    except Exception as exc:  # noqa: BLE001 — must not cost the sweep itself
+        _logger.warning("Dialer redrive failed: %s", str(exc)[:200])
     return _dialer_push_sweep_impl()
 
 

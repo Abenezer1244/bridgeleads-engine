@@ -101,7 +101,7 @@ def test_stuck_running_batch_alerts_once(monkeypatch):
         db.execute(update(BatchRun).where(BatchRun.status == "running").values(status="cancelled"))
         db.commit()
         user = _user(db)
-        stuck = _run(db, user.id, "done", now - timedelta(hours=8))
+        stuck = _run(db, user.id, "done", now - timedelta(hours=26))
         fresh = _run(db, user.id, "running", now - timedelta(minutes=10))
         db.commit()
         stuck_id, fresh_id = stuck.id, fresh.id
@@ -193,7 +193,7 @@ def test_watchdog_respects_retry_backoff_but_recovers_an_overdue_retry(monkeypat
     from tests.test_workers import _create_sync_config, _create_sync_user
 
     delivered: list[str] = []
-    monkeypatch.setattr(tasks.run_scrape_job, "delay", lambda jid, *a, **k: delivered.append(str(jid)))
+    monkeypatch.setattr(tasks.run_scrape_job, "apply_async", lambda args, **k: delivered.append(args[0]))
     old = datetime.now(UTC) - timedelta(minutes=80)
     with SyncSessionLocal() as db:
         user = _create_sync_user(db)
@@ -233,13 +233,13 @@ def test_stuck_alert_key_stays_put_while_more_batches_age(monkeypatch):
         db.execute(update(BatchRun).where(BatchRun.status == "running").values(status="cancelled"))
         db.commit()
         user = _user(db)
-        oldest = _run(db, user.id, "done", now - timedelta(hours=9))
+        oldest = _run(db, user.id, "done", now - timedelta(hours=27))
         db.commit()
         oldest_id, ids = oldest.id, [oldest.id]
 
     _alert_stuck_batch_runs(now)
     with SyncSessionLocal() as db:
-        newer = _run(db, _user(db).id, "done", now - timedelta(hours=8))
+        newer = _run(db, _user(db).id, "done", now - timedelta(hours=26))
         db.commit()
         ids.append(newer.id)
     _alert_stuck_batch_runs(now)

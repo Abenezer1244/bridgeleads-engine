@@ -195,6 +195,7 @@ def test_tracerfy_ingest_no_longer_requires_the_download_url():
 # ── release B: producers send only an id + sealed ────────────────────────────
 
 _SEALED_TASKS = {"deliver_job_email", "deliver_job_webhook", "send_duplicate_signup_email",
+                 "deliver_lockout_notification",
                  "ingest_tracerfy_batch"}
 _ALLOWED_KWARGS = {"job_id", "queue_id", "sealed", "kwargs", "countdown"}
 _ALLOWED_INNER_KWARGS = {"queue_id", "provider_rechecks", "job_id", "sealed"}

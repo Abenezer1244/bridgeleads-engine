@@ -30,6 +30,8 @@ from src.api.run_breakdown import completion_message
 from src.config.constants import (
     RUN_SCRAPE_SOFT_TIME_LIMIT_S,
     RUN_SCRAPE_TIME_LIMIT_S,
+    SCRAPE_QUEUE_DEFAULT,
+    SCRAPE_QUEUE_PRIORITY,
     SCRAPE_TRANSIENT_BACKOFF_SECONDS,
     SCRAPE_TRANSIENT_MAX_RETRIES,
     scrape_queue_for_plan,
@@ -42,7 +44,7 @@ from src.utils.address_intel import compute_owner_flags
 from src.utils.celery_limits import reraise_time_limit
 from src.utils.logger import setup_logger
 from src.utils.owner_pending import is_king_tax
-from src.workers import app
+from src.workers import app, shared_scrape
 from src.workers.property_identity import (
     compute_property_key as _compute_property_key,  # noqa: F401  (re-export)
 )
@@ -88,6 +90,7 @@ from src.workers.tasks_helpers.finalize import (  # noqa: F401  (re-export)
 from src.workers.tasks_helpers.status import (
     _DELIVERY_TOKEN_TTL,  # noqa: F401  (re-export)
     _TERMINAL_STATUSES,
+    AtShare,
     HeartbeatThread,
     JobUpdateFields,  # noqa: F401  (re-export)
     _attempt_clauses,
@@ -100,9 +103,13 @@ from src.workers.tasks_helpers.status import (
     _set_progress,
     _set_stage,
     _set_status,
+    account_slot_cap,
+    account_slots_busy,
     attempt_state,
     claim_attempt,
+    delivery_snapshot,
     finalize_exit,
+    retry_due_clause,
     retry_not_due,
     transient_retry_notice,
 )
@@ -114,6 +121,21 @@ _logger = setup_logger("worker.task")
 # times before failing the job rather than stranding a paying user.
 _R2_UPLOAD_ATTEMPTS = 3
 _R2_UPLOAD_BACKOFF = 2  # seconds, multiplied by attempt number (2s, 4s)
+
+
+def _delivery_warning(db, r, job_id: str, message: str) -> None:
+    """Record a post-DONE delivery warning without ever raising: the run is already
+    delivered and billed, and the next channel must still be attempted (Codex)."""
+    try:
+        db.rollback()  # a failed read or enqueue may have aborted the transaction
+        _publish_log(r, job_id, "warning", message, db=db)
+    except Exception as log_exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        _logger.warning("Delivery warning not recorded for job %s: %s",
+                        job_id, type(log_exc).__name__)
 
 
 def _upload_export_with_retry(exporter, local_file, object_key) -> tuple[bool, Exception | None]:
@@ -517,6 +539,71 @@ def _snohomish_strict(config) -> bool:
         config.county, config.record_type)
 
 
+# A job whose account already runs its share of the slots is offered again this
+# much later (plus jitter). Each offer costs one short task, so keep it well above
+# the time a declined offer takes.
+SHARE_RECHECK_S = 60
+# One waiting chain per job and retry generation. The lease key holds the token of
+# the ONE wake-up message allowed to carry the chain on; each wake-up uses its token
+# up and hands a fresh one to its successor, so a redelivered or duplicate copy
+# (same old token, a watchdog resend with none) ends instead of forking a loop.
+# KEYS[1] lease; ARGV[1] incoming token or ''; ARGV[2] successor token; ARGV[3] ttl.
+_SHARE_WAIT_LUA = """
+local v = redis.call('GET', KEYS[1])
+if (not v) or (ARGV[1] ~= '' and v == ARGV[1]) then
+  redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+  return 1
+end
+return 0
+"""
+_SHARE_WAIT_RELEASE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+"""
+
+
+def _defer_for_share(task, r, job_id: str, generation: int, plan, share_wait: str | None) -> None:
+    """Offer the still-pending job again later; call with no DB transaction open.
+
+    ``generation`` is the job's retry_count as just read; a wake-up minted for an
+    earlier generation ends here (the newer attempt has its own message)."""
+    import random
+    import uuid
+
+    if share_wait and not share_wait.startswith(f"{generation}:"):
+        _logger.info("Job %s: share wake-up from an earlier attempt; this one ends", job_id)
+        return
+    lease = f"scrape-share-wait:{job_id}:{generation}"
+    successor = f"{generation}:{uuid.uuid4().hex}"
+    try:
+        owns = r.eval(_SHARE_WAIT_LUA, 1, lease, share_wait or "", successor, SHARE_RECHECK_S * 3)
+    except Exception:
+        # Redis unreachable: keep the job moving; a duplicate chain is bounded by
+        # the watchdog's hourly resend.
+        _logger.warning("Job %s: share-wait lease unavailable; deferring anyway", job_id)
+        owns = 1
+    if not owns:
+        _logger.info("Job %s: another copy is already waiting for a slot; this one ends", job_id)
+        return
+    routed = (getattr(task.request, "delivery_info", None) or {}).get("routing_key")
+    queue = routed if routed in (SCRAPE_QUEUE_PRIORITY, SCRAPE_QUEUE_DEFAULT) else scrape_queue_for_plan(plan)
+    try:
+        run_scrape_job.apply_async(
+            args=[job_id], kwargs={"share_wait": successor}, queue=queue,
+            countdown=SHARE_RECHECK_S + random.uniform(0, 10))
+    except Exception:
+        # Free the lease so the watchdog's resend can start a new chain at once.
+        try:
+            r.eval(_SHARE_WAIT_RELEASE_LUA, 1, lease, successor)
+        except Exception:
+            _logger.warning("Job %s: could not free the share-wait lease", job_id)
+        _logger.error("Job %s: deferral publish failed; it stays pending for the watchdog",
+                      job_id, exc_info=True)
+        return
+    _logger.info("Job %s: account at its share of the scrape slots; offered again in ~%ss",
+                 job_id, SHARE_RECHECK_S)
+
+
 @app.task(
     name="src.workers.tasks.run_scrape_job",
     base=_RunScrapeJobTask,
@@ -527,8 +614,10 @@ def _snohomish_strict(config) -> bool:
     soft_time_limit=RUN_SCRAPE_SOFT_TIME_LIMIT_S,
     time_limit=RUN_SCRAPE_TIME_LIMIT_S,
 )
-def run_scrape_job(self, job_id: str) -> None:
-    """Execute a full scrape job lifecycle for the given job_id."""
+def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
+    """Execute a full scrape job lifecycle for the given job_id.
+
+    ``share_wait`` is set only on a re-offer by _defer_for_share."""
     from sqlalchemy import func, select
 
     from src.api.middleware.security import register_connector_domains_from_db
@@ -542,13 +631,8 @@ def run_scrape_job(self, job_id: str) -> None:
     )
     from src.workers.delivery import deliver_job_email
 
-    # Refresh the in-process SSRF allowlist from the connectors table before
-    # scraping. A connector added through POST /scrapers/connectors after this
-    # worker booted would otherwise still be missing from the frozenset that
-    # validate_scraping_target() checks. Idempotent and cheap.
-    register_connector_domains_from_db()
-
     r = _redis()
+    cap = account_slot_cap()
 
     # ── Bootstrap: look up user_id for this job_id without RLS ──────────────
     # We need the user_id BEFORE we can enter the RLS-scoped session, and
@@ -559,15 +643,31 @@ def run_scrape_job(self, job_id: str) -> None:
     # the caller already knows the job_id they're asking about.
     with system_sync_session() as _boot:
         boot_row = _boot.execute(
-            select(Job.user_id, Job.status).where(Job.id == job_id)
+            select(Job.user_id, Job.status, Job.retry_count, User.plan,
+                   retry_due_clause().label("due"))
+            .join(User, User.id == Job.user_id)
+            .where(Job.id == job_id)
         ).first()
         if boot_row is None:
             _logger.error("Job %s not found — aborting", job_id)
             return
-        _boot_user_id, _boot_status = boot_row
+        _boot_user_id, _boot_status, _boot_retry_count, _boot_plan, _boot_due = boot_row
         if _boot_status == "cancelled":
             _logger.info("Job %s was cancelled before worker picked it up", job_id)
             return
+        # Cheap early answer for an account at its share (the claim re-checks under a
+        # lock): a waiting job is offered many times, so skip the rest of the setup.
+        at_share = (cap is not None and _boot_status == "pending" and _boot_due
+                    and account_slots_busy(_boot, _boot_user_id) >= cap)
+    if at_share:
+        _defer_for_share(self, r, job_id, int(_boot_retry_count or 0), _boot_plan, share_wait)
+        return
+
+    # Refresh the in-process SSRF allowlist from the connectors table before
+    # scraping. A connector added through POST /scrapers/connectors after this
+    # worker booted would otherwise still be missing from the frozenset that
+    # validate_scraping_target() checks. Idempotent and cheap.
+    register_connector_domains_from_db()
 
     # Everything past this point runs with the RLS policies bound to
     # this job's user_id. Inserts into results, delivered_records,
@@ -622,7 +722,13 @@ def run_scrape_job(self, job_id: str) -> None:
         # as started_at, so every attempt begins with a FRESH liveness observation
         # and can never be re-queued on the previous attempt's stale one. See that
         # helper for why the CAS lives there rather than inline here.
-        attempt_token = claim_attempt(db, job_id)
+        # A share wake-up claims only the retry generation it was minted for.
+        wake_gen = int(share_wait.split(":", 1)[0]) if share_wait else None
+        attempt_token = claim_attempt(db, job_id, user_id=_boot_user_id, cap=cap,
+                                      generation=wake_gen)
+        if isinstance(attempt_token, AtShare):  # claim_attempt rolled back: no transaction open
+            _defer_for_share(self, r, job_id, attempt_token.retry_count, _boot_plan, share_wait)
+            return
         if attempt_token is None:
             if retry_not_due(db, job_id):
                 _logger.info(
@@ -1012,12 +1118,24 @@ def run_scrape_job(self, job_id: str) -> None:
             # Wrap scraper in a 30-minute timeout so a hung Playwright
             # session doesn't burn the full 60-min Celery soft_time_limit.
             _SCRAPE_TIMEOUT = 1800  # 30 minutes
-            records = asyncio.run(
-                asyncio.wait_for(
-                    _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage),
-                    timeout=_SCRAPE_TIMEOUT,
-                )
+            # Reuse today's scrape of this exact question, if one was saved (off by default).
+            _share = shared_scrape.key_for(
+                state=config.state, county=config.county, record_type=config.record_type,
+                doc_types=config.doc_types, date_from=date_from, date_to=date_to,
+                range_mode=range_mode, scraper_class=scraper_class,
             )
+            records = shared_scrape.load(_share)
+            if records is None:
+                _outcome_kw = {"outcome": {}} if _share else {}
+                records = asyncio.run(
+                    asyncio.wait_for(
+                        _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage, **_outcome_kw),
+                        timeout=_SCRAPE_TIMEOUT,
+                    )
+                )
+                if _share:
+                    shared_scrape.save(
+                        _share, records, complete=_outcome_kw["outcome"].get("complete", False))
         except TimeoutError:
             _logger.error("Scraper timed out after %ds for job %s", _SCRAPE_TIMEOUT, job_id)
             try:
@@ -2599,27 +2717,32 @@ def run_scrape_job(self, job_id: str) -> None:
         # first failure (Fix 3). Building the URL can still raise in prod when
         # API_BASE_URL is unset — that's a delivery-config failure, kept non-fatal
         # for the (already-done) scrape job and surfaced to ops.
-        emails = deliver_config.get("emails", [])
-        if emails and object_key:
+        if object_key:
             try:
-                download_url = _delivery_download_url(job_id, job.user_id, object_key, exporter)
-                from src.utils.crypto import seal_task_args
+                # Destinations and generation as they stand NOW, in one read; the
+                # export-time config is not consulted (Codex).
+                _deliver_now, _cg, _plan = delivery_snapshot(db, config.id)
+                db.commit()  # end the read before publishing (expire_on_commit=False)
+                emails = _deliver_now.get("emails", [])
+                if emails:
+                    download_url = _delivery_download_url(job_id, job.user_id, _cg)
+                    from src.utils.crypto import seal_task_args
 
-                # P0-04b: recipients and the tokenized link travel sealed; only
-                # the job id is readable in the broker.
-                deliver_job_email.delay(job_id=job_id, sealed=seal_task_args({
-                    "scraper_name": config.name,
-                    "record_count": display_count,
-                    "download_url": download_url,
-                    "recipient_emails": emails,
-                    "fmt": fmt,
-                }))
+                    # P0-04b: recipients and the tokenized link travel sealed; only
+                    # the job id is readable in the broker.
+                    deliver_job_email.delay(job_id=job_id, sealed=seal_task_args({
+                        "scraper_name": config.name,
+                        "record_count": display_count,
+                        "download_url": download_url,
+                        "recipient_emails": emails,
+                        "fmt": fmt,
+                    }))
             except Exception as email_exc:
                 # Most common cause: API_BASE_URL unset in prod (the URL builder
                 # raises). Was silently swallowed — now surfaced to ops so a
                 # configured-but-undelivered email is never invisible.
                 _logger.warning("Email delivery enqueue failed (non-fatal): %s", email_exc)
-                _publish_log(r, job_id, "warning", "Email delivery unavailable", db=db)
+                _delivery_warning(db, r, job_id, "Email delivery unavailable")
                 from src.workers.ops_alerts import send_ops_alert
                 send_ops_alert(
                     "email_enqueue", job_id,
@@ -2634,19 +2757,40 @@ def run_scrape_job(self, job_id: str) -> None:
         # independently of the scrape job. Non-fatal: webhook failures
         # must never mark the scrape job as errored.
         from src.config.constants import BUSINESS_FEATURES_PLANS
-        webhook_url = deliver_config.get("webhook_url")
-        _wh_plan_ok = (user.plan or "starter").lower() in BUSINESS_FEATURES_PLANS
+        # Same single fresh read as the email, and it alone decides (Codex).
+        webhook_url, webhook_secret, _wh_cg, _wh_plan = None, None, 0, "starter"
+        if object_key:
+            try:
+                _deliver_now, _wh_cg, _wh_plan = delivery_snapshot(db, config.id)
+                db.commit()  # end the read before publishing (expire_on_commit=False)
+                webhook_url = _deliver_now.get("webhook_url")
+                webhook_secret = _deliver_now.get("webhook_secret")
+            except Exception as snap_exc:  # noqa: BLE001 -- never fails a delivered run
+                _logger.warning("Webhook destination read failed (non-fatal) for job %s: %s",
+                                job_id, type(snap_exc).__name__)
+                _delivery_warning(db, r, job_id,
+                                  "Webhook queue unavailable. Your job completed successfully.")
+                try:
+                    from src.workers.ops_alerts import send_ops_alert
+                    send_ops_alert(
+                        "webhook_enqueue", job_id, "Webhook could not be queued",
+                        f"Could not read the webhook destination for job {job_id}: "
+                        f"{type(snap_exc).__name__}",
+                    )
+                except Exception:  # noqa: BLE001 -- best effort; already logged
+                    pass
+        _wh_plan_ok = _wh_plan.lower() in BUSINESS_FEATURES_PLANS
         if webhook_url and object_key and not _wh_plan_ok:
-            _publish_log(r, job_id, "warning",
-                         "Webhook delivery skipped. Webhooks require the Business plan.", db=db)
+            _delivery_warning(db, r, job_id,
+                              "Webhook delivery skipped. Webhooks require the Business plan.")
         if webhook_url and object_key and _wh_plan_ok:
+            _wh_queued = False
             try:
                 from src.workers.webhook_delivery import (
                     build_webhook_payload,
                     deliver_job_webhook,
                 )
-                signed_download = _delivery_download_url(job_id, job.user_id, object_key, exporter)
-                webhook_secret = deliver_config.get("webhook_secret")
+                signed_download = _delivery_download_url(job_id, job.user_id, _wh_cg)
                 payload = build_webhook_payload(
                     job_id=job_id,
                     scraper_config_id=str(config.id),
@@ -2672,25 +2816,14 @@ def run_scrape_job(self, job_id: str) -> None:
                 # in the payload travel sealed.
                 deliver_job_webhook.delay(
                     job_id, sealed=seal_task_args({"url": webhook_url, "payload": payload}))
-                # Host-only — a webhook URL can carry secrets in its path/query,
-                # and this log line is surfaced to the user's job log (Codex).
-                from urllib.parse import urlparse
-                _wh_host = urlparse(webhook_url).hostname or "the configured endpoint"
-                _publish_log(
-                    r, job_id, "info",
-                    f"Webhook queued for delivery to {_wh_host}",
-                    db=db,
-                )
+                _wh_queued = True
             except Exception as webhook_exc:
                 _logger.warning(
                     "Webhook enqueue failed (non-fatal) for job %s: %s",
                     job_id, str(webhook_exc)[:200],
                 )
-                _publish_log(
-                    r, job_id, "warning",
-                    "Webhook queue unavailable. Your job completed successfully.",
-                    db=db,
-                )
+                _delivery_warning(db, r, job_id,
+                                  "Webhook queue unavailable. Your job completed successfully.")
                 from src.workers.ops_alerts import send_ops_alert
                 send_ops_alert(
                     "webhook_enqueue", job_id,
@@ -2698,6 +2831,23 @@ def run_scrape_job(self, job_id: str) -> None:
                     f"Could not queue the completion webhook for job {job_id}: "
                     f"{str(webhook_exc)[:200]}",
                 )
+            if _wh_queued:
+                # Outside the enqueue handler: a failed log write is not a failed
+                # enqueue (Codex). Host-only — a webhook URL can carry secrets in its
+                # path/query, and this line is surfaced to the user's job log (Codex).
+                try:
+                    from src.utils.pinned_http import log_host
+
+                    _publish_log(r, job_id, "info",
+                                 f"Webhook queued for delivery to {log_host(webhook_url)}",
+                                 db=db)
+                except Exception as log_exc:  # noqa: BLE001
+                    try:
+                        db.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _logger.warning("Webhook queued but not logged for job %s: %s",
+                                    job_id, type(log_exc).__name__)
 
         # ── PHASE 5: DIALER PUSH ──────────────────────────────────────────────
         # NOT triggered here. Skip-trace is async (cache-miss rows are filled in

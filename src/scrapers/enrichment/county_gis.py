@@ -837,6 +837,8 @@ def batch_enrich_parcels_gis(
     ArcGIS error body). For a county with a mailing source those parcels were never
     looked up, which is different from "looked up, no mailing address", so the caller
     can defer them to background recovery instead of leaving a silent NULL.
+    A caller that seeds ``statewide_unreached: 0`` also gets a count of the
+    statewide-fallback batches that failed the same way.
 
     ``mailing=False`` skips the bulk owner-mailing source (a situs-only caller, the
     NTS review's site-address lookup, must not set off owner-mailing requests).
@@ -877,7 +879,9 @@ def batch_enrich_parcels_gis(
             if pid in results and results[pid].get("needs_situs_fallback")
         ]
         if missing or needs_situs:
-            statewide = _batch_query_wa_statewide(missing + needs_situs, county)
+            statewide = _batch_query_wa_statewide(
+                missing + needs_situs, county,
+                **({"stats": stats} if "statewide_unreached" in (stats or {}) else {}))
             for pid, sw_row in statewide.items():
                 county_row = results.get(pid)
                 if county_row and county_row.get("needs_situs_fallback"):
@@ -1454,8 +1458,9 @@ def _batch_query_county(
 
             data = resp.json()
             _warn_on_arcgis_anomaly(data, "County GIS batch")
-            if not isinstance(data, dict) or data.get("error"):
-                # An error body is not an answer about these parcels.
+            if (not isinstance(data, dict) or data.get("error")
+                    or not isinstance(data.get("features"), list)):
+                # An error or malformed body is not an answer about these parcels.
                 _note_unreached(unreached, clean_to_originals)
                 continue
             degraded: list[str] = []
@@ -1517,7 +1522,7 @@ def _note_unreached(unreached: list[str] | None, clean_to_originals: dict[str, l
 
 
 def _batch_query_wa_statewide(
-    parcel_ids: list[str], county: str
+    parcel_ids: list[str], county: str, stats: dict | None = None,
 ) -> dict[str, dict[str, str | None]]:
     """Batch query WA statewide endpoint (property address only, no mailing).
 
@@ -1577,10 +1582,15 @@ def _batch_query_wa_statewide(
                 # Never silent: this is how a whole county's addresses went missing.
                 _logger.warning("Statewide GIS batch: HTTP %s for %d %s parcel value(s)",
                                 resp.status_code, len(query_pairs), county)
+                if stats is not None:
+                    stats["statewide_unreached"] = stats.get("statewide_unreached", 0) + 1
                 continue
 
             data = resp.json()
             _warn_on_arcgis_anomaly(data, "Statewide GIS batch")
+            if stats is not None and (data.get("error") or data.get("exceededTransferLimit")
+                                      or not isinstance(data.get("features"), list)):
+                stats["statewide_unreached"] = stats.get("statewide_unreached", 0) + 1
             for feature in data.get("features") or []:
                 attrs = feature.get("attributes") or {}
                 pid = attrs.get("ORIG_PARCEL_ID")
@@ -1608,5 +1618,7 @@ def _batch_query_wa_statewide(
 
         except Exception as exc:
             _logger.warning("Statewide GIS batch error: %s", str(exc)[:80])
+            if stats is not None:
+                stats["statewide_unreached"] = stats.get("statewide_unreached", 0) + 1
 
     return results

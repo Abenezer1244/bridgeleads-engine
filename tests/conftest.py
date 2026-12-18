@@ -78,12 +78,45 @@ async def _setup_test_engine():
     tests.
     """
     engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    # the production engine's lock bound, so every API test runs with it
+    _db_session.install_lock_timeout(engine, settings.API_DB_LOCK_TIMEOUT_MS)
     _db_session.async_engine = engine
+    # /ready's engine carries no bound in production either
+    readiness = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    _db_session.readiness_engine = readiness
     _db_session.AsyncSessionLocal = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False
     )
     yield
     await engine.dispose()
+    await readiness.dispose()
+
+
+@pytest_asyncio.fixture
+async def api_lock_timeout():
+    """Give the app's request sessions the API's per-connection lock_timeout.
+
+    The engine above carries the configured bound; this installs another
+    (src.db.session.install_lock_timeout, 0 = none) on an engine of its own for one
+    test: ``await api_lock_timeout(ms)``. Sessions opened through AsyncSessionLocal
+    afterwards, the app's and the test's, carry that session-level bound.
+    """
+    swapped = []
+
+    async def _use(ms: int) -> None:
+        engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+        _db_session.install_lock_timeout(engine, ms)
+        swapped.append((engine, _db_session.async_engine, _db_session.AsyncSessionLocal))
+        _db_session.async_engine = engine
+        _db_session.AsyncSessionLocal = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+    yield _use
+    for engine, old_engine, old_maker in reversed(swapped):
+        _db_session.async_engine = old_engine
+        _db_session.AsyncSessionLocal = old_maker
+        await engine.dispose()
 
 
 # ─── Redis isolation ──────────────────────────────────────────────────────────
@@ -112,6 +145,17 @@ def _flush_redis():
             r.close()
         except Exception:
             pass  # Redis optional for pure-unit tests; soft-fail
+    yield
+
+
+# ─── Public-route cache: each test reads the database it set up ──────────────
+
+@pytest.fixture(autouse=True)
+def _fresh_public_cache():
+    """/scrapers/sample and /scrapers/connectors keep a 60 s per-process cache (R1b)."""
+    from src.api.routes import scrapers as _scrapers
+    _scrapers._public_cache.clear()
+    _scrapers._public_failed_until.clear()
     yield
 
 

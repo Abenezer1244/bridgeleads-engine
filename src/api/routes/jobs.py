@@ -41,7 +41,12 @@ from src.api.auth import CurrentUser, get_auth_context
 from src.api.deps import get_db, get_rls_db
 from src.api.dialer_filters import dialer_ready_conditions
 from src.api.entitlements import raise_plan_features, skip_trace_violation
-from src.api.errors import no_store_errors, run_refusal_http
+from src.api.errors import (
+    is_database_lock_contention,
+    is_database_unavailable,
+    no_store_errors,
+    run_refusal_http,
+)
 from src.api.lead_actionability import (
     ADDRESS_PLACEHOLDER,
     DELIVERY_EXCLUDED_KEY,
@@ -107,6 +112,7 @@ from src.api.schemas import (
     ResultsPage,
     RunBreakdown,
 )
+from src.api.task_publish import publish
 from src.api.tax_filters import build_tax_conditions, tax_cap_condition
 from src.config import settings
 from src.config.constants import (
@@ -576,8 +582,9 @@ async def enqueue_scrape_job(
     from src.workers.tasks import run_scrape_job
 
     queue = scrape_queue_for_plan(current_user.plan)
+    job_id = job.id
     try:
-        run_scrape_job.apply_async(args=[job.id], queue=queue)
+        await publish(lambda: run_scrape_job.apply_async(args=[job_id], queue=queue))
     except Exception:
         # Broker publish failed (e.g. Redis blip). The job is already durably
         # committed 'pending', so we do NOT 500: a 500 here would tell the client
@@ -2002,8 +2009,17 @@ async def confirm_contact_lookups(
         raw = await _bounded(r.get, key)
     except Exception:  # noqa: BLE001 - any Redis failure is the same 503
         raise _lookups_unavailable() from None
-    if raw is None:
+    async def bought_or_expired():
+        # A concurrent confirm of this quote (a double click) may have bought it since the
+        # replay check above, and removed it or let a newer quote replace it: answer with
+        # that purchase, not "expired".
+        winner = await _action_for_quote(db, body.quote_id, user_id)
+        if winner is not None:
+            return _replayed(winner, job_id, body.category)
         raise _quote_expired()
+
+    if raw is None:
+        return await bought_or_expired()
     try:
         quote = json.loads(raw)
     except (ValueError, RecursionError):  # unreadable, or nested past Python's stack
@@ -2015,14 +2031,14 @@ async def confirm_contact_lookups(
                                "This quote cannot be confirmed. Please get a new quote.")
     if (quote.get("quote_id") != body.quote_id or quote.get("user_id") != user_id
             or quote.get("job_id") != job_id or quote.get("category") != body.category):
-        raise _quote_expired()  # superseded by a newer quote of this tab
+        return await bought_or_expired()  # superseded by a newer quote of this tab
     valid = _valid_quote_payload(quote)
     if valid is None:
         raise _confirm_refusal(status.HTTP_409_CONFLICT, "quote_unsupported",
                                "This quote cannot be confirmed. Please get a new quote.")
     expires_at, ids, truncated = valid
     if expires_at <= now:
-        raise _quote_expired()
+        return await bought_or_expired()
     if not ids:
         raise _confirm_refusal(status.HTTP_409_CONFLICT, "nothing_to_look_up",
                                "This quote offered no leads to look up.")
@@ -2391,6 +2407,9 @@ async def stream_logs(
     # Canonical, so the ownership read cannot 500 and the subscription below is the
     # `job_logs:{id}` channel the worker publishes on.
     job_id = _canonical_job_id(job_id)
+    # Starts are bounded before the ownership read, live or replayed; the lease store
+    # separately bounds how many stay open.
+    await rate_limit(request, zone="sse_start", identifier=current_user.id, bound=0.5)
     # Verify ownership
     result = await db.execute(
         select(Job).where(Job.id == job_id, Job.user_id == current_user.id)
@@ -2636,7 +2655,9 @@ async def get_export_url(
         # purpose/aud/iss/jti/iat/exp. iat lets the logout-all revocation check
         # compare the token's age against the user's most recent /auth/logout-all.
         from src.api.download_tokens import mint_download_token
-        download_token = mint_download_token(str(user.id), job_id, ttl_seconds=60)
+        download_token = mint_download_token(
+            str(user.id), job_id, ttl_seconds=60, cg=user.credential_generation
+        )
 
         # Append any active tax filters so the download matches the filtered view.
         from urllib.parse import urlencode
@@ -2661,7 +2682,9 @@ async def get_export_url(
         return {"url": f"/jobs/{job_id}/download?{urlencode(query)}"}
 
 
-async def _user_from_download_token(token: str, job_id: str, db: AsyncSession) -> User:
+async def _user_from_download_token(
+    token: str, job_id: str, db: AsyncSession, request: Request,
+) -> User:
     """Resolve the owner of a ``purpose=download`` token, or refuse.
 
     Strict decode against the download audience only, so a session JWT (audience
@@ -2701,21 +2724,27 @@ async def _user_from_download_token(token: str, job_id: str, db: AsyncSession) -
     if claim_id != job_id:
         raise HTTPException(status_code=403, detail="Token not valid for this job")
 
-    # A token minted before the iat claim existed: its lifetime is fixed at
-    # issue, so exp - 60 is its issue time (the 60 s /export-url token; the 48 h
-    # emailed links always carry iat).
-    issued_at = payload.get("iat")
-    if issued_at is None:
-        issued_at = max(0, int(payload["exp"]) - 60)
+    from src.api.auth import token_generation
 
+    # Every link carries the owner's credential generation and is judged by it
+    # alone; a link without one (minted before links carried it) would rest on
+    # cross-host clock order, so it is refused: the owner downloads again (Codex).
+    try:
+        if "cg" not in payload:
+            raise ValueError("no generation")
+        link_cg = token_generation(payload)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Token revoked")
     try:
         jti = payload.get("jti", "")
         if jti and await TokenBlacklist.is_blacklisted(jti):
             raise HTTPException(status_code=401, detail="Token revoked")
-        if await TokenBlacklist.is_revoked_by_user_logout_all(user_id, issued_at):
-            raise HTTPException(status_code=401, detail="Token revoked")
     except _redis_exceptions.RedisError:
         raise revocation_unavailable_503()
+
+    # The owner's per-minute budget, before the first SQL (R1a), as for a bearer.
+    from src.api.auth import charge_account, remember_revoked
+    await charge_account(request, user_id)
 
     # is_active (audit 2026-09-25, D-1): an emailed link lives 48h, and a
     # deactivated account must not keep downloading through one.
@@ -2728,6 +2757,10 @@ async def _user_from_download_token(token: str, job_id: str, db: AsyncSession) -
     ).scalar_one_or_none()
     if user is None:
         raise HTTPException(status_code=401, detail="User not found")
+    if link_cg != user.credential_generation:
+        # Mark the link revoked, so its replays are refused before the owner's budget.
+        await remember_revoked(payload)
+        raise HTTPException(status_code=401, detail="Token revoked")
     return user
 
 
@@ -2760,7 +2793,7 @@ def _html_errors_for_download_links(route):
                 return HTMLResponse(
                     _DOWNLOAD_LINK_ERROR_HTML.replace("{home}", html.escape(settings.FRONTEND_URL)),
                     status_code=exc.status_code,
-                    headers={"Cache-Control": "no-store"},
+                    headers={**(exc.headers or {}), "Cache-Control": "no-store"},
                 )
             raise
 
@@ -2771,8 +2804,10 @@ def _html_errors_for_download_links(route):
 @_html_errors_for_download_links
 async def download_export(
     job_id: str,
+    request: Request,
     token: str = Query(default=""),
-    request: Request = None,
+    # request scope on purpose (not scope="function"): the CSV streams from this
+    # session's cursor after the response starts. The route itself writes nothing.
     db: AsyncSession = Depends(get_db),
     # Phase 4: same tax view-filters as get_results so the export matches the
     # filtered view exactly. Optional; absent = full export (unchanged behavior).
@@ -2813,14 +2848,15 @@ async def download_export(
         # same 404 with or without a token or a bearer, never a 401 / 403 / 500 (follow-up A, AW2).
         job_id = _canonical_job_id(job_id)
         if token:
-            user = await _user_from_download_token(token, job_id, db)
+            user = await _user_from_download_token(token, job_id, db, request)
         else:
-            header = request.headers.get("authorization", "") if request else ""
+            header = request.headers.get("authorization", "")
             scheme, _, credentials = header.partition(" ")
             if scheme.lower() != "bearer" or not credentials.strip():
                 raise HTTPException(status_code=401, detail="Authentication required")
             ctx = await get_auth_context(
-                HTTPAuthorizationCredentials(scheme="Bearer", credentials=credentials.strip()), db
+                HTTPAuthorizationCredentials(scheme="Bearer", credentials=credentials.strip()), db,
+                request=request,
             )
             user = ctx.user
 
@@ -3034,6 +3070,8 @@ async def download_export(
             )
         except HTTPException:
             raise
-        except Exception:
+        except Exception as exc:
+            if is_database_lock_contention(exc) or is_database_unavailable(exc):
+                raise  # the middleware's 503 with Retry-After, not a 500
             _logger.exception("Download error for job %s", job_id)
             raise HTTPException(status_code=500, detail="Download temporarily unavailable")

@@ -1,4 +1,4 @@
-"""DB-backed tests for _scheduled_dispatch_blocker_exists — the scheduled-job
+"""DB-backed tests for _scheduled_dispatch_blockers — the scheduled-job
 dedup guard (Q2 fix).
 
 Proves the ±1-minute beat window can't double-fire a fast-completing scheduled
@@ -16,7 +16,7 @@ from src.db.models import Job, ScraperConfig, User
 from src.db.session import SyncSessionLocal
 from src.workers.scheduler_helpers.dispatch import (
     _SCHEDULED_DEDUP_MINUTES,
-    _scheduled_dispatch_blocker_exists,
+    _scheduled_dispatch_blockers,
 )
 
 NOW = datetime(2026, 6, 12, 6, 0, tzinfo=UTC)
@@ -69,7 +69,7 @@ def _job(db: Session, config: ScraperConfig, *, status: str, trigger: str, creat
 def test_no_jobs_allows_dispatch():
     with SyncSessionLocal() as db:
         config = _config(db, _user(db).id)
-        assert _scheduled_dispatch_blocker_exists(db, config.id, NOW) is False
+        assert bool(_scheduled_dispatch_blockers(db, {config.id: NOW}, NOW)) is False
 
 
 def test_active_job_any_trigger_blocks():
@@ -77,7 +77,7 @@ def test_active_job_any_trigger_blocks():
     with SyncSessionLocal() as db:
         config = _config(db, _user(db).id)
         _job(db, config, status="scraping", trigger="manual", created_at=NOW)
-        assert _scheduled_dispatch_blocker_exists(db, config.id, NOW) is True
+        assert bool(_scheduled_dispatch_blockers(db, {config.id: NOW}, NOW)) is True
 
 
 def test_recent_finished_scheduled_job_blocks_duplicate():
@@ -86,7 +86,7 @@ def test_recent_finished_scheduled_job_blocks_duplicate():
     with SyncSessionLocal() as db:
         config = _config(db, _user(db).id)
         _job(db, config, status="done", trigger="scheduled", created_at=NOW - timedelta(minutes=1))
-        assert _scheduled_dispatch_blocker_exists(db, config.id, NOW) is True
+        assert bool(_scheduled_dispatch_blockers(db, {config.id: NOW}, NOW)) is True
 
 
 def test_old_finished_scheduled_job_allows_next_occurrence():
@@ -96,7 +96,7 @@ def test_old_finished_scheduled_job_allows_next_occurrence():
         config = _config(db, _user(db).id)
         old = NOW - timedelta(minutes=_SCHEDULED_DEDUP_MINUTES + 5)
         _job(db, config, status="done", trigger="scheduled", created_at=old)
-        assert _scheduled_dispatch_blocker_exists(db, config.id, NOW) is False
+        assert bool(_scheduled_dispatch_blockers(db, {config.id: NOW}, NOW)) is False
 
 
 def test_recent_finished_manual_job_does_not_suppress_schedule():
@@ -104,4 +104,4 @@ def test_recent_finished_manual_job_does_not_suppress_schedule():
     with SyncSessionLocal() as db:
         config = _config(db, _user(db).id)
         _job(db, config, status="done", trigger="manual", created_at=NOW - timedelta(minutes=1))
-        assert _scheduled_dispatch_blocker_exists(db, config.id, NOW) is False
+        assert bool(_scheduled_dispatch_blockers(db, {config.id: NOW}, NOW)) is False

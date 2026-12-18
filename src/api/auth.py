@@ -1,9 +1,15 @@
 """JWT + API key authentication and plan enforcement dependencies."""
 
+import asyncio
 import hashlib
+import logging
 import secrets
+import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -18,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.middleware.auth_hardening import TokenBlacklist
 from src.config import settings
 from src.db import User, get_db
+
+_logger = logging.getLogger("security.auth")
 
 # ─── Password hashing ─────────────────────────────────────────────────────────
 # Direct pyca/bcrypt — we dropped passlib (the unmaintained 1.7.4 pin blocked
@@ -54,6 +62,110 @@ def verify_password(plain: str, hashed: str) -> bool:
         return bcrypt.checkpw(_bcrypt_password_bytes(plain), hashed.encode("utf-8"))
     except (TypeError, ValueError):
         return False
+
+
+# A cost-12 hash is ~0.2 s of CPU. Run inline in an async route it freezes the
+# whole event loop (every request on the process). The async routes run it on
+# small thread pools instead, one per kind so a login never waits behind a queue
+# of signups, and admit only a bounded number of requests per kind: the rest get
+# a fast 503 + Retry-After instead of an unbounded queue (load test 2026-12-10:
+# an unbounded queue left logins waiting past 60 s behind 100 signups).
+_hash_pools: dict[str, ThreadPoolExecutor] = {}
+_hash_in_flight = {"signup": 0, "login": 0}
+
+
+def _hash_pool(kind: str) -> ThreadPoolExecutor:
+    if kind not in _hash_pools:  # recreated lazily after shutdown_password_pools()
+        _hash_pools[kind] = ThreadPoolExecutor(
+            max_workers=max(1, settings.PASSWORD_HASH_WORKERS), thread_name_prefix=f"bcrypt-{kind}"
+        )
+    return _hash_pools[kind]
+
+
+def shutdown_password_pools() -> None:
+    """App shutdown: drop queued hashes; a running bcrypt call cannot be interrupted."""
+    while _hash_pools:
+        _hash_pools.popitem()[1].shutdown(wait=False, cancel_futures=True)
+
+
+# Hash jobs started under the current slot; see password_work_slot.
+_slot_jobs: ContextVar[list[Future] | None] = ContextVar("_slot_jobs", default=None)
+
+
+@asynccontextmanager
+async def password_work_slot(kind: str):
+    """Admit one signup or login whose bcrypt work this process can serve soon.
+
+    Take it before the request's first DB query, so a refused request holds no
+    connection. The check-and-increment has no await in between, so it is atomic
+    on the event loop. The slot is released only once every hash it started has
+    finished: a cancelled request cannot free it while its bcrypt still runs.
+    """
+    limit = settings.SIGNUP_HASH_SLOTS if kind == "signup" else settings.LOGIN_HASH_SLOTS
+    if _hash_in_flight[kind] >= limit:
+        if kind == "signup":  # counted apart: the website retries these (ops_counters)
+            from src.utils.ops_counters import mark_signup_busy
+            mark_signup_busy()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            # A stable code: the website retries only this refusal (nothing was written yet).
+            detail="auth-busy",
+            headers={"Retry-After": "5"},
+        )
+    _hash_in_flight[kind] += 1
+    jobs: list[Future] = []
+    token = _slot_jobs.set(jobs)
+    try:
+        yield
+    finally:
+        _slot_jobs.reset(token)
+        unfinished = [j for j in jobs if not j.done()]
+        if not unfinished:
+            _hash_in_flight[kind] -= 1
+        else:  # cancelled mid-hash: hand the slot to the job that is still running
+            loop = asyncio.get_running_loop()
+            released = False
+
+            def _on_loop() -> None:  # runs on the event loop thread only
+                nonlocal released
+                if not released and all(j.done() for j in unfinished):
+                    released = True
+                    _hash_in_flight[kind] -= 1
+
+            for j in unfinished:
+                j.add_done_callback(lambda _j: loop.call_soon_threadsafe(_on_loop))
+
+
+async def _run_hash(kind: str, fn, *args):
+    abandoned = threading.Event()
+
+    def job_body():
+        # A request cancelled while this job waited in the queue skips the bcrypt.
+        return None if abandoned.is_set() else fn(*args)
+
+    job = _hash_pool(kind).submit(job_body)
+    jobs = _slot_jobs.get()
+    if jobs is not None:
+        jobs.append(job)
+    waiter = asyncio.wrap_future(job)
+    try:
+        # shield: cancelling the request must not cancel `job` itself. A cancelled
+        # queued future would count as done (freeing its slot) while its work item
+        # still sat in the executor queue; this way the slot is held until a worker
+        # dequeues the job, so the queue never holds more than the slots allow.
+        return await asyncio.shield(waiter)
+    except asyncio.CancelledError:
+        abandoned.set()
+        waiter.add_done_callback(lambda f: f.cancelled() or f.exception())  # drain
+        raise
+
+
+async def hash_password_async(password: str) -> str:
+    return await _run_hash("signup", hash_password, password)
+
+
+async def verify_password_async(plain: str, hashed: str) -> bool:
+    return await _run_hash("login", verify_password, plain, hashed)
 
 
 # ─── API key hashing ──────────────────────────────────────────────────────────
@@ -131,6 +243,7 @@ def create_secure_token(
     amr: list[str] | None = None,
     auth_time: int | None = None,
     fam: str | None = None,
+    cg: int = 0,
 ) -> str:
     """Create a signed access JWT (1 hour) with jti, iss, aud, amr, and exp.
 
@@ -159,6 +272,7 @@ def create_secure_token(
         # Millisecond issue time from the same clock sample (sub-second revoke).
         "iat_ms": now_ms,
         "exp": now + _ACCESS_TOKEN_EXPIRE_SECONDS,
+        "cg": cg,  # credential generation granted from: see token_generation()
     }
     if fam:
         payload["fam"] = fam
@@ -170,6 +284,7 @@ def create_refresh_token(
     amr: list[str] | None = None,
     auth_time: int | None = None,
     fam: str | None = None,
+    cg: int = 0,
 ) -> str:
     """Create a signed refresh JWT (7 days), usable ONLY at /auth/refresh.
 
@@ -200,6 +315,7 @@ def create_refresh_token(
         # Millisecond issue time from the same clock sample (sub-second revoke).
         "iat_ms": now_ms,
         "exp": now + _REFRESH_TOKEN_EXPIRE_SECONDS,
+        "cg": cg,  # credential generation granted from: see token_generation()
     }
     if fam:
         payload["fam"] = fam
@@ -211,6 +327,7 @@ def create_token_pair(
     amr: list[str] | None = None,
     auth_time: int | None = None,
     fam: str | None = None,
+    cg: int = 0,
 ) -> tuple[str, str]:
     """An access + refresh pair belonging to ONE session family (audit A-1/A-5).
 
@@ -218,12 +335,35 @@ def create_token_pair(
     presented token's ``fam`` so the rotated pair stays in it. Revoking the
     family (logout, or a replayed refresh token) ends every token of that one
     session and leaves the user's other sessions alone.
+
+    ``cg`` is the user's credential_generation that this session was granted from
+    (the value the caller read alongside the credential it checked). It defaults
+    to 0 for direct callers; a wrong value fails closed (the pair is refused once
+    the user's generation is past it).
     """
     fam = fam or secrets.token_hex(16)
     return (
-        create_secure_token(user_id, amr=amr, auth_time=auth_time, fam=fam),
-        create_refresh_token(user_id, amr=amr, auth_time=auth_time, fam=fam),
+        create_secure_token(user_id, amr=amr, auth_time=auth_time, fam=fam, cg=cg),
+        create_refresh_token(user_id, amr=amr, auth_time=auth_time, fam=fam, cg=cg),
     )
+
+
+def token_generation(payload: dict) -> int:
+    """The credential generation a token (access, refresh or MFA challenge) was
+    granted from. A token is valid only while it equals the user's current
+    users.credential_generation: every revocation increments that in the same
+    transaction as the change it protects, so the comparison is exact, with no
+    dependence on clocks or on the order racing requests commit in.
+
+    Tokens issued before migration 183 carry no claim and count as 0. A present
+    but malformed claim raises ValueError (the caller refuses the token).
+    """
+    if "cg" not in payload:
+        return 0
+    cg = payload["cg"]
+    if isinstance(cg, bool) or not isinstance(cg, int) or cg < 0:
+        raise ValueError("token cg is malformed")
+    return cg
 
 
 def decode_secure_token(token: str) -> dict:
@@ -320,10 +460,50 @@ async def _refuse_if_legal_acceptance_required(db, user: User,
     await refuse_if_acceptance_required(db, user, request)
 
 
+_ACCOUNT_CHECK_BOUND_S = 0.5
+# Generated keys are 57 characters ("bl_" + 54); anything this long is not one.
+_API_KEY_MAX_LEN = 128
+
+
+async def charge_account(request: Request, user_id, family: str | None = None) -> None:
+    """Spend one request from the caller's per-minute budget (rate_limit.py `account`).
+
+    A session's POST /auth/logout-all spends that session's own `account_logout_all` budget
+    instead, so neither a flood from the account nor another (stolen) session can block
+    signing out everywhere. The matched route is compared, never the raw path. When the
+    limiter cannot answer within _ACCOUNT_CHECK_BOUND_S, this process enforces its share."""
+    from src.api.middleware.rate_limit import rate_limit
+    route = request.scope.get("route")
+    if family and request.method == "POST" \
+            and getattr(route, "path_format", None) == "/auth/logout-all":
+        zone, identifier = "account_logout_all", f"fam:{family}"
+    else:
+        zone, identifier = "account", str(user_id)
+    await rate_limit(request, zone=zone, identifier=identifier, bound=_ACCOUNT_CHECK_BOUND_S)
+
+
+async def remember_revoked(payload: dict, *, family: bool = False) -> None:
+    """The database refused a token whose Redis revocation marker was missing (evicted).
+    Restore the marker, so its next replays are refused before the account budget and the
+    database. Best effort: a failure is logged and the refusal stands."""
+    import redis.exceptions as _redis_exceptions
+    try:
+        if family:
+            await TokenBlacklist.revoke_family(payload["fam"])
+            return
+        jti = payload.get("jti")
+        ttl = int(payload.get("exp", 0)) - int(time.time())
+        if isinstance(jti, str) and jti and ttl > 0:
+            await TokenBlacklist.add(jti, ttl)
+    except (_redis_exceptions.RedisError, TypeError, ValueError) as exc:
+        _logger.warning("could not restore a revocation marker: %s", type(exc).__name__)
+
+
 async def get_auth_context(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
-    db: Annotated[AsyncSession, Depends(get_db)],
-    request: Request = None,
+    db: Annotated[AsyncSession, Depends(get_db, scope="function")],
+    *,
+    request: Request,
 ) -> AuthContext:
     """FastAPI dependency: resolve + validate the caller into an AuthContext.
 
@@ -340,6 +520,8 @@ async def get_auth_context(
 
     # ── API key path ──────────────────────────────────────────────────────────
     if token.startswith("bl_"):
+        if len(token) > _API_KEY_MAX_LEN:  # no SQL for an obviously forged key
+            raise _CREDENTIALS_EXCEPTION
         # H7 (full-SaaS review): look up the user by exact hash via
         # the ix_users_api_key_hash index instead of scanning every
         # user in Python. The previous "iterate all users with a
@@ -371,6 +553,9 @@ async def get_auth_context(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="API access requires a Business or Agency plan.",
             )
+        # The owner's budget, shared with their sessions. shortcut: the key lookup above
+        # runs before it, so a flood of keys is limited only per IP (launch report K1).
+        await charge_account(request, user_match.id)
         _refuse_if_pending_deletion(user_match, request)
         await _refuse_if_legal_acceptance_required(db, user_match, request)
         return AuthContext(
@@ -410,12 +595,9 @@ async def get_auth_context(
     # invalid") and avoid forcing a re-login on a transient outage.
     import redis.exceptions as _redis_exceptions
 
-    from src.api.middleware.auth_hardening import revocation_unavailable_503
+    from src.api.middleware.auth_hardening import cutoff_revokes, revocation_unavailable_503
     try:
         if await TokenBlacklist.is_blacklisted(jti):
-            raise _CREDENTIALS_EXCEPTION
-
-        if await TokenBlacklist.is_revoked_by_user_logout_all(user_id, issued_at, payload):
             raise _CREDENTIALS_EXCEPTION
 
         # The session this token belongs to was logged out, or burned by a
@@ -425,11 +607,30 @@ async def get_auth_context(
     except _redis_exceptions.RedisError:
         raise revocation_unavailable_503()
 
+    # After the Redis revocation checks (a revoked token stays 401, an outage 503) and before
+    # the first SQL, so a flood from one account is refused without touching the database.
+    fam_claim = payload.get("fam")
+    await charge_account(request, user_id, fam_claim if isinstance(fam_claim, str) else None)
+
     result = await db.execute(
         select(User).where(User.id == user_id, User.is_active)
     )
     user = result.scalar_one_or_none()
     if user is None:
+        raise _CREDENTIALS_EXCEPTION
+    # A token with a version is revoked by generation: the clock cutoff only
+    # judges tokens minted before migration 183, so clock skew can never 401 a
+    # current session (Codex). Both read from the row just loaded.
+    if "cg" not in payload and cutoff_revokes(user.revoked_at, issued_at, payload):
+        await remember_revoked(payload)
+        raise _CREDENTIALS_EXCEPTION
+    # Revoked by version: a "sign out everywhere" since this token was granted.
+    try:
+        stale = token_generation(payload) != user.credential_generation
+    except ValueError:
+        raise _CREDENTIALS_EXCEPTION
+    if stale:
+        await remember_revoked(payload)
         raise _CREDENTIALS_EXCEPTION
 
     # Durable per-session revoke. The Redis family marker above is the fast path,
@@ -456,6 +657,7 @@ async def get_auth_context(
             )
         )).first()
         if row is None or row.revoked_at is not None:
+            await remember_revoked(payload, family=True)
             raise _CREDENTIALS_EXCEPTION
 
     _refuse_if_pending_deletion(user, request)

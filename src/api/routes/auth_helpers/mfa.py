@@ -3,14 +3,14 @@
 signatures stay in auth.py; these hold the moved bodies.
 """
 
-from datetime import UTC, datetime
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.auth import verify_password
+from src.api.auth import verify_password_async
 from src.api.middleware import MfaFailureGuard, audit_log, rate_limit
+from src.api.middleware.auth_hardening import revoke_in_transaction, under_user_lock
 from src.api.schemas import (
     MfaDisableRequest,
     MfaEnableRequest,
@@ -20,10 +20,25 @@ from src.api.schemas import (
 from src.db import User
 
 
+async def _lock_user(db: AsyncSession, user_id: str, authed: int) -> User:
+    """Lock the account row for an MFA change, as committed (populate_existing: the
+    request's User may already sit in the identity map), and refuse if a sign-out
+    everywhere has bumped the generation since this session was authenticated."""
+    user = (await db.execute(
+        select(User).where(User.id == user_id).with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalar_one()
+    if user.credential_generation != authed:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Session revoked. Please sign in again.")
+    return user
+
+
 async def mfa_setup_secret(
     request: Request,
     current_user: User,
     db: AsyncSession,
+    authed: int,
 ) -> MfaSetupResponse:
     await rate_limit(request, zone="auth")
     from src.utils.crypto import encrypt_field
@@ -32,9 +47,7 @@ async def mfa_setup_secret(
     # FOR UPDATE: serialize concurrent setup/enable/disable for this user so a
     # race can't leave mfa_enabled=true with a mismatched secret or duplicate
     # backup-code sets (Codex H2-P2 review).
-    user = (
-        await db.execute(select(User).where(User.id == current_user.id).with_for_update())
-    ).scalar_one()
+    user = await _lock_user(db, current_user.id, authed)
     if user.mfa_enabled:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -56,19 +69,16 @@ async def mfa_enable_for_user(
     current_user: User,
     db: AsyncSession,
 ) -> MfaEnableResponse:
+    authed = current_user.credential_generation  # before any await (see _lock_user)
     await rate_limit(request, zone="auth")
     # Per-user throttle (not just per-IP): caps TOTP guessing across rotating IPs.
     await rate_limit(request, zone="auth", identifier=f"mfa-user:{current_user.id}")
-    import redis.exceptions as _redis_exceptions
 
-    from src.api.middleware.auth_hardening import TokenBlacklist, revocation_unavailable_503
-    from src.db.models import MfaBackupCode
+    from src.db.models import MfaBackupCode, MfaBreakGlassCode
     from src.utils.crypto import decrypt_field
     from src.utils.mfa import generate_backup_codes, verify_totp_counter
 
-    user = (
-        await db.execute(select(User).where(User.id == current_user.id).with_for_update())
-    ).scalar_one()
+    user = await _lock_user(db, current_user.id, authed)
     if user.mfa_enabled:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="MFA is already enabled.")
     if not user.mfa_secret_encrypted:
@@ -99,22 +109,23 @@ async def mfa_enable_for_user(
     for h in hashes:
         db.add(MfaBackupCode(user_id=current_user.id, code_hash=h))
     user.mfa_enabled = True
-    user.mfa_enrolled_at = datetime.now(UTC)
+    # Database clock, read now (after the user lock), not the transaction start:
+    # break-glass codes are accepted only if created at or after this instant, and
+    # their created_at comes from the same clock (Codex).
+    user.mfa_enrolled_at = func.clock_timestamp()
+    # Codes issued for an earlier enrollment never carry over, whatever clock
+    # stamped them (an older build left them unrevoked on disable) (Codex).
+    await db.execute(
+        update(MfaBreakGlassCode)
+        .where(MfaBreakGlassCode.user_id == current_user.id,
+               MfaBreakGlassCode.used_at.is_(None),
+               MfaBreakGlassCode.revoked_at.is_(None))
+        .values(revoked_at=func.clock_timestamp())
+    )
 
-    # Revoke ALL sessions so pre-MFA tokens can't survive enrollment. This row is
-    # FOR UPDATE-locked on THIS request's connection, so we must NOT call
-    # revoke_all_for_user here — its separate NullPool connection would block on
-    # our held lock and deadlock the request (Codex HIGH). Instead stamp
-    # revoked_at IN this transaction (same connection, no contention) and update
-    # the Redis cache BEFORE commit: a cache failure 503s and rolls back, leaving
-    # MFA NOT enabled (fail-safe, mirrors the prior revoke-before-commit intent).
-    now = datetime.now(UTC)
-    user.revoked_at = now
-    user.api_key_hash = None
-    try:
-        await TokenBlacklist.update_revoke_cache(current_user.id, now)
-    except _redis_exceptions.RedisError:
-        raise revocation_unavailable_503()
+    # Revoke ALL sessions and the API key so pre-MFA credentials can't survive
+    # enrollment, in THIS transaction (the row is locked on our connection).
+    await revoke_in_transaction(db, user.id, expected_generation=authed)
     await db.commit()
     audit_log(request, "mfa_enabled", current_user.id)
     return MfaEnableResponse(backup_codes=plaintext_codes)
@@ -126,28 +137,25 @@ async def mfa_disable_for_user(
     current_user: User,
     db: AsyncSession,
 ) -> None:
+    authed = current_user.credential_generation  # before any await (see _lock_user)
     await rate_limit(request, zone="auth")
     # Per-user throttle (not just per-IP): caps 2nd-factor guessing across IPs
     # even after the password check passes.
     await rate_limit(request, zone="auth", identifier=f"mfa-user:{current_user.id}")
-    import redis.exceptions as _redis_exceptions
 
-    from src.api.middleware.auth_hardening import TokenBlacklist, revocation_unavailable_503
-    from src.db.models import MfaBackupCode
+    from src.db.models import MfaBackupCode, MfaBreakGlassCode
     from src.utils.crypto import decrypt_field
     from src.utils.mfa import verify_backup_code_hash, verify_totp_counter
 
-    user = (
-        await db.execute(select(User).where(User.id == current_user.id).with_for_update())
-    ).scalar_one()
+    user = await _lock_user(db, current_user.id, authed)
     if not user.mfa_enabled:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not enabled.")
-    if not verify_password(body.password, user.password_hash):
+    if not await verify_password_async(body.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password is incorrect.")
 
     # The same per-account second-factor lockout as the MFA login (A-3), or this
     # endpoint would be a second place to guess TOTP codes against the account.
-    await MfaFailureGuard.ensure_not_locked(user.id)
+    await under_user_lock(MfaFailureGuard.ensure_not_locked(user.id))
 
     # Second factor: TOTP, else an unused backup code. The TOTP must be REPLAY-
     # FRESH (counter strictly newer than the last consumed) — disabling MFA is a
@@ -172,9 +180,9 @@ async def mfa_disable_for_user(
         )).scalars().all()
         ok = any(verify_backup_code_hash(body.code, c.code_hash) for c in unused)
     if not ok:
-        await MfaFailureGuard.record_failure(user.id)
+        await under_user_lock(MfaFailureGuard.record_failure(user.id))
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid MFA code.")
-    await MfaFailureGuard.clear(user.id)
+    await under_user_lock(MfaFailureGuard.clear(user.id))
 
     user.mfa_enabled = False
     user.mfa_secret_encrypted = None
@@ -183,21 +191,16 @@ async def mfa_disable_for_user(
     # be re-seeded by /mfa/enable anyway, but don't leave stale state).
     user.mfa_last_totp_counter = None
     await db.execute(delete(MfaBackupCode).where(MfaBackupCode.user_id == current_user.id))
-    # In-session revoke (this users row is FOR UPDATE-locked on our connection —
-    # calling revoke_all_for_user would deadlock on a second NullPool connection;
-    # Codex HIGH). Stamp revoked_at in this txn + update the cache before commit,
-    # 503-and-rollback on cache failure (MFA stays enabled — fail-safe). Also
-    # clear the API key: revoke_all stamps revoked_at which the JWT path checks,
-    # but the API-key path never consults revoked_at, so a disable that did not
-    # clear it would leave one live credential behind (Codex). Mirrors mfa_enable
-    # + logout-all + change/reset-password: a sensitive MFA state change kills
-    # every credential; the user re-issues via POST /api-key.
-    now = datetime.now(UTC)
-    user.revoked_at = now
-    user.api_key_hash = None
-    try:
-        await TokenBlacklist.update_revoke_cache(current_user.id, now)
-    except _redis_exceptions.RedisError:
-        raise revocation_unavailable_503()
+    # Operator recovery codes belong to the enrollment being torn down (Codex).
+    await db.execute(
+        update(MfaBreakGlassCode)
+        .where(MfaBreakGlassCode.user_id == current_user.id,
+               MfaBreakGlassCode.used_at.is_(None), MfaBreakGlassCode.revoked_at.is_(None))
+        .values(revoked_at=func.clock_timestamp())
+    )
+    # A sensitive MFA state change kills every credential, the API key included
+    # (its auth path never consults revoked_at), in THIS transaction; the user
+    # re-issues a key via POST /api-key.
+    await revoke_in_transaction(db, user.id, expected_generation=authed)
     await db.commit()
     audit_log(request, "mfa_disabled", current_user.id)

@@ -26,7 +26,7 @@ import unicodedata
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, Request
-from sqlalchemy import or_, select, text, update
+from sqlalchemy import and_, or_, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,21 +57,38 @@ async def bind_tenant(db: AsyncSession, user_id: str) -> None:
 
 
 async def start_session(
-    db: AsyncSession, request: Request, user_id: str, *, amr: list[str]
+    db: AsyncSession, request: Request, user_id: str, *, amr: list[str], cg: int
 ) -> tuple[str, str]:
     """Record a new session family, commit it, then mint its token pair.
 
     Committed BEFORE tokens exist: if the row cannot be written the login fails
     instead of handing out a session that could never be listed or signed out.
+
+    ``cg`` is the credential_generation the caller VALIDATED (read with the
+    password hash it verified, or the one its challenge carried), never a fresh
+    read here: a revocation committed after that validation must leave this
+    session dead, not let it inherit the new generation.
     """
+    fam = await stage_session(db, request, user_id, cg)
+    await db.commit()
+    return create_token_pair(user_id, amr=amr, fam=fam, cg=cg)
+
+
+async def stage_session(db: AsyncSession, request: Request, user_id: str, cg: int) -> str:
+    """Add the session row to the caller's transaction (no commit) and return its
+    family id. For a login that spends something (an MFA code, a recovery code, a
+    challenge): the row commits together with what it spent, so a failure can never
+    leave the factor spent and no session (Codex). Mint the tokens BEFORE the commit
+    with create_token_pair(user_id, amr=..., fam=fam, cg=cg), so nothing fallible
+    follows it."""
     fam = secrets.token_hex(16)
     await bind_tenant(db, user_id)
-    db.add(UserSession(id=fam, user_id=str(user_id), user_agent=client_user_agent(request)))
-    await db.commit()
-    return create_token_pair(user_id, amr=amr, fam=fam)
+    db.add(UserSession(id=fam, user_id=str(user_id), user_agent=client_user_agent(request),
+                       credential_generation=cg))
+    return fam
 
 
-async def check_session_on_refresh(db: AsyncSession, user_id: str, fam: str) -> None:
+async def check_session_on_refresh(db: AsyncSession, user_id: str, fam: str, cg: int) -> None:
     """Enforce the DB-side revoke + absolute lifetime for `fam`, adopting a family
     that has no row yet, and stamp last_seen_at. Raises 401 to end the session."""
     from src.api.middleware.auth_hardening import TokenBlacklist
@@ -86,7 +103,7 @@ async def check_session_on_refresh(db: AsyncSession, user_id: str, fam: str) -> 
     if row is None:
         # Two racing refreshes of one legacy family both get here; one row wins.
         await db.execute(
-            pg_insert(UserSession).values(id=fam, user_id=str(user_id))
+            pg_insert(UserSession).values(id=fam, user_id=str(user_id), credential_generation=cg)
             .on_conflict_do_nothing(index_elements=[UserSession.id])
         )
         await db.commit()
@@ -100,11 +117,15 @@ async def check_session_on_refresh(db: AsyncSession, user_id: str, fam: str) -> 
         await TokenBlacklist.revoke_family(fam)
         raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
     row.last_seen_at = now
+    if row.credential_generation is None:
+        # a family recorded before migration 184 learns its generation here, so
+        # "Your devices" stops judging it by clock (Codex)
+        row.credential_generation = cg
     await db.commit()
 
 
 async def list_sessions(
-    db: AsyncSession, user_id: str, user_revoked_at: datetime | None
+    db: AsyncSession, user_id: str, user_revoked_at: datetime | None, generation: int
 ) -> list[UserSession]:
     """Sessions that can still be used. Besides per-session revokes, every
     "sign out everywhere" path (logout-all, password change/reset, MFA changes,
@@ -122,8 +143,16 @@ async def list_sessions(
         )
         .order_by(UserSession.last_seen_at.desc())
     )
-    if user_revoked_at is not None:
-        stmt = stmt.where(UserSession.last_seen_at > user_revoked_at)
+    # A family that records its generation is alive iff it matches the user's
+    # (no clocks: a recovery session is never hidden by a cutoff stamped by a
+    # clock running ahead, Codex). An older family falls back to the cutoff.
+    legacy_alive = (
+        UserSession.last_seen_at > user_revoked_at if user_revoked_at is not None else true()
+    )
+    stmt = stmt.where(or_(
+        UserSession.credential_generation == generation,
+        and_(UserSession.credential_generation.is_(None), legacy_alive),
+    ))
     return list((await db.execute(stmt)).scalars())
 
 

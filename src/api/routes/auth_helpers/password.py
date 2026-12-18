@@ -9,7 +9,7 @@ from fastapi import BackgroundTasks, HTTPException, Request, status
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.auth import hash_password, verify_password
+from src.api.auth import hash_password_async, verify_password_async
 from src.api.middleware import audit_log, once_per, rate_limit
 from src.api.schemas import ForgotPasswordRequest, PasswordChange, ResetPasswordRequest
 from src.config import settings
@@ -26,81 +26,97 @@ from .tokens import _decode_reset_token, _mint_reset_token
 _RESET_EMAIL_MIN_INTERVAL = 300
 
 
+async def _commit_new_password(
+    db: AsyncSession, user: User, new_hash: str, *, expected_generation: int
+) -> bool:
+    """Write the new password, sign out every session and clear the API key, in ONE
+    commit, only if the account's credential generation is still the one the caller
+    validated against. Returns False (nothing written) when it moved.
+
+    Every password change, reset and other revocation bumps the generation, so an
+    unchanged one means the current hash and history the caller checked are still
+    current: a concurrent change, reset or sign-out-everywhere can't be overwritten
+    (Codex). The UPDATE's WHERE is re-evaluated after any row lock it waited on,
+    so no bcrypt ever runs under the lock."""
+    from sqlalchemy import update
+
+    from src.api.middleware.auth_hardening import revoke_in_transaction
+    from src.db.models import PasswordHistory
+
+    user_id, old_hash = user.id, user.password_hash  # a rollback expires `user`
+    if await revoke_in_transaction(db, user_id, expected_generation=expected_generation) is None:
+        await db.rollback()
+        return False
+    await db.execute(
+        update(User).where(User.id == user_id).values(password_hash=new_hash)
+        .execution_options(synchronize_session=False)
+    )
+    db.add(PasswordHistory(user_id=user_id, password_hash=old_hash))
+    await db.commit()
+    return True
+
+
+async def _check_reuse(user: User, new_password: str, db: AsyncSession) -> None:
+    """Reject the current password and any of the last 5 (bcrypt off the loop)."""
+    from src.db.models import PasswordHistory
+
+    if await verify_password_async(new_password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="New password cannot be the same as your current password.",
+        )
+    history = (await db.execute(
+        select(PasswordHistory.password_hash)
+        .where(PasswordHistory.user_id == user.id)
+        .order_by(PasswordHistory.created_at.desc())
+        .limit(5)
+    )).scalars().all()
+    for old in history:
+        if await verify_password_async(new_password, old):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="New password cannot be one of your last 5 passwords.",
+            )
+
+
 async def change_user_password(
     body: PasswordChange,
     request: Request,
     current_user: User,
     db: AsyncSession,
 ) -> None:
+    # The generation this session was authenticated at (get_auth_context checked
+    # the token against it). Taken before any await: the fresh read below must not
+    # adopt a generation a concurrent revocation committed since (Codex).
+    authed = current_user.credential_generation
     await rate_limit(request, zone="auth")
 
-    result = await db.execute(select(User).where(User.id == current_user.id))
-    user = result.scalar_one()
+    user = (await db.execute(
+        select(User).where(User.id == current_user.id)
+        .execution_options(populate_existing=True)
+    )).scalar_one()
+    snapshot = user.credential_generation
+    if snapshot != authed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Your account changed while this request ran. Sign in and try again.",
+        )
 
-    if not verify_password(body.current_password, user.password_hash):
+    if not await verify_password_async(body.current_password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current password is incorrect.",
         )
+    await _check_reuse(user, body.new_password, db)
+    new_hash = await hash_password_async(body.new_password)
 
-    # Check password history — reject reuse of last 5 passwords
-    from src.db.models import PasswordHistory
-    history_result = await db.execute(
-        select(PasswordHistory)
-        .where(PasswordHistory.user_id == current_user.id)
-        .order_by(PasswordHistory.created_at.desc())
-        .limit(5)
-    )
-    recent_hashes = history_result.scalars().all()
-
-    # Also check against the current password
-    if verify_password(body.new_password, user.password_hash):
+    # A2: a password change evicts every session, refresh token and the API key,
+    # atomically with the new hash (see _commit_new_password).
+    if not await _commit_new_password(db, user, new_hash, expected_generation=snapshot):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="New password cannot be the same as your current password.",
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Your account changed while this request ran. Sign in and try again.",
         )
-
-    for entry in recent_hashes:
-        if verify_password(body.new_password, entry.password_hash):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="New password cannot be one of your last 5 passwords.",
-            )
-
-    # A2: a password change MUST evict every existing session and refresh
-    # token. Without this, an attacker who already holds a token (or the
-    # victim's refresh token) rides straight through the password change —
-    # the single most common "I think I've been hacked" reaction would not
-    # actually lock them out, and refresh-token rotation (A1) alone lets a
-    # held token self-renew. revoke_all_for_user stamps users.revoked_at so
-    # every token issued before now is rejected.
-    #
-    # Revoke BEFORE committing the new password so the two outcomes are
-    # fail-safe (Codex review): if revocation fails we 503 with the password
-    # UNCHANGED (nothing happened — safe); if revocation succeeds but the
-    # password commit later fails, the account is merely logged out and the
-    # old password still works (safe). The dangerous ordering is the reverse
-    # — password changed but sessions left alive — so we never do that.
-    # Revocation is a security boundary: on Redis failure, 503 so the client
-    # retries rather than believing the change secured the account.
-    import redis.exceptions as _redis_exceptions
-
-    from src.api.middleware.auth_hardening import TokenBlacklist, revocation_unavailable_503
-    try:
-        await TokenBlacklist.revoke_all_for_user(current_user.id)
-    except _redis_exceptions.RedisError:
-        raise revocation_unavailable_503()
-
-    # Save current password to history, set the new hash, and ALSO revoke the
-    # API key. revoke_all_for_user only invalidates JWTs; the API-key auth path
-    # has no issued-at to compare against revoked_at, so a stolen/attacker-
-    # created key would survive a password change otherwise — defeating the
-    # "secure my account" intent. Clearing api_key_hash matches /logout-all;
-    # the user re-issues via POST /api-key. (Codex convergence review.)
-    db.add(PasswordHistory(user_id=current_user.id, password_hash=user.password_hash))
-    user.password_hash = hash_password(body.new_password)
-    user.api_key_hash = None
-    await db.commit()
     audit_log(request, "password_changed", current_user.id)
 
 
@@ -152,7 +168,7 @@ async def forgot_user_password(
     may_send = user is not None and fresh
 
     if may_send:
-        token = _mint_reset_token(user.id)
+        token = _mint_reset_token(user.id, user.credential_generation)
         # Token in the URL FRAGMENT (#), not the query (?): a fragment is never
         # sent to a server (RFC 3986 §3.5), so this bearer reset token can't leak
         # via access logs or the Referer header. The FE reads it from
@@ -210,10 +226,7 @@ async def reset_user_password(
             detail="Invalid or expired reset link",
         )
 
-    import redis.exceptions as _redis_exceptions
-
-    from src.api.middleware.auth_hardening import TokenBlacklist, revocation_unavailable_503
-    from src.db.models import PasswordHistory
+    from src.api.middleware.auth_hardening import cutoff_revokes
 
     # Look up the subject and enforce the password-reuse policy BEFORE we burn
     # the single-use token or revoke sessions. Doing the validation first means
@@ -229,6 +242,7 @@ async def reset_user_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid or expired reset link",
         )
+    snapshot = user.credential_generation
 
     # RLS context: this route authenticates via the reset token (no
     # get_rls_db dependency), so set app.current_user_id manually now that the
@@ -243,70 +257,40 @@ async def reset_user_password(
         {"uid": str(user.id)},
     )
 
-    # Reuse policy (mirrors change_password): a reset link must NOT be a way
-    # around the repository's password-reuse rules (Codex final review). Reject
-    # the current password and any of the last 5.
-    if verify_password(body.new_password, user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="New password cannot be the same as your current password.",
-        )
-    history_result = await db.execute(
-        select(PasswordHistory)
-        .where(PasswordHistory.user_id == user.id)
-        .order_by(PasswordHistory.created_at.desc())
-        .limit(5)
+    # The link is judged BEFORE any password is compared, so a dead link answers
+    # nothing about the account's passwords (Codex). A link with a version is dead
+    # once any revocation has bumped the generation since it was issued; the
+    # commit below bumps it too, so it is single-use by construction. A link from
+    # before migration 183 counts as generation 0 (plus the clock cutoff), so the
+    # same compare-and-swap makes it single-use too; no Redis claim that a failed
+    # commit could strand (Codex).
+    from src.api.auth import token_generation
+
+    try:
+        link_cg = token_generation(payload) if "cg" in payload else None
+    except ValueError:
+        link_cg = -1
+    invalid = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset link"
     )
-    for entry in history_result.scalars().all():
-        if verify_password(body.new_password, entry.password_hash):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="New password cannot be one of your last 5 passwords.",
-            )
+    if link_cg is not None:
+        if link_cg != snapshot:
+            raise invalid
+    # A legacy link counts as generation 0, like a legacy token: any revocation
+    # since migration 183 kills it by version, whatever the clocks say (Codex).
+    elif snapshot != 0 or cutoff_revokes(user.revoked_at, issued_at):
+        raise invalid
 
-    # Token validity + single-use, both fail-closed on Redis error:
-    #   1. (Codex convergence) reject any reset token issued at/before the
-    #      user's last revoke timestamp. A completed reset calls
-    #      revoke_all_for_user (stamping users.revoked_at = now), so ANY OTHER
-    #      reset link outstanding at that moment is invalidated — without this,
-    #      a second 30-min link could change the password again after a
-    #      legitimate reset (or after a logout-all). consume_once only burns the
-    #      ONE redeemed jti; this closes the others.
-    #   2. atomically claim THIS jti — False => already redeemed or racing a
-    #      concurrent redemption.
-    try:
-        if await TokenBlacklist.is_revoked_by_user_logout_all(user_id, issued_at):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid or expired reset link",
-            )
-        if not await TokenBlacklist.consume_once(jti, ttl):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Reset link already used",
-            )
-    except _redis_exceptions.RedisError:
-        raise revocation_unavailable_503()
+    # Reuse policy (mirrors change_password): a reset link must NOT be a way
+    # around the password-reuse rules. A rejection does NOT consume the link.
+    await _check_reuse(user, body.new_password, db)
+    new_hash = await hash_password_async(body.new_password)
 
-    # A3 + A2 fail-safe ordering (mirrors change_password): revoke ALL sessions
-    # BEFORE committing the new password. A reset is the canonical "I've been
-    # compromised" action — it MUST evict every live token. If revoke fails we
-    # 503 with the password UNCHANGED (safe); if revoke succeeds but the commit
-    # later fails, the account is merely logged out and the old password still
-    # works (safe). The dangerous reverse never happens.
-    try:
-        await TokenBlacklist.revoke_all_for_user(user.id)
-    except _redis_exceptions.RedisError:
-        raise revocation_unavailable_503()
-
-    # Also revoke the API key — a password reset is the canonical compromise-
-    # recovery action and MUST evict every credential, not just JWTs (the
-    # API-key path never checks revoked_at). Matches /logout-all + change-
-    # password; re-issue via POST /api-key. (Codex convergence review.)
-    db.add(PasswordHistory(user_id=user.id, password_hash=user.password_hash))
-    user.password_hash = hash_password(body.new_password)
-    user.api_key_hash = None
-    await db.commit()
+    # A reset is the canonical "I've been compromised" action: new password,
+    # every session signed out and the API key cleared, in one commit, only if no
+    # revocation (another reset, a logout-all) landed since the link was checked.
+    if not await _commit_new_password(db, user, new_hash, expected_generation=snapshot):
+        raise invalid
     audit_log(request, "password_reset", user.id)
 
     return {"message": "Your password has been reset. Please log in with your new password."}

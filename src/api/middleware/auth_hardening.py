@@ -1,7 +1,11 @@
 """Auth hardening: token blacklist + brute-force protection (Redis-backed)."""
 
+import asyncio
 import logging
+import secrets
 import time
+import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import redis.asyncio as aioredis
@@ -11,6 +15,7 @@ from fastapi import HTTPException, status
 from src.config import settings
 from src.utils.crypto import blind_index
 from src.utils.logger import email_fingerprint
+from src.utils.redis_breaker import request_client
 
 _logger = logging.getLogger("security.auth_hardening")
 
@@ -18,26 +23,12 @@ _logger = logging.getLogger("security.auth_hardening")
 # ─── Sub-second revocation (cutoff and token issue time in epoch milliseconds) ─
 # JWT `iat` is whole seconds, so comparing it with the revoke cutoff rejected a
 # login made in the same second as a logout-all. Session tokens also carry
-# `iat_ms`; the cutoff is kept at millisecond precision. The Redis cache value
-# is "ms:<epoch ms>": an older container cannot parse it and falls back to the
-# DB (correct, just slower), and this code ignores the legacy whole-second
-# format for the same reason, so a truncated cutoff is never trusted.
+# `iat_ms`; the cutoff is kept at millisecond precision.
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _epoch_ms(dt: datetime) -> int:
     return (dt - _EPOCH) // timedelta(milliseconds=1)
-
-
-def _revoke_cache_value(dt: datetime) -> str:
-    return f"ms:{_epoch_ms(dt)}"
-
-
-def _parse_revoke_cache_value(val) -> int:
-    text = val.decode() if isinstance(val, bytes) else str(val)
-    if not text.startswith("ms:"):
-        return 0  # legacy whole-second value: not trusted, read the DB
-    return int(text[3:])
 
 
 def token_issued_ms(payload: dict) -> int:
@@ -55,36 +46,13 @@ def token_issued_ms(payload: dict) -> int:
     return iat_ms
 
 
-# Only ever RAISE the cached cutoff. Two revokes (or a DB backfill finishing after
-# a newer revoke) writing out of order must not leave an older cutoff in Redis,
-# which reads would then trust over the durable DB value (Codex). Atomic in Redis.
-_RAISE_REVOKE_LUA = """
-local cur = redis.call('GET', KEYS[1])
-local new = tonumber(ARGV[1])
-if cur then
-  local have
-  if string.sub(cur, 1, 3) == 'ms:' then have = tonumber(string.sub(cur, 4))
-  else have = (tonumber(cur) or 0) * 1000 + 999 end  -- legacy seconds: its upper bound
-  if have and have >= new then
-    if string.sub(cur, 1, 3) ~= 'ms:' then redis.call('SETEX', KEYS[1], ARGV[2], 'ms:' .. have) end
-    return 0
-  end
-end
-redis.call('SETEX', KEYS[1], ARGV[2], 'ms:' .. ARGV[1])
-return 1
-"""
-
-
-async def _raise_revoke_cache(r, key: str, cutoff_ms: int, ttl: int) -> None:
-    await r.eval(_RAISE_REVOKE_LUA, 1, key, cutoff_ms, ttl)
-
 _redis_client: aioredis.Redis | None = None
 
 
 def _get_redis() -> aioredis.Redis:
     global _redis_client
     if _redis_client is None:
-        _redis_client = aioredis.from_url(settings.REDIS_URL, **settings.redis_kwargs())
+        _redis_client = request_client(settings.REDIS_URL, **settings.redis_request_kwargs())
     return _redis_client
 
 
@@ -97,13 +65,77 @@ def revocation_unavailable_503() -> HTTPException:
     Centralised so every TokenBlacklist call site that catches
     ``redis.exceptions.RedisError`` surfaces an identical, parsable
     response — the frontend can match on this status + Retry-After
-    header to render a banner instead of a hard logout.
+    header to render a banner instead of a hard logout. Called inside the
+    caller's ``except``: the reference id is logged with that Redis error.
     """
-    return HTTPException(
+    from src.api.errors import RefHTTPException
+
+    ref = uuid.uuid4().hex[:12]
+    _logger.warning("auth revocation store unavailable ref=%s", ref, exc_info=True)
+    return RefHTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Authentication service temporarily unavailable. Please try again shortly.",
+        ref=ref,
         headers={"Retry-After": "30"},
     )
+
+
+# Redis calls made while the request holds a users row lock get this deadline: a
+# stalled Redis must not hold the row, and with it every logout-all, password
+# change and recovery queued behind it for that account (Codex).
+LOCKED_REDIS_DEADLINE_S = 2
+
+
+async def under_user_lock(awaitable):
+    """Await a Redis call made under a users row lock, bounded by the deadline. A
+    timeout answers the retryable 503; the request's transaction is rolled back by
+    its session, so nothing staged (a spent second factor) commits."""
+    try:
+        async with asyncio.timeout(LOCKED_REDIS_DEADLINE_S):
+            return await awaitable
+    except TimeoutError:
+        raise revocation_unavailable_503() from None
+
+
+async def revoke_in_transaction(db, user_id: str, *, expected_generation: int | None = None):
+    """Sign out every session of `user_id` and clear its API key IN THE CALLER'S
+    transaction: one UPDATE moves the cutoff forward (never back), bumps the
+    credential generation and clears api_key_hash, so no commit can leave one
+    without the others (Codex). With `expected_generation`, it writes only if the
+    generation is still that one and returns None otherwise (nothing written).
+    The caller commits.
+
+    Takes the users row lock first (FOR NO KEY UPDATE, the lock every other
+    lifecycle path takes) and samples the cutoff after it, so a token minted while
+    this waited still falls at or before the cutoff (Codex). Nothing is published
+    to Redis: the cutoff is read from the committed row (cutoff_revokes),
+    so a failed commit can never leave a cutoff that did not happen."""
+    from sqlalchemy import func, select, update
+
+    from src.db.models import User
+
+    await db.execute(
+        select(User.id).where(User.id == user_id).with_for_update(key_share=True)
+    )
+    now = datetime.now(UTC)
+    where = [User.id == user_id]
+    if expected_generation is not None:
+        where.append(User.credential_generation == expected_generation)
+    return (await db.execute(
+        update(User).where(*where).values(
+            revoked_at=func.greatest(func.coalesce(User.revoked_at, now), now),
+            credential_generation=User.credential_generation + 1,
+            api_key_hash=None,  # API-key auth never consults revoked_at
+        ).returning(User.revoked_at).execution_options(synchronize_session=False)
+    )).scalar_one_or_none()
+
+
+_RELEASE_CLAIM_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
 
 
 class TokenBlacklist:
@@ -114,7 +146,6 @@ class TokenBlacklist:
     """
 
     _KEY_PREFIX = "bl:jti:"
-    _USER_REVOKE_PREFIX = "bl:user_revoke:"
 
     @staticmethod
     async def add(jti: str, expires_in_seconds: int) -> None:
@@ -128,42 +159,65 @@ class TokenBlacklist:
         await r.setex(key, expires_in_seconds, "1")
 
     @staticmethod
-    async def consume_once(jti: str, expires_in_seconds: int) -> bool:
+    async def consume_once(jti: str, expires_in_seconds: int) -> str | None:
         """Atomically claim a jti exactly once (single-use token rotation).
 
-        Uses Redis ``SET key 1 NX EX ttl``: returns True if THIS call set
-        the key (the token had not been used or blacklisted yet), False if
-        the key already existed — a replay, OR a second refresh racing the
-        same token concurrently. This closes the check-then-add TOCTOU that
+        Uses Redis ``SET key c:<epoch>:<nonce> NX EX ttl``: returns this
+        call's claim if THIS call set the key (the token had not been used or
+        blacklisted yet), None if the key already existed — a replay, OR a
+        second refresh racing the same token concurrently. This closes the check-then-add TOCTOU that
         a separate ``is_blacklisted()`` + ``add()`` leaves open (both racers
         pass the check before either writes). Shares the jti key space with
         ``add``/``is_blacklisted`` so a consumed refresh jti is also seen as
         blacklisted. Raises on Redis error so the caller fails CLOSED (503):
         we must not mint a rotated token when we cannot prove the old one
         was not already consumed.
+
+        Returns this call's claim (truthy), which ``release_claim`` takes to undo
+        exactly this claim, or None when the jti was already taken.
         """
         r = _get_redis()
         key = f"{TokenBlacklist._KEY_PREFIX}{jti}"
         # redis-py returns True when the key was set, None when NX failed. The
         # value records WHEN it was consumed, so a later replay can tell a race
         # (recent) from reuse (old) without trusting the replayer (A-5).
-        result = await r.set(key, f"c:{int(time.time())}", nx=True, ex=expires_in_seconds)
-        return result is not None
+        # The nonce makes the claim this request's own, for release_claim.
+        claim = f"c:{int(time.time())}:{secrets.token_hex(8)}"
+        result = await r.set(key, claim, nx=True, ex=expires_in_seconds)
+        return claim if result is not None else None
 
     @staticmethod
-    async def consumed_at(jti: str) -> int | None:
-        """When this jti was consumed, or None if unknown.
+    async def release_claim(jti: str, claim: str) -> bool:
+        """Undo `claim` on `jti` if it is still the stored value: a rotation that
+        failed before minting anything, so the client's retry is not refused as a
+        replay. A logout's marker, or another request's claim, is left alone."""
+        r = _get_redis()
+        return bool(await r.eval(
+            _RELEASE_CLAIM_LUA, 1, f"{TokenBlacklist._KEY_PREFIX}{jti}", claim
+        ))
 
-        Unknown covers a jti blacklisted by logout ("1") and one consumed before
-        timestamps were recorded; neither may be read as proof of reuse.
+    @staticmethod
+    async def claim_snapshot(jti: str) -> tuple[bool, int | None]:
+        """(whether the jti is taken at all, when it was consumed) from ONE read,
+        so a claim released and retaken between two reads cannot be misjudged.
+
+        The time is None for a jti blacklisted by logout ("1") and one consumed
+        before timestamps were recorded; neither may be read as proof of reuse.
         """
         r = _get_redis()
         raw = await r.get(f"{TokenBlacklist._KEY_PREFIX}{jti}")
         if isinstance(raw, bytes):
             raw = raw.decode()
-        if isinstance(raw, str) and raw.startswith("c:") and raw[2:].isdigit():
-            return int(raw[2:])
-        return None
+        if isinstance(raw, str) and raw.startswith("c:"):
+            stamp = raw[2:].split(":", 1)[0]  # "c:<epoch>" or "c:<epoch>:<nonce>"
+            if stamp.isdigit():
+                return True, int(stamp)
+        return raw is not None, None
+
+    @staticmethod
+    async def consumed_at(jti: str) -> int | None:
+        """When this jti was consumed, or None if unknown (see claim_snapshot)."""
+        return (await TokenBlacklist.claim_snapshot(jti))[1]
 
     # ─── Session families (A-1 / A-5) ─────────────────────────────────────────
     # Every login mints a family id carried through every rotation of its
@@ -250,287 +304,26 @@ class TokenBlacklist:
         key = f"{TokenBlacklist._KEY_PREFIX}{jti}"
         return await r.exists(key) == 1
 
-    # TTL on the positive Redis cache. Must NOT exceed the max JWT
-    # lifetime — if a stale positive entry survives longer than the
-    # JWT it could be used to keep an old revocation visible after
-    # the durable DB row has been changed (admin manually clearing
-    # users.revoked_at, etc.). 7 days matches the max refresh-token
-    # lifetime in src/api/auth.py.
-    _REVOKE_CACHE_TTL_SECONDS = 7 * 24 * 3600
 
-    @staticmethod
-    async def revoke_all_for_user(user_id: str) -> datetime:
-        """Store a revoke timestamp for the user, durably. Returns the exact UTC
-        instant it stamped.
+def cutoff_revokes(revoked_at: datetime | None, issued_at: int, payload: dict | None = None) -> bool:
+    """True if a credential issued at `issued_at` (or the payload's iat/iat_ms) falls at
+    or before the account's sign-out-everywhere cutoff `revoked_at`.
 
-        Returning the instant lets a caller that mints a session in the SAME
-        request (the break-glass redeem) wait until the wall clock ticks strictly
-        past it before issuing the new token: is_revoked_by_user_logout_all
-        compares ``issued_at <= revoke_time`` at whole-second precision and a
-        future iat is rejected by the JWT decoder, so the new session must land in
-        a LATER second to survive while every session up to this instant stays
-        revoked. The timestamp is captured here, at the write, so nothing minted
-        before the write can slip through a stale caller-side value.
+    Only credentials without a generation (`cg`) are judged this way: access and
+    refresh tokens issued before migration 183, and legacy password-reset links.
+    Download, export and email-change links without one are refused outright. Pass the COMMITTED users.revoked_at the caller already read
+    with its user row: there is no cache in front of it, so a cutoff written in a
+    transaction that failed never counts (Codex). Pure; no I/O.
 
-        Writes to BOTH the Postgres `users.revoked_at` column (durable
-        source of truth) AND a Redis cache key (hot read path). The DB
-        write is awaited first; if it succeeds and Redis fails, the
-        revocation still takes effect because get_user_revoke_time
-        always re-validates against the DB on Redis miss.
-
-        If the Redis SETEX raises, the previous cached value would
-        otherwise stay live until TTL — including a stale "0"
-        (never-revoked) sentinel if the user had been auth-checked
-        recently. To prevent that fail-open hole we issue a Redis DEL
-        for the key when SETEX fails, forcing the next reader to hit
-        the DB and observe the now-durable revocation. If even DEL
-        fails, the durable DB row is still authoritative once Redis
-        recovers (the next reader's GET will return the stale value
-        BUT we re-validate against DB because the negative-cache
-        sentinel is no longer trusted — see get_user_revoke_time).
-
-        Raises on Postgres error so /auth/logout-all returns 5xx and
-        the client retries instead of reporting a successful revocation
-        that did not persist.
-        """
-        from datetime import UTC, datetime
-
-        from sqlalchemy import func, select, update
-
-        from src.db.models import User
-        from src.db.session import async_engine
-
-        # 1) Durable write to users.revoked_at — must succeed. The revoke instant
-        # MUST come from the SAME clock that mints JWT `iat` (the API host's
-        # time.time()/datetime.now), because is_revoked compares
-        # `issued_at <= revoke_time`. Stamping it from the DB clock instead
-        # (clock_timestamp) would introduce a cross-clock skew where an
-        # API-ahead/DB-behind host leaves a just-issued token un-revoked (Codex).
-        # So we use datetime.now(UTC), captured INSIDE the connection block right
-        # before the UPDATE — after the pool wait — so the gap between capture and
-        # write is just the statement round-trip (Codex P1: minimal window). The
-        # residual sub-round-trip window matches the existing documented
-        # "same-second login may need a retry" caveat on is_revoked.
-        #
-        # ACCEPTED RESIDUAL (Codex P2): if this UPDATE blocks on a row lock held
-        # by a concurrent txn, the capture->write window grows by the lock wait.
-        # We deliberately do NOT add a SELECT ... FOR UPDATE before the capture:
-        # mfa_enable / mfa_disable call this function WHILE already holding a
-        # with_for_update() lock on the same users row, so a second FOR UPDATE
-        # here would risk a cross-transaction deadlock — worse than the narrow
-        # race it would close. The robust fix is a monotonic token-version /
-        # nonce revocation scheme (separate effort); timestamp precision is the
-        # known limit of the current mechanism.
-        async with async_engine.begin() as conn:
-            now = datetime.now(UTC)
-            # Publish the cutoff BEFORE the commit, so no request that starts
-            # after this point can read an older cached cutoff (Codex). If the
-            # commit then fails the cache over-revokes, which fails closed and the
-            # caller gets a 5xx to retry. Raise-only, so it never lowers a cutoff.
-            # A RedisError propagates and rolls the txn back: the caller answers
-            # 503 rather than commit a revoke the cache may not reflect (Codex).
-            existing = (await conn.execute(
-                select(User.revoked_at).where(User.id == user_id)
-            )).scalar_one_or_none()
-            await _raise_revoke_cache(
-                _get_redis(), f"{TokenBlacklist._USER_REVOKE_PREFIX}{user_id}",
-                _epoch_ms(max(now, existing) if existing else now),
-                TokenBlacklist._REVOKE_CACHE_TTL_SECONDS,
-            )
-            stored = (await conn.execute(
-                # GREATEST: a revoke stamped by a container whose clock runs behind must
-                # never move the cutoff backward and re-authorize tokens (Codex). The
-                # cache and the caller get the STORED cutoff, which may be later.
-                update(User).where(User.id == user_id).values(
-                    revoked_at=func.greatest(func.coalesce(User.revoked_at, now), now)
-                ).returning(User.revoked_at)
-            )).scalar_one_or_none()
-            if stored is not None:
-                now = stored
-
-        # 2) Best-effort Redis write. If it fails, invalidate the key
-        # so a stale "0" sentinel cannot mask the now-durable revocation.
-        key = f"{TokenBlacklist._USER_REVOKE_PREFIX}{user_id}"
-        try:
-            r = _get_redis()
-            await _raise_revoke_cache(r, key, _epoch_ms(now), TokenBlacklist._REVOKE_CACHE_TTL_SECONDS)
-        except redis_exceptions.RedisError as exc:
-            _logger.warning(
-                "revoke_all_for_user: Redis SETEX failed; attempting DEL to invalidate stale cache: %s",
-                exc,
-            )
-            try:
-                await _get_redis().delete(key)
-            except redis_exceptions.RedisError as del_exc:
-                # If both SETEX and DEL fail, the cache can retain a STALE
-                # POSITIVE revoke timestamp (an earlier revoke) that
-                # get_user_revoke_time trusts WITHOUT re-reading the DB —
-                # masking THIS revocation and letting tokens issued after the
-                # old timestamp survive. Fail CLOSED: re-raise so the caller
-                # 503s and retries. The DB write above is durable + idempotent,
-                # so a retry once Redis recovers makes the cache consistent.
-                # (Codex convergence review.)
-                _logger.error(
-                    "revoke_all_for_user: BOTH Redis SETEX and DEL failed; "
-                    "failing closed for user %s: %s",
-                    user_id, del_exc,
-                )
-                raise
-
-        return now
-
-    @staticmethod
-    async def update_revoke_cache(user_id: str, now: datetime) -> None:
-        """Write ONLY the Redis revoke cache for an IN-SESSION revoke.
-
-        For callers that already hold a `SELECT ... FOR UPDATE` lock on the users
-        row (mfa_enable / mfa_disable): they stamp `users.revoked_at` on their OWN
-        transaction/connection and commit it atomically with their change, then
-        call this for the cache. They must NOT call revoke_all_for_user — its
-        separate NullPool connection would block forever on the held row lock
-        (the request coroutine is suspended awaiting that very UPDATE → app-level
-        deadlock; Codex HIGH).
-
-        Call this BEFORE the caller commits and 503 on failure: a cache that
-        can't be written rolls the whole change back, leaving the account
-        unchanged (fail-closed).
-
-        ALWAYS raise on a SETEX failure (Codex). Unlike revoke_all_for_user — which
-        commits the new users.revoked_at to the DB FIRST and only then touches
-        Redis — this runs while the caller's new revoked_at is still UNCOMMITTED.
-        So we must NOT treat a DEL as a success path: a cleared cache lets a
-        concurrent token check fall through to the DB, read the OLD revoked_at,
-        and backfill that stale positive value; after the caller commits the newer
-        revoked_at the cache still serves the old one until TTL, letting tokens
-        issued after the old revoke survive (fail-open). The DEL here is only
-        best-effort cleanup; we re-raise regardless so the caller 503s and rolls
-        back (revoked_at reverts to the old value, consistent with whatever the
-        cache holds).
-        """
-        key = f"{TokenBlacklist._USER_REVOKE_PREFIX}{user_id}"
-        try:
-            r = _get_redis()
-            await _raise_revoke_cache(r, key, _epoch_ms(now), TokenBlacklist._REVOKE_CACHE_TTL_SECONDS)
-        except redis_exceptions.RedisError as exc:
-            _logger.error(
-                "update_revoke_cache: SETEX failed; failing closed (best-effort "
-                "DEL cleanup) for user %s: %s", user_id, exc,
-            )
-            try:
-                await _get_redis().delete(key)
-            except redis_exceptions.RedisError:
-                pass
-            raise
-
-    @staticmethod
-    async def get_user_revoke_time(user_id: str) -> int:
-        """Whole-second view of get_user_revoke_ms (0 if never revoked)."""
-        return await TokenBlacklist.get_user_revoke_ms(user_id) // 1000
-
-    @staticmethod
-    async def get_user_revoke_ms(user_id: str) -> int:
-        """Return the epoch timestamp at which all tokens for this user were revoked (0 if never).
-
-        Reads Redis first (microsecond hot path) and uses the cached
-        value when present. On Redis cache MISS we always consult the
-        DB authoritatively — we do NOT negative-cache the never-revoked
-        state because a stale "0" sentinel could mask a logout-all that
-        wrote durably to Postgres but failed to update Redis.
-        Steady-state cost: one indexed PK lookup per JWT validation
-        when Redis hasn't seen this user yet, accepted as the price of
-        making revoke_all_for_user safe under partial Redis failure.
-
-        On RedisError, also falls back to the DB. The 503 surface in
-        the caller now only fires if Redis is unavailable AND the DB
-        query also raises. ProgrammingError (column-missing — happens
-        if code lands before migration 024) is one such DB failure
-        and we deliberately do NOT swallow it as 0; treating a
-        schema-rollout race as fail-open would let revoked sessions
-        keep serving until Redis re-populates. Production deploys go
-        through start.sh which blocks uvicorn until alembic upgrade
-        head succeeds, so the rollout race shouldn't reach this path.
-        """
-        key = f"{TokenBlacklist._USER_REVOKE_PREFIX}{user_id}"
-        try:
-            r = _get_redis()
-            val = await r.get(key)
-            if val is not None:
-                # Trust ONLY positive cached timestamps. A "0" sentinel
-                # is no longer written by this code, but pre-deploy
-                # commits (specifically 6b74d5a, the brief window
-                # before this stale-0 fix) wrote ts=0 to Upstash with
-                # an 8-day TTL. Until those entries naturally expire,
-                # honoring them would let a successful /logout-all
-                # whose cache write happened to fail be silently
-                # masked. Treating "0" as an untrusted miss closes
-                # that window: the next read goes to the DB and
-                # observes the durable users.revoked_at row.
-                try:
-                    cached_ts = _parse_revoke_cache_value(val)
-                except (TypeError, ValueError):
-                    cached_ts = 0
-                if cached_ts > 0:
-                    return cached_ts
-                # Stale "0" sentinel or empty value — fall through to DB.
-        except redis_exceptions.RedisError as exc:
-            _logger.warning(
-                "get_user_revoke_time: Redis unavailable, falling back to DB for user %s: %s",
-                user_id, exc,
-            )
-
-        # DB authoritative read.
-        from sqlalchemy import select
-
-        from src.db.models import User
-        from src.db.session import async_engine
-
-        async with async_engine.connect() as conn:
-            row = (await conn.execute(
-                select(User.revoked_at).where(User.id == user_id)
-            )).first()
-
-        if row is None or row[0] is None:
-            return 0
-        ts = _epoch_ms(row[0])
-
-        # Backfill the POSITIVE case only. Never-revoked users keep
-        # paying the DB hop on cache miss — that's the trade-off for
-        # not having a stale-cache fail-open. Best-effort write: a
-        # Redis failure here just means the next read pays the DB hop
-        # again, which is the worst-case path anyway.
-        try:
-            r = _get_redis()
-            await _raise_revoke_cache(r, key, ts, TokenBlacklist._REVOKE_CACHE_TTL_SECONDS)
-        except redis_exceptions.RedisError:
-            pass
-        return ts
-
-    @staticmethod
-    async def is_revoked_by_user_logout_all(
-        user_id: str, issued_at: int, payload: dict | None = None
-    ) -> bool:
-        """True if `user_id` has done logout-all and the token was issued at or before that moment.
-
-        Use ``issued_at <= revoke_time`` (NOT strict ``<``) — token
-        timestamps and the revoke timestamp are both whole seconds, so
-        a token whose ``iat`` lands in the same second as the
-        logout-all call is ambiguous about ordering. Strict ``<``
-        would silently let those tokens survive a logout-all,
-        defeating the entire purpose of the call. The cost is that a
-        legitimate login in the exact same second as logout-all may
-        need to be retried once — a rare, recoverable UX hiccup —
-        traded for closing a real security bypass.
-
-        Caller is responsible for catching ``RedisError`` (we let it
-        propagate so failure surfaces as 503, not as "not revoked").
-        """
-        revoke_ms = await TokenBlacklist.get_user_revoke_ms(user_id)
-        try:
-            issued_ms = (token_issued_ms(payload) if payload is not None
-                         else int(issued_at) * 1000)
-        except ValueError:
-            return True  # a malformed issue time is never trusted
-        return revoke_ms > 0 and issued_ms <= revoke_ms
+    ``issued <= cutoff`` (not ``<``): a token in the same millisecond as the
+    logout-all is ambiguous and is refused; a legacy token without iat_ms counts as
+    the start of its second. A malformed issue time is never trusted."""
+    try:
+        issued_ms = (token_issued_ms(payload) if payload is not None
+                     else int(issued_at) * 1000)
+    except ValueError:
+        return True
+    return revoked_at is not None and issued_ms <= _epoch_ms(revoked_at)
 
 
 # ─── Brute-force protection ───────────────────────────────────────────────────
@@ -562,6 +355,43 @@ _LOCKOUT_THRESHOLDS = [
 #   ARGV[1] = counter TTL (s)   ARGV[2] = lock cap (s, 0 = uncapped)
 #   ARGV[3..] = threshold, duration pairs (ascending)
 # Returns the new counter value.
+# Lua: atomically (1) refuse if either lock key exists (returns {1, pttl}),
+# (2) drop expired leases and refuse if the IP or email already has its maximum
+# attempts in flight ({2, 0}), else (3) add this attempt's lease to both ({0, 0}).
+# KEYS: lock ip, lock email, inflight ip, inflight email.
+# ARGV: lease ms, attempt id, max per ip, max per email.
+# Lease times come from the Redis clock, so API hosts' clock skew can't reap a
+# live lease early. Four keys in one script: fine on a single-shard Redis
+# (local, Upstash); a Redis Cluster would need one hash tag over all bf: keys.
+_RESERVE_ATTEMPT_LUA = """
+for i = 1, 2 do
+  local ttl = redis.call('PTTL', KEYS[i])
+  if ttl >= 0 then return {1, ttl} end
+end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', now)
+if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[3]) or redis.call('ZCARD', KEYS[4]) >= tonumber(ARGV[4]) then
+  return {2, 0}
+end
+local expires = now + tonumber(ARGV[1])
+redis.call('ZADD', KEYS[3], expires, ARGV[2])
+redis.call('ZADD', KEYS[4], expires, ARGV[2])
+redis.call('PEXPIRE', KEYS[3], ARGV[1])
+redis.call('PEXPIRE', KEYS[4], ARGV[1])
+return {0, 0}
+"""
+
+# Owner-only release of one attempt's lease from both sets (KEYS: inflight ip,
+# inflight email; ARGV: attempt id). Never touches another attempt's member.
+_RELEASE_ATTEMPT_LUA = """
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+return 0
+"""
+
+
 _RECORD_FAILURE_LUA = """
 local count = redis.call('INCR', KEYS[1])
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
@@ -696,6 +526,91 @@ class BruteForceProtection:
             )
             return
 
+    # In-flight attempt leases (sorted sets: member = attempt id, score = lease
+    # expiry ms). check() then record_failure() is check-then-act: without a
+    # lease, a batch of guesses sent at once all pass check() before the first
+    # failure is recorded (Codex 2026-12-10). One attempt per email and a few per
+    # IP may be between the two; each owns and removes only its own lease.
+    _INFLIGHT_PREFIX = "bf:inflight:"
+    _MAX_INFLIGHT_PER_EMAIL = 1
+    _MAX_INFLIGHT_PER_IP = 5
+    _LEASE_MS = 30_000  # far above an admitted attempt (hash slots bound the wait)
+    _REDIS_DEADLINE_S = 2
+
+    @staticmethod
+    @asynccontextmanager
+    async def attempt(ip: str, email: str):
+        """check() and reserve an in-flight lease in one atomic step; hold it until
+        the attempt's failure or success is recorded (the body), then drop it.
+
+        429 when locked (Retry-After = the lock's TTL) or when this email / IP
+        already has an attempt in flight (Retry-After 1). Fails OPEN on Redis
+        errors, as check() does: the per-process hash slots still bound the work.
+        """
+        r = _get_redis()
+        ekey = blind_index(email)
+        bf = BruteForceProtection
+        keys = [
+            f"{bf._LOCK_PREFIX}ip:{ip}", f"{bf._LOCK_PREFIX}email:{ekey}",
+            f"{bf._INFLIGHT_PREFIX}ip:{ip}", f"{bf._INFLIGHT_PREFIX}email:{ekey}",
+        ]
+        attempt_id = secrets.token_hex(8)
+
+        async def bounded(coro):
+            # shielded calls outlive the request, so each gets its own deadline
+            async with asyncio.timeout(bf._REDIS_DEADLINE_S):
+                return await coro
+
+        async def release() -> None:
+            try:
+                await bounded(r.eval(_RELEASE_ATTEMPT_LUA, 2, keys[2], keys[3], attempt_id))
+            except (redis_exceptions.RedisError, TimeoutError) as exc:
+                # the lease expires on its own after _LEASE_MS
+                _logger.warning("BruteForceProtection lease release failed: %s", exc)
+
+        # Shielded: Redis may commit the reservation before a cancelled request
+        # sees the reply. On cancellation, release this attempt's (possible) lease
+        # once the reservation settles, instead of stranding it for _LEASE_MS.
+        reserve = asyncio.ensure_future(bounded(r.eval(
+            _RESERVE_ATTEMPT_LUA, 4, *keys,
+            bf._LEASE_MS, attempt_id, bf._MAX_INFLIGHT_PER_IP, bf._MAX_INFLIGHT_PER_EMAIL,
+        )))
+        try:
+            state, lock_ms = await asyncio.shield(reserve)
+            state, lock_ms = int(state), int(lock_ms)
+        except asyncio.CancelledError:
+            def _after_reserve(f: asyncio.Future) -> None:
+                if not f.cancelled():
+                    f.exception()  # retrieved, so an error is not reported as unhandled
+                asyncio.ensure_future(release())
+
+            reserve.add_done_callback(_after_reserve)
+            raise
+        except (redis_exceptions.RedisError, TimeoutError) as exc:
+            _logger.warning(
+                "BruteForceProtection.attempt fail-open: Redis error for ip=%s email_fp=%s: %s",
+                ip, email_fingerprint(email), exc,
+            )
+            await asyncio.shield(release())  # the script may have run before the error
+            state = -1
+        if state == 1:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed login attempts. Try again later.",
+                headers={"Retry-After": str(max(1, -(-lock_ms // 1000)))},
+            )
+        if state == 2:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="A sign-in for this account is already in progress. Try again in a moment.",
+                headers={"Retry-After": "1"},
+            )
+        try:
+            yield
+        finally:
+            if state == 0:
+                await asyncio.shield(release())
+
     _NOTIFY_THRESHOLD = 10  # Send email after this many failures
 
     @staticmethod
@@ -766,8 +681,13 @@ class BruteForceProtection:
                 )
                 return
             try:
-                from src.workers.delivery import send_lockout_notification
-                send_lockout_notification(email, email_failures, ip)
+                from src.api.task_publish import publish
+                from src.utils.crypto import seal_task_args
+                from src.workers.delivery import deliver_lockout_notification
+                sealed = seal_task_args(
+                    {"email": email, "failure_count": email_failures, "ip": ip}
+                )
+                await publish(lambda: deliver_lockout_notification.delay(sealed=sealed))
             except Exception as notify_exc:
                     # L10 (full-SaaS review): never let notification
                     # failure affect auth flow — but DO log it. The
@@ -780,7 +700,8 @@ class BruteForceProtection:
                     import logging
                     logging.getLogger("auth.lockout").warning(
                         "Lockout notification failed for email_fp=%s: %s",
-                        email_fingerprint(email), str(notify_exc)[:200],
+                        email_fingerprint(email),
+                        f"{type(notify_exc).__name__}: {notify_exc}"[:200],
                     )
 
     @staticmethod

@@ -3,6 +3,7 @@
 import asyncio
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from functools import partial
 
@@ -22,8 +23,10 @@ from src.api.billing_entitlement import (
     mark_payment_failed,
 )
 from src.api.deps import get_rls_db
+from src.api.errors import is_database_lock_contention, is_database_unavailable
 from src.api.middleware import client_ip, rate_limit
 from src.api.schemas import RunEligibilityResponse, UsageResponse
+from src.api.stripe_calls import finishes_once_started, off_loop, user_slot, webhook_slot
 from src.config import frontend_routes, settings
 from src.config.constants import (
     ALL_RECORD_TYPES,
@@ -124,7 +127,7 @@ async def _rate_limit_activation_funnel(request: Request) -> None:
     dependencies=[Depends(_rate_limit_activation_funnel), Depends(require_admin)],
 )
 async def activation_funnel(
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     days: int = 30,
 ) -> dict:
     """Sprint 5.5: activation funnel metrics (admin-only).
@@ -449,8 +452,14 @@ for _p in _PLANS:
 _FOUNDING_COUPON_ID = "FOUNDING25"
 _FOUNDING_CACHE_KEY = "founding_offer:FOUNDING25"
 _FOUNDING_CACHE_TTL = 60  # seconds
+# One Stripe lookup at a time per process: meanwhile others get the last answer, so a
+# slow Stripe cannot fill the Stripe threads from a public page.
+_founding_refreshing = False
+_founding_last: tuple[float, dict] = (0.0, {})
+_FOUNDING_STALE_OK_SECONDS = 300
 
 
+@finishes_once_started(nullcontext)
 async def _get_founding_offer() -> dict:
     """Return the founding-member offer status (cached).
 
@@ -472,6 +481,8 @@ async def _get_founding_offer() -> dict:
     import json
 
     import redis.asyncio as aioredis
+    global _founding_refreshing, _founding_last
+    refreshing = False
     redis = aioredis.from_url(settings.REDIS_URL, **settings.redis_kwargs())
     try:
         cached = await redis.get(_FOUNDING_CACHE_KEY)
@@ -481,10 +492,14 @@ async def _get_founding_offer() -> dict:
             except (ValueError, TypeError):
                 pass  # corrupt cache value — recompute below
 
+        if _founding_refreshing:
+            at, last = _founding_last
+            fresh = last and time.monotonic() - at < _FOUNDING_STALE_OK_SECONDS
+            return dict(last) if fresh else founding
+        _founding_refreshing = refreshing = True
+
         try:
-            import stripe
-            stripe.api_key = settings.STRIPE_SECRET_KEY
-            coupon = stripe.Coupon.retrieve(_FOUNDING_COUPON_ID)
+            coupon = await off_loop(lambda: stripe.Coupon.retrieve(_FOUNDING_COUPON_ID))
             if coupon.valid:
                 redeemed = coupon.times_redeemed or 0
                 remaining = max(0, (coupon.max_redemptions or 25) - redeemed)
@@ -494,6 +509,7 @@ async def _get_founding_offer() -> dict:
             # Coupon may not exist, or Stripe is unreachable — offer inactive.
             _logger.warning("founding coupon lookup failed: %s", str(exc)[:200])
 
+        _founding_last = (time.monotonic(), dict(founding))
         # Cache whatever we computed (active or inactive) to absorb the next
         # ~60s of public traffic without another Stripe round-trip.
         try:
@@ -505,6 +521,8 @@ async def _get_founding_offer() -> dict:
     except Exception as exc:  # noqa: BLE001 — Redis down must not 500 a public page
         _logger.warning("founding offer cache unavailable: %s", str(exc)[:120])
     finally:
+        if refreshing:
+            _founding_refreshing = False
         try:
             await redis.aclose()
         except Exception:  # noqa: BLE001 — best-effort close
@@ -777,20 +795,27 @@ async def get_usage(request: Request, current_user: CurrentUser) -> dict:
 
 # ─── Subscription status ──────────────────────────────────────────────────────
 
-@router.get("/subscription")
+async def _limit_stripe(request: Request, current_user: CurrentUser) -> None:
+    """Tighter cap than a plain read: each call hits Stripe, so loop-abuse spams Stripe
+    and the operator's quota. A dependency, so it answers before a Stripe slot is held."""
+    await rate_limit(request, zone="stripe", identifier=current_user.id)
+
+
+@router.get("/subscription", dependencies=[Depends(_limit_stripe)])
+@finishes_once_started(user_slot)
 async def get_subscription(request: Request, current_user: CurrentUser) -> dict:
     """Return the user's active Stripe subscription details, if any."""
-    await rate_limit(request, zone="stripe", identifier=current_user.id)
     if not current_user.stripe_customer_id:
         return {"status": "none", "plan": current_user.plan}
 
     try:
-        subscriptions = stripe.Subscription.list(
-            customer=current_user.stripe_customer_id,
+        customer_id = current_user.stripe_customer_id
+        subscriptions = await off_loop(lambda: stripe.Subscription.list(
+            customer=customer_id,
             status="active",
             limit=1,
             expand=["data.items.data.price"],
-        )
+        ))
         if not subscriptions.data:
             return {"status": "none", "plan": current_user.plan}
 
@@ -1252,7 +1277,8 @@ class CheckoutRequest(BaseModel):
     price_id: str
 
 
-@router.post("/checkout")
+@router.post("/checkout", dependencies=[Depends(_limit_stripe)])
+@finishes_once_started(user_slot)
 async def create_checkout(
     request: Request,
     body: CheckoutRequest,
@@ -1260,9 +1286,6 @@ async def create_checkout(
     db: AsyncSession = Depends(get_rls_db),
 ) -> dict:
     """Create a Stripe Checkout session to upgrade the user's plan."""
-    # Tighter cap than a plain read: each call hits Stripe (Customer + Checkout
-    # Session creation), so loop-abuse spams Stripe + the operator's quota.
-    await rate_limit(request, zone="stripe", identifier=current_user.id)
     price_or_product_id = body.price_id
 
     # Resolve Product ID → Price ID first (sourced from env vars via settings)
@@ -1298,7 +1321,8 @@ async def create_checkout(
     # hold the lock and a database connection (Codex review, Phase 5).
     _plan_id, _limit, _interval = _PRICE_TO_PLAN[stripe_price_id]
     metered_price = _metered_skip_trace_price(_plan_id, _interval)
-    renewal_terms = _checkout_renewal_terms(_plan_id, stripe_price_id, _interval, metered_price)
+    renewal_terms = await off_loop(lambda: _checkout_renewal_terms(
+        _plan_id, stripe_price_id, _interval, metered_price))
 
     # Serialise this user's checkout attempts. Two requests in flight (two tabs,
     # a double-click, a retry after a slow response) would otherwise both read
@@ -1316,7 +1340,12 @@ async def create_checkout(
         # before we started waiting, so on the losing side of a race it
         # describes the world as it was before the winner ran — including a
         # stripe_customer_id the winner has just written.
-        _row = await db.execute(select(User).where(User.id == current_user.id))
+        # populate_existing: the auth dependency already loaded this User into the
+        # session, and a plain select would hand back those pre-lock attributes.
+        _row = await db.execute(
+            select(User).where(User.id == current_user.id)
+            .execution_options(populate_existing=True)
+        )
         user = _row.scalar_one()
 
         # Resolve the customer WITHOUT persisting it yet. The write is deferred
@@ -1331,19 +1360,20 @@ async def create_checkout(
             # abandoned checkouts and multi-tab starts leave them behind, and
             # creating another would fragment the subscription history the
             # guard below reads.
-            customer_id = _resolve_existing_customer(user.email, str(user.id))
+            email, uid = user.email, str(user.id)
+            customer_id = await off_loop(lambda: _resolve_existing_customer(email, uid))
             if not customer_id:
-                customer_id = stripe.Customer.create(
-                    email=user.email,
-                    metadata={"user_id": str(user.id)},
-                )["id"]
+                customer_id = (await off_loop(lambda: stripe.Customer.create(
+                    email=email,
+                    metadata={"user_id": uid},
+                )))["id"]
             newly_resolved = True
 
         # THE GUARD. Asked of Stripe, never of `users.plan`: on this deployment
         # plans are set by hand in the database and no user carries a
         # stripe_subscription_id, so a plan-based check would refuse checkout to
         # every real account we have while still missing an actual duplicate.
-        existing = _live_subscription(customer_id)
+        existing = await off_loop(lambda: _live_subscription(customer_id))
         if existing is not None:
             _logger.info(
                 "checkout refused for user %s: subscription %s is %s",
@@ -1354,8 +1384,8 @@ async def create_checkout(
         # Kill any Session already outstanding, then ASK AGAIN. Expiring is not
         # instantaneous and a session can be paid while we are expiring it; the
         # second read is what catches a subscription created in that window.
-        _expire_open_checkout_sessions(customer_id)
-        existing = _live_subscription(customer_id)
+        await off_loop(lambda: _expire_open_checkout_sessions(customer_id))
+        existing = await off_loop(lambda: _live_subscription(customer_id))
         if existing is not None:
             _logger.warning(
                 "checkout refused for user %s: subscription %s (%s) appeared "
@@ -1372,7 +1402,8 @@ async def create_checkout(
         if metered_price:
             line_items.append({"price": metered_price})
 
-        session = stripe.checkout.Session.create(
+        session_metadata = {"user_id": current_user.id, "price_id": price_or_product_id}
+        session = await off_loop(lambda: stripe.checkout.Session.create(
             customer=customer_id,
             mode="subscription",
 
@@ -1385,7 +1416,7 @@ async def create_checkout(
             line_items=line_items,
             success_url=f"{settings.FRONTEND_URL}/settings?upgrade=success",
             cancel_url=f"{settings.FRONTEND_URL}/settings?upgrade=cancelled",
-            metadata={"user_id": current_user.id, "price_id": price_or_product_id},
+            metadata=session_metadata,
             # Every paid session, monthly and annual. Stripe validates each code:
             # its customer restriction, redemption count, expiry and, through
             # the coupon's applies_to, which products it may discount (see the
@@ -1393,19 +1424,19 @@ async def create_checkout(
             allow_promotion_codes=True,
             # The renewal terms, above the pay button (ROSCA clear disclosure).
             custom_text={"submit": {"message": renewal_terms}},
-        )
+        ))
 
         # Defense in depth for the one window the checks above leave: a Session
         # that was already being paid while we expired it. Expiring a Session
         # mid-completion raises (fail closed), and one that completed just
         # before is visible now. Either way the new Session must not survive.
         try:
-            late = _live_subscription(customer_id)
+            late = await off_loop(lambda: _live_subscription(customer_id))
         except _StripeStateUnavailableError:
             # We cannot tell whether this Session is now a second subscription in
             # waiting, so it must not be left open for the caller to pay.
             try:
-                stripe.checkout.Session.expire(session["id"])
+                await off_loop(lambda: stripe.checkout.Session.expire(session["id"]))
             except Exception as exc:  # noqa: BLE001 - already failing closed
                 _logger.error(
                     "checkout: could not expire session %s after a failed re-check "
@@ -1414,7 +1445,7 @@ async def create_checkout(
             raise
         if late is not None:
             try:
-                stripe.checkout.Session.expire(session["id"])
+                await off_loop(lambda: stripe.checkout.Session.expire(session["id"]))
             except Exception as exc:  # noqa: BLE001 - an unexpirable Session is "unknown"
                 raise _StripeStateUnavailableError(str(exc)[:200]) from exc
             _logger.warning(
@@ -1429,7 +1460,25 @@ async def create_checkout(
         # published the id that releases held skip-trace meter events.
         if newly_resolved:
             user.stripe_customer_id = customer_id
-            await db.flush()
+            # Here, not at the request's end: a cancelled request never gets there.
+            try:
+                await db.commit()
+            except Exception as exc:
+                # A lock timeout means this commit certainly did not happen: the
+                # Session must not stay open for a checkout that answers 503. An
+                # ambiguous failure (connection lost) is left alone; the retry
+                # finds the customer again and expires its open Sessions.
+                if is_database_lock_contention(exc):
+                    await db.rollback()
+                    session_id = session["id"]
+                    try:
+                        await off_loop(lambda: stripe.checkout.Session.expire(session_id))
+                    except Exception as cleanup_exc:  # noqa: BLE001 - the 503 stands
+                        _logger.warning(
+                            "checkout: could not expire session %s after a lock "
+                            "timeout (%s)", session_id, str(cleanup_exc)[:200],
+                        )
+                raise
 
         return {"checkout_url": session.url}
     except HTTPException:
@@ -1449,7 +1498,9 @@ async def create_checkout(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Billing is temporarily unavailable. Please try again later.",
         ) from exc
-    except Exception:
+    except Exception as exc:
+        if is_database_lock_contention(exc) or is_database_unavailable(exc):
+            raise  # the middleware's 503 with Retry-After, not a Stripe-looking 502
         _logger.exception("Checkout failed for user %s", current_user.id)
         raise HTTPException(status_code=502, detail="Checkout temporarily unavailable")
 
@@ -1670,7 +1721,8 @@ class ChangePlanRequest(BaseModel):
     expected_price: int | None = Field(default=None, ge=0)
 
 
-@router.post("/change-plan")
+@router.post("/change-plan", dependencies=[Depends(_limit_stripe)])
+@finishes_once_started(user_slot)
 async def change_plan(
     request: Request,
     body: ChangePlanRequest,
@@ -1690,8 +1742,6 @@ async def change_plan(
     Nothing in here can create a subscription. If there is no live one to modify
     this returns 409 and points at checkout, which is the endpoint that may.
     """
-    await rate_limit(request, zone="stripe", identifier=current_user.id)
-
     _PRODUCT_TO_PRICE = {
         settings.STRIPE_PRODUCT_PRO: settings.STRIPE_PRICE_PRO,
         settings.STRIPE_PRODUCT_BUSINESS: settings.STRIPE_PRICE_BUSINESS,
@@ -1715,8 +1765,8 @@ async def change_plan(
     new_plan, _limit, new_interval = _PRICE_TO_PLAN[stripe_price_id]
     # The switch dialog quotes this plan's catalog price: check it against the
     # Stripe Price that will be charged, before the per-user lock (Codex, Phase 5).
-    verified = _verified_plan_price(new_plan, stripe_price_id, new_interval,
-                                    route="change-plan", strict=True)
+    verified = await off_loop(lambda: _verified_plan_price(
+        new_plan, stripe_price_id, new_interval, route="change-plan", strict=True))
     if body.expected_price is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1738,7 +1788,7 @@ async def change_plan(
     # The overage Price _plan_change_items will attach, checked the same way.
     _target_metered = _metered_skip_trace_price(new_plan, new_interval)
     if _target_metered:
-        _verified_metered_price(_target_metered, route="change-plan")
+        await off_loop(lambda: _verified_metered_price(_target_metered, route="change-plan"))
 
     try:
         # The SAME lock namespace as checkout (4243). Between them these two
@@ -1751,7 +1801,12 @@ async def change_plan(
             {"uid": str(current_user.id)},
         )
 
-        _row = await db.execute(select(User).where(User.id == current_user.id))
+        # populate_existing: the auth dependency already loaded this User into the
+        # session, and a plain select would hand back those pre-lock attributes.
+        _row = await db.execute(
+            select(User).where(User.id == current_user.id)
+            .execution_options(populate_existing=True)
+        )
         user = _row.scalar_one()
 
         customer_id = user.stripe_customer_id
@@ -1764,7 +1819,7 @@ async def change_plan(
 
         # Read AFTER the lock. A checkout that won the race may have just created
         # the subscription we are about to modify, and a pre-lock read misses it.
-        sub = _live_subscription(customer_id)
+        sub = await off_loop(lambda: _live_subscription(customer_id))
         if sub is None:
             raise _no_subscription_conflict()
 
@@ -1899,7 +1954,8 @@ async def change_plan(
                     )
 
         try:
-            updated = stripe.Subscription.modify(sub["id"], **modify_kwargs)
+            updated = await off_loop(
+                lambda: stripe.Subscription.modify(sub["id"], **modify_kwargs))
         except stripe.error.CardError as exc:
             # error_if_incomplete: the payment failed or needs the customer to
             # authenticate, and Stripe left the subscription exactly as it was.
@@ -1974,7 +2030,8 @@ async def change_plan(
 
 # ─── Customer portal ──────────────────────────────────────────────────────────
 
-@router.post("/portal")
+@router.post("/portal", dependencies=[Depends(_limit_stripe)])
+@finishes_once_started(user_slot)
 async def customer_portal(request: Request, current_user: CurrentUser) -> dict:
     """Return a Stripe Customer Portal URL for managing subscriptions.
 
@@ -1989,16 +2046,16 @@ async def customer_portal(request: Request, current_user: CurrentUser) -> dict:
     turns "Switch plan" on in the Dashboard, check it against a subscription
     that actually has the metered item before trusting it (Codex raised this).
     """
-    await rate_limit(request, zone="stripe", identifier=current_user.id)
     if not current_user.stripe_customer_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No active subscription. Choose a plan below to get started.",
         )
-    session = stripe.billing_portal.Session.create(
-        customer=current_user.stripe_customer_id,
+    customer_id = current_user.stripe_customer_id
+    session = await off_loop(lambda: stripe.billing_portal.Session.create(
+        customer=customer_id,
         return_url=f"{settings.FRONTEND_URL}/settings",
-    )
+    ))
     return {"portal_url": session.url}
 
 
@@ -2008,7 +2065,7 @@ async def customer_portal(request: Request, current_user: CurrentUser) -> dict:
 async def stripe_webhook(
     request: Request,
     background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     stripe_signature: str = Header(..., alias="stripe-signature"),
 ) -> dict:
     """Handle Stripe webhook events to keep plan state in sync.
@@ -2054,6 +2111,22 @@ async def stripe_webhook(
             detail="Invalid webhook signature",
         )
 
+    try:
+        await _apply_stripe_event(event, db, background_tasks)
+    except asyncio.CancelledError:
+        # The event may be committed, and Stripe's retry would then skip it: with no
+        # response left to run the notifications after, start them here.
+        for task in background_tasks.tasks:
+            asyncio.get_running_loop().run_in_executor(None, partial(task.func, *task.args))
+        raise
+    return {"received": True}
+
+
+@finishes_once_started(webhook_slot)
+async def _apply_stripe_event(
+    event: stripe.Event, db: AsyncSession, background_tasks: BackgroundTasks,
+) -> None:
+    """Apply one verified event exactly once, then queue its notifications."""
     # Idempotency (C4, full-SaaS review), durable and transactional.
     #
     # The event is recorded in stripe_webhook_events in the SAME transaction as
@@ -2068,51 +2141,60 @@ async def stripe_webhook(
     # duplicate waits for the first attempt to commit (then sees the row and
     # acknowledges) or roll back (then processes it itself). A killed process
     # drops its connection and with it the lock. lock_timeout bounds that wait,
-    # and a delivery that times out gets a 409 so Stripe retries it later.
+    # and a delivery that times out gets a 409 so Stripe retries it later. Any
+    # other failure rolls the whole event back; Stripe retries every non-2xx.
     event_id = event.get("id") or ""
-    try:
-        if event_id:
-            # The timeout bounds ONLY the wait for this event's lock. It is reset
-            # straight after, so the user-row locks the handlers take keep their
-            # normal behaviour instead of turning ordinary contention into 409s.
-            await db.execute(text(f"SET LOCAL lock_timeout = '{_WEBHOOK_LOCK_TIMEOUT}'"))
+    if event_id:
+        # The timeout bounds ONLY the wait for this event's lock, and only
+        # that wait answers 409. The connection's own value is restored
+        # straight after (not TO DEFAULT, which would drop the API's
+        # per-connection bound), so a handler's row lock that times out is
+        # ordinary contention: it reaches the middleware as a retryable 503.
+        prev_lock_timeout = (
+            await db.execute(text("SELECT current_setting('lock_timeout')"))
+        ).scalar_one()
+        await db.execute(text(f"SET LOCAL lock_timeout = '{_WEBHOOK_LOCK_TIMEOUT}'"))
+        try:
             await db.execute(
                 text("SELECT pg_advisory_xact_lock(4244, hashtext(:eid))"),
                 {"eid": event_id},
             )
-            await db.execute(text("SET LOCAL lock_timeout TO DEFAULT"))
-            already = await db.execute(
-                text("SELECT 1 FROM stripe_webhook_events WHERE event_id = :eid"),
-                {"eid": event_id},
+        except DBAPIError as exc:
+            if not is_database_lock_contention(exc):
+                raise
+            await db.rollback()
+            _logger.info(
+                "stripe webhook: %s is being processed elsewhere; retry later", event_id
             )
-            if already.first() is not None:
-                _logger.info("stripe webhook dedup: already processed %s", event_id)
-                return {"received": True}
-
-        notifications = await _dispatch_stripe_event(
-            event["type"], event["data"]["object"], db
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Event is already being processed",
+            ) from exc
+        await db.execute(
+            text("SELECT set_config('lock_timeout', :prev, true)"),
+            {"prev": prev_lock_timeout},
         )
+        already = await db.execute(
+            text("SELECT 1 FROM stripe_webhook_events WHERE event_id = :eid"),
+            {"eid": event_id},
+        )
+        if already.first() is not None:
+            _logger.info("stripe webhook dedup: already processed %s", event_id)
+            return
 
-        if event_id:
-            await _record_stripe_event(db, event_id, event["type"])
-        await db.commit()
-    except DBAPIError as exc:
-        if getattr(exc.orig, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
-            raise
-        await db.rollback()
-        _logger.info("stripe webhook: %s is being processed elsewhere; retry later", event_id)
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Event is already being processed",
-        ) from exc
+    notifications = await _dispatch_stripe_event(
+        event["type"], event["data"]["object"], db
+    )
 
+    if event_id:
+        await _record_stripe_event(db, event_id, event["type"])
+    await db.commit()
     # Only once the changes and the ledger row are committed, and after the
     # response is sent. Sent inside the transaction, a commit that then failed
     # left an email Stripe's retry would send again; sent inline, a slow email
     # provider held the webhook open (and, before, the user's row lock).
     for notify in notifications:
         background_tasks.add_task(_run_notification, notify)
-    return {"received": True}
 
 
 def _run_notification(notify: Callable[[], None]) -> None:
@@ -2142,8 +2224,6 @@ async def _record_stripe_event(db: AsyncSession, event_id: str, event_type: obje
 
 #: Upper bound on waiting for another delivery of the same event to finish.
 _WEBHOOK_LOCK_TIMEOUT = "15s"
-#: SQLSTATE for lock_timeout expiry.
-_LOCK_NOT_AVAILABLE = "55P03"
 
 _ENTITLED_CHECKOUT_STATUSES = ("active", "trialing")
 _DUNNING_SUBSCRIPTION_STATUSES = ("past_due", "unpaid")
@@ -2286,17 +2366,25 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
     if not user_id or not subscription_id:
         return
 
-    subscription = stripe.Subscription.retrieve(
+    # Locked BEFORE Stripe is asked, like the other handlers: the one that writes last
+    # must also be the one that asked last.
+    result = await db.execute(
+        select(User).where(User.id == user_id).with_for_update()
+    )
+    user = result.scalar_one_or_none()
+
+    subscription = await off_loop(lambda: stripe.Subscription.retrieve(
         subscription_id,
         expand=["items.data.price"],
-    )
+    ))
     price_id = _plan_item_price_id(subscription["items"]["data"])
     plan_info = _PRICE_TO_PLAN.get(price_id) if price_id else None
 
     if not plan_info:
         # Paid checkout but the price isn't in our plan map — entitlement would be
         # silently lost. Alert with recovery ids; do NOT grant a fallback plan.
-        _alert_billing_gap(
+        await off_loop(partial(
+            _alert_billing_gap,
             "checkout.session.completed price not in plan map: user PAID but "
             "plan NOT activated",
             f"unmapped-price:{price_id}",
@@ -2305,11 +2393,11 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
             customer=session_customer_id,
             subscription=subscription_id,
             user_id=user_id,
-        )
+        ))
         return
 
     plan_name, records_limit, _interval = plan_info
-    # FOR UPDATE. checkout.session.completed and customer.subscription.updated
+    # The FOR UPDATE above: checkout.session.completed and customer.subscription.updated
     # are two DIFFERENT Stripe events describing ONE conversion, so the route's
     # per-event ledger dedup does not stop them running concurrently on two API
     # workers. Both would load a user with first_paid_at NULL, both would decide
@@ -2318,10 +2406,6 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
     # them. Locking serialises them: the loser blocks, re-reads the newer row
     # version under READ COMMITTED, sees first_paid_at set and does nothing.
     # Users-only lock, so the jobs -> users order is untouched. (Codex)
-    result = await db.execute(
-        select(User).where(User.id == user_id).with_for_update()
-    )
-    user = result.scalar_one_or_none()
     if user is None:
         _logger.warning(
             "checkout.session.completed: user %s not found — session=%s",
@@ -2373,7 +2457,8 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
     previous_id = user.stripe_subscription_id
     if previous_id and previous_id != subscription_id:
         try:
-            previous_status = stripe.Subscription.retrieve(previous_id).get("status")
+            previous_status = (await off_loop(
+                lambda: stripe.Subscription.retrieve(previous_id))).get("status")
         except Exception as exc:  # noqa: BLE001 - an alert must never fail the webhook
             previous_status = None
             _logger.warning(
@@ -2381,7 +2466,8 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
                 "%s for user %s (%s)", previous_id, user_id, str(exc)[:200],
             )
         if previous_status and previous_status not in _TERMINAL_SUBSCRIPTION_STATUSES:
-            _alert_billing_gap(
+            await off_loop(partial(
+                _alert_billing_gap,
                 "checkout completed while another subscription is still live: "
                 "customer may be billed twice",
                 f"second-live-subscription:{user_id}",
@@ -2390,7 +2476,7 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
                 subscription=subscription_id,
                 customer=session_customer_id,
                 user_id=user_id,
-            )
+            ))
 
     # P1 (trial -> paid) / P9 (resubscribe). Durable entitlement (migration 077)
     # plus the entitlement window (migration 088): a customer who consumed their
@@ -2482,11 +2568,11 @@ async def _handle_subscription_updated(
     subscription_id = data.get("id")
     if subscription_id:
         try:
-            data = dict(
-                stripe.Subscription.retrieve(
+            data = dict(await off_loop(
+                lambda: stripe.Subscription.retrieve(
                     subscription_id, expand=["items.data.price", "discounts"]
                 )
-            )
+            ))
         except Exception as exc:  # noqa: BLE001 — never 500 a webhook
             # BOTH paths now fail closed. A creation was already only acted on
             # when Stripe confirms it is entitled NOW, because the event body
@@ -2530,13 +2616,14 @@ async def _handle_subscription_updated(
     if not plan_info:
         # Subscription changed to a price we don't map — the plan change would be
         # silently lost. Alert with recovery ids; do NOT guess a plan.
-        _alert_billing_gap(
+        await off_loop(partial(
+            _alert_billing_gap,
             "customer.subscription.updated price not in plan map: plan change "
             "NOT applied",
             f"unmapped-price:{price_id}",
             price_id=price_id,
             customer=customer_id,
-        )
+        ))
         return
 
     plan_name, records_limit, _interval = plan_info
@@ -2549,7 +2636,8 @@ async def _handle_subscription_updated(
             if not isinstance(discount, dict):
                 continue
             try:
-                promo = _is_single_customer_promo(_coupon_of(discount))
+                promo = _is_single_customer_promo(
+                    await off_loop(partial(_coupon_of, discount)))
             except Exception as exc:  # noqa: BLE001 - an alert must never fail the webhook
                 _logger.warning(
                     "subscription %s: could not read discount %s (%s)",
@@ -2557,14 +2645,15 @@ async def _handle_subscription_updated(
                 )
                 continue
             if promo:
-                _alert_billing_gap(
+                await off_loop(partial(
+                    _alert_billing_gap,
                     "annual subscription carries a single-customer promotion coupon: "
                     "the whole year may be discounted",
                     f"annual-single-customer-promo:{subscription_id}",
                     subscription=subscription_id,
                     discount=discount.get("id"),
                     customer=customer_id,
-                )
+                ))
                 break
 
     if user is None:
@@ -2605,13 +2694,14 @@ async def _handle_subscription_updated(
         # With two, starting dunning could freeze a customer over the wrong
         # one, so a human decides. Failing to ask raises and Stripe retries.
         live_ids = [
-            s.get("id") for s in stripe.Subscription.list(
+            s.get("id") for s in await off_loop(lambda: list(stripe.Subscription.list(
                 customer=customer_id, status="all", limit=100,
-            ).auto_paging_iter()
+            ).auto_paging_iter()))
             if s.get("status") not in _TERMINAL_SUBSCRIPTION_STATUSES
         ]
         if live_ids != [data.get("id")]:
-            _alert_billing_gap(
+            await off_loop(partial(
+                _alert_billing_gap,
                 "subscription entered dunning for an account with no recorded "
                 "subscription and more than one live subscription: not applied",
                 f"ambiguous-dunning:{user.id}",
@@ -2619,7 +2709,7 @@ async def _handle_subscription_updated(
                 live_subscriptions=",".join(str(i) for i in live_ids),
                 customer=customer_id,
                 user_id=user.id,
-            )
+            ))
             return
 
     if (
@@ -2701,7 +2791,7 @@ async def _handle_subscription_deleted(data: dict, db: AsyncSession) -> None:
             # Every subscription, not the first non-terminal one: an `incomplete`
             # stray listed ahead of the active subscription must not hide it. A
             # survivor must carry a price we sell, or it grants nothing.
-            survivor = next(
+            survivor = await off_loop(lambda: next(
                 (
                     s for s in stripe.Subscription.list(
                         customer=customer_id, status="all", limit=100,
@@ -2711,7 +2801,7 @@ async def _handle_subscription_deleted(data: dict, db: AsyncSession) -> None:
                     and _plan_item_price_id(((s.get("items") or {}).get("data")) or [])
                 ),
                 None,
-            )
+            ))
         except Exception as exc:  # noqa: BLE001 - unknown must not read as "none left"
             _logger.error(
                 "customer.subscription.deleted: %s ended for user %s and Stripe "
@@ -2799,7 +2889,8 @@ async def _handle_payment_failed(data: dict, db: AsyncSession) -> list[Callable[
     invoice_id = data.get("id")
     if not invoice_id:
         raise ValueError("invoice.payment_failed event carries no invoice id")
-    invoice_status = stripe.Invoice.retrieve(invoice_id).get("status")
+    invoice_status = (await off_loop(
+        lambda: stripe.Invoice.retrieve(invoice_id))).get("status")
 
     # P7: start the dunning grace. Until it expires the customer is served
     # normally (Stripe's retries span days, and freezing someone whose card
@@ -2815,7 +2906,8 @@ async def _handle_payment_failed(data: dict, db: AsyncSession) -> list[Callable[
     # otherwise healthy subscription does not freeze the plan on its own.
     invoice_sub = _invoice_subscription_id(data)
     if invoice_sub and invoice_sub == user.stripe_subscription_id:
-        status = stripe.Subscription.retrieve(invoice_sub).get("status")
+        status = (await off_loop(
+            lambda: stripe.Subscription.retrieve(invoice_sub))).get("status")
         if status in _DUNNING_SUBSCRIPTION_STATUSES:
             grace_until = mark_payment_failed(user)
             user.subscription_status = status

@@ -333,6 +333,7 @@ def _tombstone(db, uid: str, deletion_id: str, token) -> None:
     user.notification_prefs = {}
     user.password_hash = hash_password(secrets.token_urlsafe(32))
     user.revoked_at = datetime.now(UTC)
+    user.credential_generation = User.credential_generation + 1
     db.flush()
     if not db.execute(text(
             "SELECT 1 FROM account_deletions WHERE id = :d AND status = 'purging' "

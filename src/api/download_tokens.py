@@ -18,11 +18,21 @@ from src.config import settings
 _ALGORITHM = "HS256"
 
 
-def mint_download_token(user_id: str, job_id: str, ttl_seconds: int = 60) -> str:
+def _with_generation(claims: dict, cg: int) -> dict:
+    """Every link carries the owner's credential generation (users.credential_generation,
+    migration 183): the redeem compares versions, never clocks, and refuses a link
+    without one."""
+    claims["cg"] = cg
+    return claims
+
+
+def mint_download_token(
+    user_id: str, job_id: str, ttl_seconds: int = 60, *, cg: int
+) -> str:
     """Return a signed download JWT scoped to (user_id, job_id) with the given TTL."""
     now = int(time.time())
     return jwt.encode(
-        {
+        _with_generation({
             "sub": str(user_id),
             "job_id": job_id,
             "purpose": "download",
@@ -31,13 +41,15 @@ def mint_download_token(user_id: str, job_id: str, ttl_seconds: int = 60) -> str
             "jti": uuid.uuid4().hex,
             "iat": now,
             "exp": now + ttl_seconds,
-        },
+        }, cg),
         settings.SECRET_KEY,
         algorithm=_ALGORITHM,
     )
 
 
-def mint_account_export_token(user_id: str, export_id: str, ttl_seconds: int) -> str:
+def mint_account_export_token(
+    user_id: str, export_id: str, ttl_seconds: int, *, cg: int
+) -> str:
     """Return a signed token for one account data export (GET /auth/export/{id}/download).
 
     Its own purpose and claim (``purpose=account_export``, ``export_id``), so a job
@@ -45,7 +57,7 @@ def mint_account_export_token(user_id: str, export_id: str, ttl_seconds: int) ->
     audience/issuer/jti/iat as a job token, so the same revocation checks apply."""
     now = int(time.time())
     return jwt.encode(
-        {
+        _with_generation({
             "sub": str(user_id),
             "export_id": export_id,
             "purpose": "account_export",
@@ -54,7 +66,7 @@ def mint_account_export_token(user_id: str, export_id: str, ttl_seconds: int) ->
             "jti": uuid.uuid4().hex,
             "iat": now,
             "exp": now + ttl_seconds,
-        },
+        }, cg),
         settings.SECRET_KEY,
         algorithm=_ALGORITHM,
     )

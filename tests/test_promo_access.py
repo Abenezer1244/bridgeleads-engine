@@ -19,6 +19,7 @@ routes and the real webhook signature check.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -806,12 +807,16 @@ async def test_a_recorded_event_is_acknowledged_without_running_its_handler_agai
 
 
 @pytest.mark.asyncio
-async def test_a_handler_row_lock_is_not_bound_by_the_event_lock_timeout(
-    client, db, monkeypatch
+@pytest.mark.parametrize(("api_ms", "shown"), [(None, "2s"), (0, "0"), (700, "700ms")])
+async def test_a_handler_row_lock_keeps_the_connections_own_lock_timeout(
+    client, db, monkeypatch, api_lock_timeout, api_ms, shown
 ):
-    """lock_timeout is for the event lock only; ordinary row contention must wait."""
+    """The event lock's timeout is undone to what the connection had, not TO DEFAULT,
+    which would drop the API's per-connection bound for the rest of the event."""
     b = _billing()
     monkeypatch.setattr(b, "_WEBHOOK_LOCK_TIMEOUT", "1s")
+    if api_ms is not None:
+        await api_lock_timeout(api_ms)
     captured: list = []
 
     async def _spy(event_type, data, session):
@@ -829,7 +834,60 @@ async def test_a_handler_row_lock_is_not_bound_by_the_event_lock_timeout(
     )
 
     assert resp.status_code == 200, resp.text
-    assert captured == ["0"], captured
+    assert captured == [shown], captured
+
+
+def _release_later(holder: AsyncSession, seconds: float = 6.0) -> asyncio.Task:
+    """Watchdog: a regression that waits without bound gets the lock back and fails
+    on its status instead of hanging the run."""
+    async def _release():
+        await asyncio.sleep(seconds)
+        await holder.rollback()
+    return asyncio.create_task(_release())
+
+
+@pytest.mark.asyncio
+async def test_a_handler_row_lock_timeout_is_a_retryable_503_not_a_duplicate_409(
+    client, db, monkeypatch, api_lock_timeout
+):
+    """Only the event lock means "another delivery has it". A user row held elsewhere
+    is ordinary contention: nothing is recorded, and the retry applies the event."""
+    b = _billing()
+    monkeypatch.setattr(settings, "STRIPE_WEBHOOK_SECRET", _WEBHOOK_SECRET)
+    sub = _agency_subscription()  # here, so a missing price skips instead of failing
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", lambda sid, **kw: sub)
+    user = await _trial_user(db)
+    uid = user.id
+    event_id = f"evt_{uuid.uuid4().hex}"
+    payload, sig = _signed(_checkout_event(uid, event_id))
+    await api_lock_timeout(500)
+
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(
+            text("SELECT id FROM users WHERE id = :u FOR UPDATE"), {"u": uid}
+        )
+        watchdog = _release_later(holder)
+        resp = await client.post(
+            "/billing/webhook", content=payload, headers={"stripe-signature": sig}
+        )
+        watchdog.cancel()
+        await holder.rollback()
+
+    assert resp.status_code == 503, resp.text
+    assert resp.headers["retry-after"] == "3"
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.json()["detail"] == "Service temporarily unavailable"
+    assert await _ledger_row(db, event_id) is None
+    assert (await _reload(db, uid)).plan == "pro"
+
+    retry = await client.post(
+        "/billing/webhook", content=payload, headers={"stripe-signature": sig}
+    )
+    assert retry.status_code == 200, retry.text
+    assert tuple(await _ledger_row(db, event_id)) == ("checkout.session.completed",)
+    assert (await _reload(db, uid)).plan == "agency"
 
 
 @pytest.mark.asyncio
@@ -862,12 +920,15 @@ async def test_a_failed_post_create_recheck_expires_the_new_session(client, db, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api_ms", [None, 500])
 async def test_a_duplicate_delivery_while_the_first_holds_the_event_lock_gets_409(
-    client, db, monkeypatch
+    client, db, monkeypatch, api_lock_timeout, api_ms
 ):
     """A 200 here would mark the event delivered while the first attempt can
     still roll back, and Stripe would never retry it."""
     b = _billing()
+    if api_ms is not None:
+        await api_lock_timeout(api_ms)
     monkeypatch.setattr(settings, "STRIPE_WEBHOOK_SECRET", _WEBHOOK_SECRET)
     monkeypatch.setattr(b, "_WEBHOOK_LOCK_TIMEOUT", "1s")
     user = await _trial_user(db)
@@ -882,9 +943,11 @@ async def test_a_duplicate_delivery_while_the_first_holds_the_event_lock_gets_40
             text("SELECT pg_advisory_xact_lock(4244, hashtext(:e))"), {"e": event_id}
         )
         payload, sig = _signed(_checkout_event(uid, event_id))
+        watchdog = _release_later(holder)
         resp = await client.post(
             "/billing/webhook", content=payload, headers={"stripe-signature": sig}
         )
+        watchdog.cancel()
         await holder.rollback()
 
     assert resp.status_code == 409, resp.text
@@ -978,6 +1041,182 @@ async def test_every_paid_checkout_offers_the_code_box(
     assert created[0]["allow_promotion_codes"] is True
     assert created[0]["payment_method_collection"] == "always"
     assert "discounts" not in created[0], "the backend must never apply a discount itself"
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_waiting_on_another_checkout_is_a_retryable_503_not_a_502(
+    client, db, monkeypatch, api_lock_timeout
+):
+    """The per-user checkout lock held elsewhere is contention, not a Stripe failure:
+    a 503 to retry, and no Customer or Session made while waiting."""
+    b = _billing()
+    created: list = []
+    _patch_checkout(monkeypatch, b, created=created)
+    customers: list = []
+    monkeypatch.setattr(
+        b.stripe.Customer, "create", lambda **kw: customers.append(kw) or {"id": "cus_x"}
+    )
+    user, token = await _starter_with_token(db)
+    price = _price("pro", "month")
+    await api_lock_timeout(500)
+
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(4243, hashtext(:u))"), {"u": str(user.id)}
+        )
+        watchdog = _release_later(holder)
+        r = await client.post(
+            "/billing/checkout", json={"price_id": price},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        watchdog.cancel()
+        await holder.rollback()
+
+    assert r.status_code == 503, r.text
+    assert r.headers["retry-after"] == "3"
+    assert r.headers["cache-control"] == "no-store"
+    assert created == [] and customers == []
+
+
+@pytest.mark.asyncio
+async def test_a_lock_timeout_saving_the_new_customer_expires_the_session_it_made(
+    client, db, monkeypatch, api_lock_timeout
+):
+    """The Session exists before the customer id is saved. A lock timeout on that
+    save certainly committed nothing, so the Session must not stay open for a
+    checkout that answered 503."""
+    b = _billing()
+    created: list = []
+    expired: list = []
+    _patch_checkout(monkeypatch, b, created=created, expired=expired)
+    user = await _trial_user(
+        db, plan="starter", records_limit=50, records_used=0, trial_ends_at=None,
+        stripe_customer_id=None,
+    )
+    token = create_secure_token(user.id)
+    price = _price("pro", "month")
+    await api_lock_timeout(500)
+
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(
+            text("SELECT id FROM users WHERE id = :u FOR UPDATE"), {"u": str(user.id)}
+        )
+        watchdog = _release_later(holder)
+        r = await client.post(
+            "/billing/checkout", json={"price_id": price},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        watchdog.cancel()
+        await holder.rollback()
+
+    assert r.status_code == 503, r.text
+    assert r.headers["retry-after"] == "3"
+    assert [c.get("customer") for c in created] == ["cus_promo"]
+    assert expired == ["cs_test_1"]
+    assert (await _reload(db, user.id)).stripe_customer_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_plan_change_that_waited_on_a_checkout_sees_the_customer_it_saved(
+    client, db, monkeypatch
+):
+    """The auth dependency loaded the user before the lock wait; the post-lock read
+    must return the committed row, not that pre-lock copy."""
+    b = _billing()
+    _stub_catalog_prices(monkeypatch, b)
+    asked: list = []
+
+    def _subs(**kw):
+        asked.append(kw.get("customer"))
+        return _List([])
+
+    monkeypatch.setattr(b.stripe.Subscription, "list", _subs)
+    user, token = await _starter_with_token(db)
+    await db.execute(
+        text("UPDATE users SET stripe_customer_id = NULL WHERE id = :u"), {"u": str(user.id)}
+    )
+    await db.commit()
+    from src.config.plans import get_plan
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as checkout:
+        await checkout.execute(
+            text("SELECT pg_advisory_xact_lock(4243, hashtext(:u))"), {"u": str(user.id)}
+        )
+        await checkout.execute(
+            text("UPDATE users SET stripe_customer_id = 'cus_saved' WHERE id = :u"),
+            {"u": str(user.id)},
+        )
+
+        async def _finish():
+            # Commit only once the plan change is queued on the lock, so its
+            # pre-lock copy of the user is the stale one the fix must refresh.
+            async with dbs.AsyncSessionLocal() as probe:
+                for _ in range(500):
+                    waiting = (await probe.execute(text(
+                        "SELECT count(*) FROM pg_locks "
+                        "WHERE locktype = 'advisory' AND NOT granted AND classid = 4243 "
+                        "  AND objid = ((hashtext(:u)::bigint + 4294967296) % 4294967296)::oid "
+                        "  AND database = (SELECT oid FROM pg_database "
+                        "                  WHERE datname = current_database())"
+                    ), {"u": str(user.id)})).scalar_one()
+                    if waiting:
+                        break
+                    await probe.rollback()
+                    await asyncio.sleep(0.01)
+                else:
+                    raise AssertionError("the plan change never waited on the lock")
+            await checkout.commit()
+
+        finisher = asyncio.create_task(_finish())
+        r = await client.post(
+            "/billing/change-plan",
+            json={"price_id": _price("agency", "month"),
+                  "expected_price": get_plan("agency")["price_monthly"]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        await finisher
+
+    assert asked == ["cus_saved"], (r.status_code, r.text, asked)
+
+
+@pytest.mark.asyncio
+async def test_a_plan_change_behind_a_held_billing_lock_is_a_503_and_touches_no_stripe(
+    client, db, monkeypatch
+):
+    """With the default API lock bound, a plan change queued behind another billing
+    operation gives up with the retryable 503 before any Stripe read or write."""
+    b = _billing()
+    _stub_catalog_prices(monkeypatch, b)
+    stripe_calls: list = []
+    for name in ("list", "modify", "retrieve"):
+        monkeypatch.setattr(b.stripe.Subscription, name,
+                            lambda *a, _n=name, **kw: stripe_calls.append(_n))
+    user, token = await _starter_with_token(db)
+    from src.config.plans import get_plan
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(4243, hashtext(:u))"), {"u": str(user.id)}
+        )
+        watchdog = _release_later(holder)
+        r = await client.post(
+            "/billing/change-plan",
+            json={"price_id": _price("agency", "month"),
+                  "expected_price": get_plan("agency")["price_monthly"]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        watchdog.cancel()
+        await holder.rollback()
+
+    assert r.status_code == 503, r.text
+    assert r.headers["retry-after"] == "3"
+    assert stripe_calls == []
 
 
 @pytest.mark.asyncio

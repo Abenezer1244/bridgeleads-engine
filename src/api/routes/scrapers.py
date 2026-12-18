@@ -1,6 +1,8 @@
 """Scraper config routes: CRUD for user's scraper configurations."""
 
+import asyncio
 import re
+import time
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -39,6 +41,7 @@ from src.api.schemas import (
     ScraperConfigUpdate,
     mask_webhook_url,
 )
+from src.api.task_publish import publish_durable
 from src.config.constants import (
     ACTIVE_STATUSES,
     BUSINESS_FEATURES_PLANS,
@@ -73,8 +76,49 @@ def _validate_tod_toggle(record_type: str, include_living_owner_tod: bool | None
 _COUNT_LABEL = re.compile(r"\d{1,7}(?:[.,]\d{1,3})*K?\+")
 
 
+# The public routes read the database at most once a minute per process: their sources change
+# hourly (sample) or on the canary's schedule (connectors), and anonymous traffic must not
+# become one database connection per request (R1b, Codex 2026-12-12). get_db opens its
+# connection on first use, so a cache hit, or a caller waiting for the one load, holds none.
+_PUBLIC_TTL_S = 60.0
+_PUBLIC_RETRY_S = 10.0
+_public_cache: dict[str, tuple[float, object]] = {}
+_public_failed_until: dict[str, float] = {}
+_public_locks: dict[str, asyncio.Lock] = {}
+
+
+async def _cached_public(name: str, load):
+    """``await load()`` at most once per _PUBLIC_TTL_S per process; concurrent callers wait for
+    the one load. A failed load serves the last good value for _PUBLIC_RETRY_S more; with none,
+    that caller gets the error and later ones a 503 for _PUBLIC_RETRY_S instead of each
+    retrying the database."""
+    hit = _public_cache.get(name)
+    if hit is not None and hit[0] > time.monotonic():
+        return hit[1]
+    async with _public_locks.setdefault(name, asyncio.Lock()):
+        now = time.monotonic()
+        hit = _public_cache.get(name)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+        if hit is None and _public_failed_until.get(name, 0.0) > now:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "Temporarily unavailable. Please try again shortly.",
+                                headers={"Retry-After": str(int(_PUBLIC_RETRY_S))})
+        try:
+            value = await load()
+        except Exception:
+            failed = time.monotonic()  # the pause starts when the load gave up, not began
+            if hit is not None:  # stale beats an error page; retried after _PUBLIC_RETRY_S
+                _public_cache[name] = (failed + _PUBLIC_RETRY_S, hit[1])
+                return hit[1]
+            _public_failed_until[name] = failed + _PUBLIC_RETRY_S
+            raise
+        _public_cache[name] = (time.monotonic() + _PUBLIC_TTL_S, value)
+        return value
+
+
 @router.get("/sample")
-async def sample_records(db: AsyncSession = Depends(get_db)) -> dict:
+async def sample_records(db: AsyncSession = Depends(get_db, scope="function")) -> dict:
     """Public endpoint: returns precomputed, sanitized sample records.
 
     Reads ONLY the public_sample_cache singleton (refreshed hourly by the
@@ -90,10 +134,13 @@ async def sample_records(db: AsyncSession = Depends(get_db)) -> dict:
 
     from src.workers.scheduler_helpers.public_cache import example_sample_records
 
-    row = await db.execute(
-        text("SELECT payload FROM public.public_sample_cache WHERE id = 1")
-    )
-    cached = row.scalar_one_or_none()
+    async def load():
+        row = await db.execute(
+            text("SELECT payload FROM public.public_sample_cache WHERE id = 1")
+        )
+        return row.scalar_one_or_none()
+
+    cached = await _cached_public("sample", load)
     # asyncpg may hand back jsonb as a dict or a JSON string depending on codecs;
     # normalize both. An unwarmed or malformed cache yields the zero stats.
     try:
@@ -403,9 +450,10 @@ async def create_scraper(
 
 @router.get("/connectors", response_model=list[ConnectorResponse])
 async def list_connectors(
+    request: Request,
     include_all: bool = False,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> list[ConnectorResponse]:
     """Return county connectors for the frontend county picker.
 
@@ -432,8 +480,13 @@ async def list_connectors(
     ADMIN-ONLY (audit 2026-09-25, C-1): it named every broken county to any
     anonymous caller. The default picker view stays public.
     """
-    if include_all:
-        await require_admin(await get_auth_context(credentials, db))
+    if include_all:  # admin view: request-aware auth, never cached
+        await require_admin(await get_auth_context(credentials, db, request=request))
+        return await _connector_list(db, include_all=True)
+    return await _cached_public("connectors", lambda: _connector_list(db, include_all=False))
+
+
+async def _connector_list(db: AsyncSession, include_all: bool) -> list[ConnectorResponse]:
     query = select(CountyConnector).where(CountyConnector.active)
     if not include_all:
         query = query.where(
@@ -1002,7 +1055,7 @@ async def set_scraper_csv_layout(
 async def create_connector(
     body: ConnectorCreate,
     current_user: CurrentUser,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> ConnectorResponse:
     """Add a new county connector. Agency plan only.
 
@@ -1147,9 +1200,13 @@ async def replay_dialer_push(
     job_id: str,
     current_user: CurrentUser,
     request: Request,
+    include_unknown: bool = False,
     db: AsyncSession = Depends(get_rls_db),
 ) -> dict:
     """Re-queue FAILED native-dialer (outbox) deliveries for a job.
+
+    ``include_unknown`` also re-sends contacts whose worker died mid-send, which may
+    already be in the dialer: off unless asked for.
 
     Native bulk-less dialers (e.g. PhoneBurner) deliver one contact per POST, so a
     job can finish with some contacts failed (rate-limit/401/outage). This resets
@@ -1187,14 +1244,17 @@ async def replay_dialer_push(
             .where(
                 DialerDelivery.job_id == job_id,
                 DialerDelivery.user_id == current_user.id,
-                DialerDelivery.status == "failed",
+                DialerDelivery.status.in_(
+                    ("failed", "unknown") if include_unknown else ("failed",)),
             )
-            .values(status="pending", last_error=None)
+            .values(status="pending", last_error=None, touched_at=func.now())
         )
     ).rowcount
     await db.commit()
     reset = int(reset or 0)
     if reset:
         from src.workers.dialer_outbox import process_dialer_outbox
-        process_dialer_outbox.delay(job_id)
+        # Not publish(): the rows are already committed as pending, and the sweep takes
+        # 30 minutes to find them, so this waits out the broker's retries off the loop.
+        await publish_durable(lambda: process_dialer_outbox.delay(job_id))
     return {"job_id": job_id, "replayed": reset}

@@ -11,7 +11,9 @@ Approach:
   5. Batch GIS enrichment for property + mailing addresses
 """
 
+import asyncio
 import re
+from datetime import datetime
 from typing import NoReturn
 
 from bs4 import BeautifulSoup, Tag
@@ -120,6 +122,12 @@ class PierceWAARMSScraper(BridgeScraper):
     Pass record_type to constructor to select which document checkboxes to use.
     """
 
+    # What scrape() needs to prove its result whole (see scrape_complete).
+    _grid_rows: frozenset[str] | set[str] = frozenset()
+    _parse_failures = 0
+    _row_excluded = False  # the row just mapped was dropped on purpose (names no person)
+    _detail_failures = 0
+
     # Maps record_type → (checkbox IDs, label)
     RECORD_TYPE_CONFIG: dict[str, dict] = {
         "probate": {
@@ -203,6 +211,7 @@ class PierceWAARMSScraper(BridgeScraper):
         all_records: list[ScrapedRecord] = []
         seen_hashes: set[str] = set()
         page_num = 0
+        self._grid_rows, self._parse_failures, self._detail_failures = set(), 0, 0
 
         while True:
             page_num += 1
@@ -250,13 +259,14 @@ class PierceWAARMSScraper(BridgeScraper):
         _logger.info("Parcel IDs found: %d/%d", parcels_found, len(all_records))
 
         # ── Batch GIS enrichment (50 parcels per API call) ────────────────────
+        gis_stats: dict = {"statewide_unreached": 0}
         parcel_records = [r for r in all_records if r.parcel_id and len(r.parcel_id) >= 10]
         _logger.info("Batch GIS enriching %d records with parcel IDs", len(parcel_records))
         if self.on_progress:
             self.on_progress(0, len(parcel_records), len(all_records), "enriching", unit="parcel")
         if parcel_records:
             parcel_ids = [r.parcel_id for r in parcel_records]
-            gis_results = batch_enrich_parcels_gis(parcel_ids, "pierce", "WA")
+            gis_results = batch_enrich_parcels_gis(parcel_ids, "pierce", "WA", stats=gis_stats)
             enriched_count = 0
             for record in parcel_records:
                 gis_data = gis_results.get(record.parcel_id)
@@ -271,6 +281,22 @@ class PierceWAARMSScraper(BridgeScraper):
             _logger.info("Batch GIS: %d/%d records enriched with addresses", enriched_count, len(parcel_records))
 
         _logger.info("Pierce WA %s — complete. %d records", self.DOC_TYPE_LABEL, len(all_records))
+        # Whole = as many DIFFERENT grid rows as the portal says exist (rows we chose to drop
+        # count), every row readable, every lead with its own instrument for the parcel pass
+        # (which keeps one lead per instrument), and no detail page or address lookup failed.
+        instruments = {(r.enrichment_data or {}).get("instrument_number") for r in all_records}
+        self.scrape_complete = (
+            str(getattr(self, "_record_count", "")) == str(len(self._grid_rows))
+            and not self._parse_failures and not self._detail_failures
+            and None not in instruments and len(instruments) == len(all_records)
+            and not gis_stats.get("county_unreached")
+            and not gis_stats.get("statewide_unreached"))
+        if not self.scrape_complete:
+            _logger.info("Pierce WA: not shareable (portal says %s; %d rows seen, %d unreadable; "
+                         "%d leads, %d instruments; %d detail failures)",
+                         getattr(self, "_record_count", "?"), len(self._grid_rows),
+                         self._parse_failures, len(all_records), len(instruments),
+                         self._detail_failures)
         return all_records
 
     # ─── Private helpers ──────────────────────────────────────────────────────
@@ -524,6 +550,8 @@ class PierceWAARMSScraper(BridgeScraper):
 
         found = 0
         option_failures = 0
+        late = verified = 0  # pending filings whose page never showed them / did
+        unlabelled = 0  # no parcel, and no visibly blank "Parcel Id:": perhaps not loaded
         attempted: set[str] = set()
         page_num = 0
 
@@ -557,40 +585,23 @@ class PierceWAARMSScraper(BridgeScraper):
                     """el => Array.from(el.options).map(o => ({v: o.value, t: o.text.trim()}))"""
                 )
 
+                options.sort(key=lambda o: o["t"] != first_inst)  # the one on screen first
                 for opt in options:
                     attempted.add(opt["t"])
                     try:
-                        await inst_select.select_option(value=opt["v"], timeout=3_000)
-                        await page.wait_for_load_state("load")
-                        await page.wait_for_timeout(200)
-
-                        # Click Legal Description tab
-                        await page.locator("span:has-text('Legal Description')").first.click(timeout=3_000)
-                        await page.wait_for_timeout(200)
-
-                        # Extract "Parcel Id:" from the tab content.
-                        # ARMS updated the Legal Description tab in 2026: the
-                        # "Parcel Id:" label is now a <th>, not a <td>, and the
-                        # value lives in the next sibling element (can be td or
-                        # th). Use nextElementSibling and query both tag types.
-                        parcel_id = await page.evaluate(r"""() => {
-                            const labels = document.querySelectorAll('td, th, span');
-                            for (const el of labels) {
-                                const t = el.textContent.trim();
-                                if (!/^Parcel\s*Id:?$/i.test(t)) continue;
-                                // Try next sibling first
-                                let val = '';
-                                if (el.nextElementSibling) {
-                                    val = el.nextElementSibling.textContent.trim();
-                                }
-                                // Fallback: parent's next cell
-                                if ((!val || val.length < 6) && el.parentElement && el.parentElement.nextElementSibling) {
-                                    val = el.parentElement.nextElementSibling.textContent.trim();
-                                }
-                                if (val && /^\d{6,}$/.test(val)) return val;
-                            }
-                            return null;
-                        }""")
+                        # A selection reloads the whole page, sometimes late: only a page
+                        # showing this filing's own instrument number is read. The one just
+                        # opened is never selected again.
+                        if opt["t"] != first_inst:
+                            await inst_select.select_option(value=opt["v"], timeout=3_000)
+                        parcel_id = await self._read_parcel(opt["t"])
+                        if parcel_id == _NOT_LANDED:
+                            parcel_id = None
+                            late += opt["t"] in inst_map
+                        elif opt["t"] in inst_map:
+                            verified += 1
+                        if parcel_id is None:
+                            unlabelled += 1
 
                         if parcel_id and parcel_id.strip():
                             target = inst_map.get(opt["t"])
@@ -625,9 +636,45 @@ class PierceWAARMSScraper(BridgeScraper):
         unreached = len(inst_map.keys() - attempted)
         if unreached:
             self._parcel_pass_failed(page_num, f"{unreached} pending row(s) never reached")
+        tried = len(inst_map.keys() & attempted)
+        if tried and not verified:
+            # Every lead would silently lose its parcel: the portal, or its page, changed.
+            self._parcel_pass_failed(page_num, f"none of {tried} filings ever opened")
+        self._detail_failures = option_failures + unlabelled
+        if late:
+            _logger.warning("  Detail pages: %d filing(s) never opened; those rows have no "
+                            "parcel", late)
         if option_failures:
             _logger.warning("  Detail pages: %d instrument(s) could not be read; those rows "
                             "have no parcel", option_failures)
+
+    async def _read_parcel(self, inst: str) -> str | None:
+        """Filing ``inst``'s parcel: digits, "" when its field is blank, None when its page has
+        no such field, _NOT_LANDED when the page never showed this filing."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _LANDING_POLLS * 0.2
+        found, matched, clicked, after = _NOT_LANDED, False, False, 0
+        while (left := deadline - loop.time()) > 0:
+            try:  # one call checks the filing and reads it: a reload cannot come in between.
+                # A reload the portal never answers blocks evaluate, hence the bound.
+                found = await asyncio.wait_for(self.page.evaluate(_READ_PARCEL_JS, inst), left)
+            except Exception:  # the page is being replaced, or never was: look again
+                found = _NOT_LANDED
+            if found and found != _NOT_LANDED:
+                return found
+            if found != _NOT_LANDED:  # this filing, with no parcel ("" or no field) yet
+                matched = True
+                if not clicked:  # perhaps filled in only on its tab, and late
+                    clicked = True
+                    if (left := deadline - loop.time()) > 0:
+                        await self.page.locator(_LEGAL_TAB).first.click(timeout=left * 1000)
+                    continue
+                after += 1
+                if after > _FIELD_POLLS:
+                    return found
+            await self.page.wait_for_timeout(min(200, max(0, deadline - loop.time()) * 1000))
+        # Out of time: "" is only ever confirmed above, after the whole field wait.
+        return None if matched else _NOT_LANDED
 
     def _parcel_pass_failed(self, page_num: int, what: str,
                             exc: Exception | None = None) -> NoReturn:
@@ -741,9 +788,13 @@ class PierceWAARMSScraper(BridgeScraper):
         for row in self._own_rows(data_table):
             if not self._is_grid_row(row):
                 continue  # header / spacer / nested chrome
+            self._grid_rows |= {row.get_text("|", strip=True)}
+            self._row_excluded = False
             record = self._map_row(row.find_all("td"))
             if record:
                 records.append(record)
+            elif not self._row_excluded:
+                self._parse_failures += 1  # unreadable, not a row we chose to drop
 
         return records
 
@@ -806,6 +857,7 @@ class PierceWAARMSScraper(BridgeScraper):
                     heirs = _strip_arms_plus(record.heirs)
                     oriented = orient_pre_foreclosure_party(party, heirs)
                     if oriented is None:
+                        self._row_excluded = bool(party or heirs)
                         # No person on either visible role — log (never silent) so a
                         # systematic borrower-behind-"(+)" loss is observable.
                         # P0-04: which roles were present, not the names.
@@ -831,6 +883,7 @@ class PierceWAARMSScraper(BridgeScraper):
                     record.party_name, record.heirs = orient_probate_party(
                         party, heirs, self.DOC_TYPE_LABEL
                     )
+                    self._row_excluded = bool(party or heirs) and not record.party_name
                 break
 
         # Legal description
@@ -846,6 +899,7 @@ class PierceWAARMSScraper(BridgeScraper):
 
         # Require valid date + party name
         if not record.date_recorded or not record.party_name:
+            self._row_excluded = self._row_excluded and _is_calendar_date(record.date_recorded)
             return None
 
         # Skip garbage
@@ -938,6 +992,41 @@ class PierceWAARMSScraper(BridgeScraper):
 # Signatures mirror the base constructor (record_type, doc_types) so inspect.
 # signature() in _run_scraper still sees both and forwards an explicit doc-type
 # selection (Pierce's ARMS checkbox narrowing).
+# ── the "Parcel Id:" field of a filing's Legal Description tab ──
+# Every detail page prints its own instrument number (seen live 2026-12-11); the parcel is in
+# the page's HTML on load. ARMS changed the label from <td> to <th> in 2026; the value is the
+# next sibling (td or th), or the parent's next cell.
+_NOT_LANDED = "~"
+_LANDING_POLLS = 50  # x 200 ms
+_FIELD_POLLS = 10  # x 200 ms: a page of this filing without the field yet
+_LEGAL_TAB = "span:has-text('Legal Description')"
+_INSTRUMENT_ID = "ctl00_cphNoMargin_f_oprTab_tmpl0_documentInfoList_ctl00_txtInstrumentNo"
+_READ_PARCEL_JS = "inst => {" + f"""
+    const shown = document.getElementById('{_INSTRUMENT_ID}');""" + r"""
+    if (!shown || shown.textContent.trim() !== inst) return '~';
+    const labels = [...document.querySelectorAll('td, th, span')]
+        .filter(el => /^Parcel\s*Id:?$/i.test(el.textContent.trim()));
+    const text = el => el ? el.textContent.trim() : '';
+    const below = el => el.parentElement && el.parentElement.nextElementSibling;
+    let blank = false;
+    for (const el of labels) {
+        const beside = el.nextElementSibling;
+        let val = text(beside);
+        if (beside && el.offsetParent !== null && !val) blank = true;  // hidden: open its tab
+        if (val.length < 6 && below(el)) val = text(below(el));
+        if (/^\d{6,}$/.test(val)) return val;
+    }
+    return blank ? '' : null;
+}"""
+
+
+def _is_calendar_date(text: str | None) -> bool:
+    try:
+        return bool(datetime.strptime(text or "", "%m/%d/%Y"))
+    except ValueError:
+        return False
+
+
 class PierceWAProbateScraper(PierceWAARMSScraper):
     def __init__(self, record_type: str = "probate", doc_types: list[str] | None = None):
         super().__init__(record_type=record_type, doc_types=doc_types)

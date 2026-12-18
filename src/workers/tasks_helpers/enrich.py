@@ -164,8 +164,13 @@ async def _run_scraper(
     record_type: str | None = None,
     doc_types: list | None = None,
     on_stage: "Callable[[str], None] | None" = None,
+    outcome: dict | None = None,
 ):
-    """Run the async scraper and stream progress logs back to Redis."""
+    """Run the async scraper and stream progress logs back to Redis.
+
+    ``outcome`` (optional out-param): ``complete`` is True only when the scraper proved its
+    result whole and gave no warning.
+    """
     # Pass record_type / doc_types ONLY to scrapers whose constructor accepts
     # them (template/partial scrapers may not). doc_types=None means legacy
     # behavior. An EXPLICIT selection (including the degenerate [] of a stale
@@ -197,8 +202,11 @@ async def _run_scraper(
 
         # A connector that merges several sources ships what succeeded when one source
         # fails, and says so here (e.g. King code violations). Customer-facing copy.
-        for warning in getattr(scraper, "scrape_warnings", None) or ():
+        warnings = getattr(scraper, "scrape_warnings", None) or ()
+        for warning in warnings:
             _publish_log(r, job_id, "warning", warning)
+        if outcome is not None:
+            outcome["complete"] = scraper.scrape_complete is True and not warnings
 
     return records
 

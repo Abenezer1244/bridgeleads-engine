@@ -35,7 +35,7 @@ from src.api.auth import (
     get_auth_context,
     require_plan,
     require_session,
-    verify_password,
+    verify_password_async,
 )
 from src.api.deps import get_rls_db
 from src.api.middleware import audit_log, rate_limit
@@ -133,7 +133,7 @@ async def _reauthenticate(request: Request, user: User, password: str) -> None:
     session from guessing the password through this endpoint.
     """
     await rate_limit(request, zone="auth", identifier=f"reauth:{user.id}")
-    if not verify_password(password, user.password_hash):
+    if not await verify_password_async(password, user.password_hash):
         audit_log(request, "reauth_failed", user.id)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -181,7 +181,7 @@ async def register(
     request: Request,
     response: Response,
     background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> TokenResponse | RegisterResponse:
     """Register a new account.
 
@@ -199,7 +199,7 @@ async def register(
 async def verify_email(
     body: VerifyEmailRequest,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> TokenResponse:
     """Redeem the email-verification link (EMAIL_VERIFICATION_ENABLED flow):
     validate the single-use token, create the account from the staged pending
@@ -211,7 +211,7 @@ async def verify_email(
 async def login(
     body: UserLogin,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> LoginResponse:
     return await _login_helpers.login_user(body, request, db)
 
@@ -220,7 +220,7 @@ async def login(
 async def login_mfa(
     body: MfaLoginRequest,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> LoginResponse:
     """Redeem the login MFA challenge (H2-P3): validate the short-lived challenge
     token from /auth/login, verify the 2nd factor, and — only on success — issue
@@ -233,7 +233,7 @@ async def login_mfa(
 async def login_break_glass(
     body: BreakGlassLoginRequest,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> LoginResponse:
     """Redeem an operator-issued break-glass code (H2-P5) when the authenticator
     is lost. Reuses the /auth/login challenge token (the password step was already
@@ -257,7 +257,7 @@ class RefreshRequest(BaseModel):
 async def refresh_token(
     body: RefreshRequest,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> TokenResponse:
     """Exchange a valid refresh token for a new access + refresh token pair."""
     return await _login_helpers.refresh_tokens(body, request, db)
@@ -484,7 +484,9 @@ async def list_my_sessions(
 ) -> list[SessionResponse]:
     """The user's signed-in devices, most recently active first."""
     current_fam = (ctx.payload or {}).get("fam")
-    rows = await _user_sessions.list_sessions(db, ctx.user.id, ctx.user.revoked_at)
+    rows = await _user_sessions.list_sessions(
+        db, ctx.user.id, ctx.user.revoked_at, ctx.user.credential_generation
+    )
     return [
         SessionResponse.model_validate(r).model_copy(update={"current": r.id == current_fam})
         for r in rows
@@ -542,17 +544,17 @@ async def request_email_change(
 ) -> dict:
     """Email a confirmation link to the new address. Same answer whether or not
     that address already has an account."""
+    user_id, authed = str(current_user.id), current_user.credential_generation
     await _reauthenticate(request, current_user, body.current_password)
-    user = (await db.execute(select(User).where(User.id == current_user.id))).scalar_one()
     await _email_change.request_email_change(
-        request, background_tasks, db, user, str(body.new_email), body.mfa_code
+        request, background_tasks, db, user_id, authed, str(body.new_email), body.mfa_code
     )
     return {"message": "Check the new address for a confirmation link. It expires in 1 hour."}
 
 
 @router.post("/email/confirm")
 async def confirm_email_change(
-    body: EmailChangeConfirm, request: Request, db: AsyncSession = Depends(get_db)
+    body: EmailChangeConfirm, request: Request, db: AsyncSession = Depends(get_db, scope="function")
 ) -> dict:
     """Redeem the emailed link. The token is the credential, so no session is
     needed (the link may be opened on another device). Signs out every session."""
@@ -571,8 +573,13 @@ async def delete_account(
     out every device and the API key now; signing in again and restoring undoes it."""
     if not settings.ACCOUNT_DELETION_ENABLED:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not Found")
-    user = await _account_deletion.lock_user(db, current_user.id)
-    await _reauthenticate(request, user, body.current_password)
+    # Password (and its Redis throttle) checked BEFORE the row lock, so neither a
+    # bcrypt nor a stalled Redis call holds the account; the lock then refuses the
+    # request if any credential change (a password change included, which bumps the
+    # generation) committed since this session was authenticated (Codex).
+    authed = current_user.credential_generation
+    await _reauthenticate(request, current_user, body.current_password)
+    user = await _account_deletion.lock_user(db, current_user.id, authed)
     purge_after = await _account_deletion.request_deletion(
         request, db, user, body.mfa_code, body.confirm_email
     )
@@ -588,8 +595,13 @@ async def restore_account(
 ) -> None:
     """Cancel a pending deletion. Never gated by ACCOUNT_DELETION_ENABLED: switching
     deletion off must not strand an account that is already pending."""
-    user = await _account_deletion.lock_user(db, current_user.id)
-    await _reauthenticate(request, user, body.current_password)
+    # Password (and its Redis throttle) checked BEFORE the row lock, so neither a
+    # bcrypt nor a stalled Redis call holds the account; the lock then refuses the
+    # request if any credential change (a password change included, which bumps the
+    # generation) committed since this session was authenticated (Codex).
+    authed = current_user.credential_generation
+    await _reauthenticate(request, current_user, body.current_password)
+    user = await _account_deletion.lock_user(db, current_user.id, authed)
     await _account_deletion.restore_deletion(request, db, user, body.mfa_code)
 
 
@@ -604,8 +616,13 @@ async def request_account_export(
     """Ask for a ZIP of this account's data. It is built within minutes and the link is
     emailed (and shown here) for 7 days. One per 24 h."""
     _account_export.require_enabled()
-    user = await _account_deletion.lock_user(db, current_user.id)
-    await _reauthenticate(request, user, body.current_password)
+    # Password (and its Redis throttle) checked BEFORE the row lock, so neither a
+    # bcrypt nor a stalled Redis call holds the account; the lock then refuses the
+    # request if any credential change (a password change included, which bumps the
+    # generation) committed since this session was authenticated (Codex).
+    authed = current_user.credential_generation
+    await _reauthenticate(request, current_user, body.current_password)
+    user = await _account_deletion.lock_user(db, current_user.id, authed)
     return await _account_export.request_export(request, db, user, body.mfa_code)
 
 
@@ -632,7 +649,9 @@ async def get_account_export_url(
     response.headers["Cache-Control"] = "no-store"  # a bearer link in the body
     export_id = _account_export.canonical_id(export_id)
     await rate_limit(request, zone="export", identifier=current_user.id)
-    url = await _account_export.download_url(db, str(current_user.id), export_id)
+    url = await _account_export.download_url(
+        db, str(current_user.id), export_id, current_user.credential_generation
+    )
     return AccountExportUrlResponse(url=url)
 
 
@@ -642,7 +661,7 @@ async def download_account_export(
     export_id: str,
     request: Request,
     token: str = "",
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     store=Depends(_account_export_store),
 ):
     """The export ZIP, streamed from storage. Token only (from /url or the email)."""
@@ -751,7 +770,7 @@ async def onboarding_status(
 async def logout(
     request: Request,
     body: LogoutRequest | None = None,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> None:
     """End THIS session: the access token (bearer), the refresh token (body), or both.
 
@@ -784,6 +803,12 @@ async def logout(
             pass
     if not presented:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+    # Once per session (its family, else the token), before the database: this route decodes
+    # its own tokens, so the shared auth dependency's account budget never sees it, and one
+    # session spending its budget cannot block another session's logout.
+    for session_key in {f"{p['sub']}:{p.get('fam') or p.get('jti')}"
+                        for p in presented if p.get("sub")}:
+        await rate_limit(request, zone="account_logout", identifier=session_key, bound=0.5)
 
     # Durable record FIRST: the session row is what refresh trusts, so even if
     # Redis fails below (or later evicts the markers) this session can never
@@ -814,30 +839,24 @@ async def logout(
 async def logout_all(
     request: Request,
     current_user: CurrentUser,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> None:
     # logout-all writes the user-revoke timestamp that every JWT decoder
     # checks. If Redis is unavailable, the revocation cannot take effect
     # — surface 503 so the caller knows to retry rather than report a
     # successful logout that did not actually log anyone out.
-    import redis.exceptions as _redis_exceptions
+    # Sessions, refresh tokens and the API key (whose auth path never consults
+    # revoked_at) end in ONE commit; the user re-issues a key via POST /api-key.
+    from src.api.middleware.auth_hardening import revoke_in_transaction
 
-    from src.api.middleware.auth_hardening import TokenBlacklist, revocation_unavailable_503
-    try:
-        await TokenBlacklist.revoke_all_for_user(current_user.id)
-    except _redis_exceptions.RedisError:
-        raise revocation_unavailable_503()
-    # Also revoke the API key. The API-key auth path has no issued-at to
-    # compare against the revoke timestamp, so clearing the hash is the only
-    # way logout-all ("kill all my credentials") can invalidate a leaked key.
-    # The user re-issues via POST /api-key. RedisError above already aborted,
-    # so reaching here means the JWT revoke landed.
-    result = await db.execute(select(User).where(User.id == current_user.id))
-    user = result.scalar_one_or_none()
-    if user is not None and user.api_key_hash is not None:
-        user.api_key_hash = None
-        await db.commit()
-    audit_log(request, "logout_all", current_user.id)
+    # Only at the generation this session was granted: a request that waited behind
+    # a newer credential change must not revoke what was issued after it (Codex).
+    user_id, authed = current_user.id, current_user.credential_generation
+    if await revoke_in_transaction(db, user_id, expected_generation=authed) is None:
+        await db.rollback()
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session revoked. Please sign in again.")
+    await db.commit()
+    audit_log(request, "logout_all", user_id)
 
 
 @router.post("/change-password", status_code=status.HTTP_204_NO_CONTENT)
@@ -863,8 +882,8 @@ async def change_password(
 # the encrypted secret + backup codes and revokes existing sessions.
 # mfa_secret_encrypted holds a Fernet token (src/utils/crypto), never the raw
 # secret. mfa_backup_codes rows are written under the RLS session with an
-# explicit user_id filter. revoke_all_for_user mirrors change-password's
-# fail-safe ordering (revoke before commit; 503 on Redis failure).
+# explicit user_id filter. Enable and disable sign out everywhere in the same
+# commit as the change (revoke_in_transaction).
 
 @router.get("/mfa/status", response_model=MfaStatusResponse)
 async def mfa_status(current_user: CurrentUser) -> MfaStatusResponse:
@@ -885,8 +904,9 @@ async def mfa_setup(
     Needs the password and a signed-in session (audit 2026-09-25, A-4): whoever
     enrolls the second factor controls the account, so a stolen session or a
     leaked API key must not be able to enroll one the owner does not hold."""
+    authed = current_user.credential_generation  # before any await (see _lock_user)
     await _reauthenticate(request, current_user, body.current_password)
-    return await _mfa_helpers.mfa_setup_secret(request, current_user, db)
+    return await _mfa_helpers.mfa_setup_secret(request, current_user, db, authed)
 
 
 @router.post("/mfa/enable", response_model=MfaEnableResponse)
@@ -918,7 +938,7 @@ async def forgot_password(
     body: ForgotPasswordRequest,
     request: Request,
     background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> dict:
     """A3: request a password-reset link.
 
@@ -938,7 +958,7 @@ async def forgot_password(
 async def reset_password(
     body: ResetPasswordRequest,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> dict:
     """A3: complete a password reset with a token from /forgot-password.
 
@@ -956,7 +976,7 @@ async def create_api_key(
     request: Request,
     current_user: Annotated[User, Depends(require_plan(*sorted(BUSINESS_FEATURES_PLANS)))],
     _session: Annotated[User, Depends(require_session)],
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> ApiKeyResponse:
     """Generate a new API key. The raw key is shown exactly once.
 
@@ -964,6 +984,8 @@ async def create_api_key(
     session (audit 2026-09-25, A-2): a stolen one-hour token, or a leaked key,
     must not be able to turn itself into a permanent credential.
     """
+    # Taken before any await: the mint below is conditional on this generation.
+    user_id, authed = current_user.id, current_user.credential_generation
     await _reauthenticate(request, current_user, body.current_password)
     raw_key, key_hash = generate_api_key()
 
@@ -972,17 +994,27 @@ async def create_api_key(
     # that lock and, under READ COMMITTED, re-checks this WHERE against the committed
     # row, so it cannot write a fresh key into an account that is now pending deletion
     # (API-key auth never consults revoked_at).
+    # Same for a password change/reset or sign-out-everywhere (they clear the key and
+    # bump the generation): the key is written only if the generation is still the
+    # one whose password was just re-verified (Codex).
     minted = await db.execute(
         update(User)
-        .where(User.id == current_user.id, User.deletion_state.is_(None))
+        .where(User.id == user_id, User.deletion_state.is_(None),
+               User.credential_generation == authed)
         .values(api_key_hash=key_hash)
     )
     if minted.rowcount == 0:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "This account is scheduled for deletion."
-        )
+        await db.rollback()
+        pending = (await db.execute(
+            select(User.deletion_state).where(User.id == user_id)
+        )).scalar_one_or_none()
+        if pending is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "This account is scheduled for deletion."
+            )
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session revoked. Please sign in again.")
 
-    audit_log(request, "api_key_created", current_user.id)
+    audit_log(request, "api_key_created", user_id)
     return ApiKeyResponse(api_key=raw_key)
 
 
@@ -990,7 +1022,7 @@ async def create_api_key(
 async def revoke_api_key(
     request: Request,
     current_user: Annotated[User, Depends(require_session)],
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> None:
     """Revoke the account's API key on its own (without signing out everywhere).
 
@@ -998,13 +1030,22 @@ async def revoke_api_key(
     act on itself. Takes effect on the next request, since the key is checked
     against this hash every time. 404 when there is no key to revoke.
     """
-    await rate_limit(request, zone="auth", identifier=f"api-key-revoke:{current_user.id}")
-    # Conditional + rowcount: two concurrent revokes cannot both report success.
+    user_id, authed = current_user.id, current_user.credential_generation
+    await rate_limit(request, zone="auth", identifier=f"api-key-revoke:{user_id}")
+    # Conditional + rowcount: two concurrent revokes cannot both report success, and
+    # a request authenticated before a sign-out-everywhere cannot clear the key a
+    # fresh session minted since (Codex).
     cleared = await db.execute(
         update(User)
-        .where(User.id == current_user.id, User.api_key_hash.is_not(None))
+        .where(User.id == user_id, User.api_key_hash.is_not(None),
+               User.credential_generation == authed)
         .values(api_key_hash=None)
     )
     if cleared.rowcount == 0:
+        generation = (await db.execute(
+            select(User.credential_generation).where(User.id == user_id)
+        )).scalar_one_or_none()
+        if generation != authed:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session revoked. Please sign in again.")
         raise HTTPException(status.HTTP_404_NOT_FOUND, "There is no API key to revoke.")
     audit_log(request, "api_key_revoked", current_user.id)

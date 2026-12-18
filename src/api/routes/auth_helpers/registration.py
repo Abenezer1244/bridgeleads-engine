@@ -25,9 +25,10 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.auth import hash_password
+from src.api.auth import create_token_pair, hash_password_async, password_work_slot
 from src.api.middleware import audit_log, once_per, rate_limit, release_once
 from src.api.schemas import RegisterResponse, TokenResponse, UserRegister, VerifyEmailRequest
+from src.api.task_publish import PublishBusyError, publish
 from src.config import settings
 from src.config.constants import (
     LEGAL_DOCUMENT_VERSIONS,
@@ -41,7 +42,7 @@ from src.utils.crypto import blind_index
 from src.utils.logger import email_fingerprint, setup_logger
 
 from .tokens import _VERIFY_TOKEN_EXPIRE_SECONDS, _decode_verify_token
-from .user_sessions import start_session
+from .user_sessions import stage_session
 
 _logger = setup_logger("api.auth.register")
 
@@ -113,14 +114,18 @@ async def _notify_existing_account(email: str) -> None:
         from src.utils.crypto import seal_task_args
         from src.workers.onboarding_emails import send_duplicate_signup_email
         # P0-04b: the address travels sealed, never as a plain broker argument.
-        send_duplicate_signup_email.delay(sealed=seal_task_args({"email": email}))
+        sealed = seal_task_args({"email": email})
+        await publish(lambda: send_duplicate_signup_email.delay(sealed=sealed))
+    except PublishBusyError:
+        # Definitely not sent: RELEASE the gate so an attempt within 24h can retry.
+        _logger.warning("dup-signup notify not published, publisher busy (fp=%s)", fp)
+        await release_once(key)
     except Exception as exc:  # noqa: BLE001 — never break the response on a broker blip
-        # The gate was claimed but the enqueue failed: RELEASE it so the next
-        # attempt within 24h can retry, and log a PII-safe warning (class only).
+        # Timeout or broker error: it may still be delivered, so the gate stays
+        # (a lost notice beats an email bomb). PII-safe log: class only.
         _logger.warning(
             "dup-signup notify enqueue failed (fp=%s): %s", fp, type(exc).__name__
         )
-        await release_once(key)
 
 
 async def _generate_referral_code(db: AsyncSession) -> str:
@@ -322,20 +327,23 @@ async def _register_user_legacy(
             detail="First and last name are required.",
         )
 
+    # Hash BEFORE any DB work, on both paths: the request holds no connection
+    # while it waits for a hash slot, and the existing-email path burns the same
+    # bcrypt cost as a real signup (A4 timing parity).
+    async with password_work_slot("signup"):
+        password_hash = await hash_password_async(body.password)
+
     # Check for duplicate — generic error (no user enumeration). The DB
     # UNIQUE(email_hmac) is the race-safe authority (IntegrityError catch below).
     existing = await db.execute(
         select(User).where(User.email_hmac == blind_index(body.email))
     )
     if existing.scalar_one_or_none():
-        # A4: constant-time parity with the success path — burn an equivalent
-        # bcrypt cost so latency can't distinguish a registered email from a new
-        # one (the generic message alone does not close the timing oracle).
-        hash_password(body.password)
         _logger.info(
             "register rejected: account already exists (fp=%s)",
             email_fingerprint(body.email),
         )
+        await db.rollback()  # hold no connection while the notice waits on the broker
         await _notify_existing_account(body.email)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -350,7 +358,7 @@ async def _register_user_legacy(
             email=body.email,
             first_name=body.first_name,
             last_name=body.last_name,
-            password_hash=hash_password(body.password),
+            password_hash=password_hash,
             referred_by_id=referred_by_id,
             referral_code=referral_code,
         )
@@ -373,9 +381,13 @@ async def _register_user_legacy(
     await _record_legal_acceptance(
         db, user.id, body.accepted_terms_version, body.accepted_privacy_version, "register"
     )
+    # Fresh password-only session (H2-P5): amr=["pwd"], auth_time=now (default). The
+    # session row commits WITH the account: a failure leaves neither, never an account
+    # the client was told does not exist (a second connection after the commit could
+    # be refused under load, answering 503 for a created account).
+    fam = await stage_session(db, request, user.id, cg=0)  # a new account
+    token, refresh = create_token_pair(user.id, amr=["pwd"], fam=fam, cg=0)
     await db.commit()
-    # Fresh password-only session (H2-P5): amr=["pwd"], auth_time=now (default).
-    token, refresh = await start_session(db, request, user.id, amr=["pwd"])
     audit_log(request, "register", user.id)
 
     # Welcome email (failure must not break registration). It is commercial, so it
@@ -418,12 +430,14 @@ async def _register_user_verified(
     # The neutral 200 status (vs the legacy 201): set it on BOTH the existing and
     # the new path so they are identical.
     response.status_code = status.HTTP_200_OK
+    # Timing parity: both paths burn one bcrypt, before any DB work.
+    async with password_work_slot("signup"):
+        await hash_password_async(_TIMING_DUMMY_PASSWORD)
 
     existing = await db.execute(
         select(User).where(User.email_hmac == blind_index(body.email))
     )
     if existing.scalar_one_or_none():
-        hash_password(_TIMING_DUMMY_PASSWORD)  # timing parity with the new path
         _logger.info(
             "register (verify flow) rejected: account already exists (fp=%s)",
             email_fingerprint(body.email),
@@ -447,7 +461,6 @@ async def _register_user_verified(
     # submitting this address lands in a SEPARATE row whose link is emailed to the
     # address owner; first verification wins via UNIQUE(users.email_hmac) and
     # siblings drop at verify.
-    hash_password(_TIMING_DUMMY_PASSWORD)  # timing parity with the existing path
     pending = PendingRegistration(
         id=str(uuid.uuid4()),
         email=body.email,  # @validates fills email_hmac
@@ -504,6 +517,28 @@ async def verify_user_email(
             detail="Invalid or expired verification link.",
         )
 
+    # A used (or expired) link costs no bcrypt: confirm the pending row is still
+    # redeemable first, and end that read so the hash wait holds no connection.
+    # The fresh read below stays the authority; concurrent clicks may each pay
+    # one hash, and UNIQUE(users.email_hmac) still allows only one account.
+    still_pending = (
+        await db.execute(
+            select(PendingRegistration.id).where(
+                PendingRegistration.id == pending_id,
+                PendingRegistration.expires_at > datetime.now(UTC),
+            )
+        )
+    ).scalar_one_or_none()
+    await db.rollback()
+    if still_pending is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired verification link.",
+        )
+    # A refused request (503) has not touched the single-use link.
+    async with password_work_slot("signup"):
+        password_hash = await hash_password_async(body.new_password)
+
     now = datetime.now(UTC)
     res = await db.execute(
         select(PendingRegistration).where(
@@ -544,7 +579,7 @@ async def verify_user_email(
             email=email,
             first_name=first_name,
             last_name=last_name,
-            password_hash=hash_password(body.new_password),
+            password_hash=password_hash,
             referred_by_id=referred_by_id,
             referral_code=referral_code,
         )
@@ -583,9 +618,10 @@ async def verify_user_email(
         db, user.id, body.accepted_terms_version, body.accepted_privacy_version,
         "verify_email",
     )
+    # The session row commits with the account and the spent link (see the legacy flow).
+    fam = await stage_session(db, request, user.id, cg=0)  # a new account
+    token, refresh = create_token_pair(user.id, amr=["pwd"], fam=fam, cg=0)
     await db.commit()
-
-    token, refresh = await start_session(db, request, user.id, amr=["pwd"])
     audit_log(request, "register_verified", user.id)
 
     # Welcome email (failure must not break verification). In the threadpool, as

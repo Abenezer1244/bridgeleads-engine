@@ -16,14 +16,8 @@ from src.workers.scheduler_helpers.batch import BATCH_HARD_FORCE_MINUTES, BATCH_
 
 _logger = setup_logger("worker.scheduler")
 
-# Cap how many stuck jobs one watchdog tick re-delivers. Without a bound, a large
-# orphan burst (the prod incident was 105) or a sustained worker backlog would
-# re-`delay()` EVERY matching row on EVERY 5-min tick — the CAS dedupes execution,
-# but the broker queue depth / Redis memory are not deduped, so unbounded
-# re-delivery is an amplification vector. 500 drains the known incident in one
-# tick with headroom; anything beyond is picked up (oldest-first) over the next
-# few cycles since the rows persist until claimed.
-_WATCHDOG_REDELIVER_LIMIT = 500
+# Dead runs re-queued in one watchdog tick.
+_WATCHDOG_REQUEUE_LIMIT = 500
 
 # Lag-aware canary: historical fallback windows as (days_ago_start, days_ago_end).
 # When the current-week probe returns 0 records for a NON-healthy connector, we
@@ -165,11 +159,11 @@ def _watchdog_stuck_jobs_impl() -> None:
     taken from the SELECT can only land on a row that has not changed since. See
     that helper for what the guard covers and the cancel-resurrection bug it closes.
     """
-    from sqlalchemy import and_, or_, select
+    from sqlalchemy import and_, func, or_, select
 
     from src.db.models import Job
     from src.db.session import system_sync_session
-    from src.workers.tasks import run_scrape_job
+    from src.workers.scheduler_helpers.dispatch import redeliver
 
     now = datetime.now(UTC)
     # A live worker beats every ~60s; 15min of silence = the worker is genuinely
@@ -198,103 +192,55 @@ def _watchdog_stuck_jobs_impl() -> None:
                 Job.id, Job.status, Job.retry_count, Job.started_at,
                 Job.user_id, Job.scraper_config_id,
             ).where(
+                Job.status.in_(STUCK_CHECK_STATUSES),
                 or_(
+                    # Heartbeat present and STALE → worker genuinely gone.
+                    # A live worker beats every ~60s, so a healthy long
+                    # job never matches this no matter its total runtime.
+                    Job.last_heartbeat_at < heartbeat_cutoff,
+                    # No heartbeat yet (pre-deploy / not-yet-beat): fall
+                    # back to the conservative started_at cutoff (>65min
+                    # Celery hard limit) so a live long job is never
+                    # falsely re-queued. NULL started_at is the zombie
+                    # case below, not this one.
                     and_(
-                        Job.status.in_(STUCK_CHECK_STATUSES),
-                        or_(
-                            # Heartbeat present and STALE → worker genuinely gone.
-                            # A live worker beats every ~60s, so a healthy long
-                            # job never matches this no matter its total runtime.
-                            Job.last_heartbeat_at < heartbeat_cutoff,
-                            # No heartbeat yet (pre-deploy / not-yet-beat): fall
-                            # back to the conservative started_at cutoff (>65min
-                            # Celery hard limit) so a live long job is never
-                            # falsely re-queued. NULL started_at is the zombie
-                            # case below, not this one.
-                            and_(
-                                Job.last_heartbeat_at.is_(None),
-                                Job.started_at < stuck_cutoff,
-                            ),
-                            # Zombie: never got a started_at, but was created
-                            # more than 10 minutes ago. A legitimate job goes
-                            # from pending → queued → probing within seconds.
-                            (Job.started_at.is_(None))
-                            & (Job.created_at < queued_cutoff),
-                        ),
+                        Job.last_heartbeat_at.is_(None),
+                        Job.started_at < stuck_cutoff,
                     ),
-                    # Stranded retry (Codex P2): a job a PRIOR watchdog cycle reset
-                    # to 'pending' whose re-enqueue failed (commit-before-delay +
-                    # broker hiccup). Fresh pending jobs (retry_count 0) are still
-                    # excluded — they may legitimately wait for capacity — but a
-                    # watchdog RETRY (retry_count > 0) sitting 'pending' too long was
-                    # likely stranded; re-pick it. Safe to re-enqueue: run_scrape_job's
-                    # atomic pending->queued claim dedupes if one is actually in flight.
-                    and_(
-                        Job.status == "pending",
-                        Job.retry_count > 0,
-                        Job.started_at.is_(None),
-                        or_(
-                            and_(Job.next_retry_at.is_(None), Job.created_at < stuck_cutoff),
-                            # A backed-off retry is stranded once its due time is well
-                            # past: its countdown delivery was lost (the claim now
-                            # refuses early ones). Keyed on the due time, not on
-                            # created_at, so a young job is not left pending for an hour.
-                            Job.next_retry_at < queued_cutoff,
-                        ),
-                    ),
-                    # Orphaned fresh pending (enqueue-before-commit race): a job
-                    # whose Celery message was consumed before its row committed
-                    # 'pending' got rowcount=0 on the worker's atomic claim and
-                    # was stranded — OR a post-fix broker publish that failed
-                    # after commit-then-enqueue. retry_count==0 fresh pending is
-                    # normally EXCLUDED (it may legitimately wait for capacity),
-                    # but one created > 10 min ago that never got a started_at was
-                    # never claimed. Re-deliver it; the worker's atomic
-                    # pending->queued CAS dedupes if a worker is about to pick it
-                    # up. This is the backstop for the 105-orphan prod incident.
-                    and_(
-                        Job.status == "pending",
-                        Job.retry_count == 0,
-                        Job.started_at.is_(None),
-                        Job.created_at < queued_cutoff,
-                    ),
-                )
+                    # Zombie: never got a started_at, but was created
+                    # more than 10 minutes ago. A legitimate job goes
+                    # from pending → queued → probing within seconds.
+                    (Job.started_at.is_(None))
+                    & (Job.created_at < queued_cutoff),
+                ),
             )
             .order_by(Job.created_at.asc())
-            .limit(_WATCHDOG_REDELIVER_LIMIT)
+            .limit(_WATCHDOG_REQUEUE_LIMIT)
+            ).all()
+        ]
+        # Jobs left waiting: their message may be lost (a failed publish, one consumed
+        # before the row committed, a worker that died holding a retry's). Re-sent as they
+        # are: no attempt was made, so no retry is spent. Read apart from dead runs, which
+        # a shared oldest-first limit hid behind a backlog, and without a limit (one active
+        # job per config), so jobs already re-sent cannot hide one that was not.
+        waiting = [
+            (str(jid), retry_count) for jid, retry_count in db.execute(
+                select(Job.id, Job.retry_count)
+                .where(
+                    Job.status == "pending",
+                    Job.started_at.is_(None),
+                    # A backed-off retry counts from its due time, not its creation.
+                    func.coalesce(Job.next_retry_at, Job.created_at) < queued_cutoff,
+                )
+                .order_by(Job.created_at.asc())
             ).all()
         ]
 
-        requeued_ids: list[str] = []
+        requeued: list[tuple[str, int]] = []
         # M6: alert payloads queued here, dispatched only after the loop, and only
         # for rows whose guarded write actually landed.
         pending_alerts: list[tuple[str, str, str, str]] = []
         for job in stuck_jobs:
-            # A stranded retry (already 'pending' with retry_count>0, never started):
-            # a PRIOR cycle already counted this retry; its enqueue just didn't land.
-            # Re-deliver it WITHOUT bumping retry_count or failing on count — else,
-            # under broker/worker backlog where created_at stays old, every tick
-            # would burn a retry and fail the job before it ever ran (Codex P2). The
-            # atomic claim dedupes if a worker is actually about to pick it up.
-            if job.status == "pending" and job.retry_count > 0 and job.started_at is None:
-                requeued_ids.append(job.id)
-                _logger.warning(
-                    "Watchdog: re-enqueueing stranded retry job %s (attempt %d/3)",
-                    job.id, job.retry_count,
-                )
-                continue
-            # Orphaned fresh pending (enqueue-before-commit race / failed publish):
-            # re-deliver WITHOUT bumping retry_count — no scrape attempt was ever
-            # made, so this is delivery repair, not a retry. The atomic claim
-            # dedupes if a worker is concurrently picking it up.
-            if job.status == "pending" and job.retry_count == 0 and job.started_at is None:
-                requeued_ids.append(job.id)
-                _logger.warning(
-                    "Watchdog: re-delivering orphaned pending job %s "
-                    "(enqueue-before-commit race; no retry burned)",
-                    job.id,
-                )
-                continue
             if job.retry_count < 3:
                 stuck_minutes = (
                     int((datetime.now(UTC) - job.started_at).total_seconds() / 60)
@@ -338,7 +284,7 @@ def _watchdog_stuck_jobs_impl() -> None:
                     last_progress_at=None,
                 ):
                     continue
-                requeued_ids.append(job.id)
+                requeued.append((str(job.id), job.retry_count + 1))
                 _logger.warning(
                     "Watchdog: re-queued stuck job %s (attempt %d/3, stuck for %s min)",
                     job.id,
@@ -380,23 +326,11 @@ def _watchdog_stuck_jobs_impl() -> None:
     # first guarantees the worker sees 'pending' and can claim it (Codex P2).
     # _recovery_cas commits per job, so every id in this list is durably 'pending'.
     #
-    # Ids only reach this list when their guarded write FIRED, so the watchdog can
-    # no longer enqueue a job it did not actually re-queue. The two re-deliver
-    # branches above add ids without writing at all; if such a job was cancelled
-    # between the SELECT and here, the pending-only claim CAS makes the delivery a
-    # no-op, which is the behaviour that branch has always relied on.
-    #
-    # A per-job try/except keeps one broker failure from aborting the rest; anything
-    # that fails here stays committed 'pending' with retry_count>0 and is re-picked
-    # by the next cycle's stranded-retry branch above.
-    for jid in requeued_ids:
-        try:
-            run_scrape_job.delay(jid)
-        except Exception:  # noqa: BLE001 — committed 'pending'; re-picked next cycle
-            _logger.warning(
-                "watchdog: re-enqueue of %s failed (will re-pick next cycle)",
-                jid, exc_info=True,
-            )
+    # A re-queued id is here only because its guarded write fired. A waiting job cancelled
+    # since the SELECT is a no-op delivery (the claim is pending-only). A failed send
+    # stays 'pending' and is re-picked by a later tick.
+    redeliver(requeued)
+    redeliver(waiting)
 
     # M6: dispatch alerts only after the write durably landed (Codex P2) — never for
     # state that didn't commit, and never burning a cooldown on a fail that the CAS

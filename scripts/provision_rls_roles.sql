@@ -135,6 +135,10 @@ GRANT SELECT, INSERT, DELETE ON pending_registrations TO bridgeleads_app;
 -- checks and records handled event ids in its own transaction. Not tenant data.
 -- Append-only: no UPDATE, no DELETE.
 GRANT SELECT, INSERT ON stripe_webhook_events TO bridgeleads_app;
+-- mfa_challenge_claims (184): MFA / break-glass redeem claims a challenge jti
+-- (INSERT ... RETURNING) in the transaction that spends the factor. Not tenant
+-- data. Append-only for the app: no UPDATE, no DELETE (the beat purges).
+GRANT SELECT, INSERT ON mfa_challenge_claims TO bridgeleads_app;
 
 -- contact_lookup_* (migration 101): the "look up contacts" action ledger.
 -- The API creates an action and its quoted set at confirm time and reads the
@@ -200,6 +204,7 @@ REVOKE INSERT, DELETE ON dialer_deliveries FROM bridgeleads_app;
 REVOKE INSERT, DELETE ON notifications FROM bridgeleads_app;
 -- stripe_webhook_events (095): append-only ledger.
 REVOKE UPDATE, DELETE ON stripe_webhook_events FROM bridgeleads_app;
+REVOKE UPDATE, DELETE ON mfa_challenge_claims FROM bridgeleads_app;
 -- contact_lookup_* (101): no DELETE anywhere; no UPDATE on verdicts or
 -- events. The action's table-wide UPDATE revoke is NOT here: it has to run
 -- before the column grant, so it lives with the grants above.
@@ -331,6 +336,11 @@ GRANT DELETE ON mfa_backup_codes, mfa_break_glass_codes TO bridgeleads_system;
 -- (outbox send) and the hourly purge DELETEs expired rows. SELECT/UPDATE come
 -- from the ALL TABLES grant above; DELETE is granted explicitly here.
 GRANT DELETE ON pending_registrations TO bridgeleads_system;
+-- mfa_challenge_claims (184): the hourly beat deletes expired claims.
+GRANT SELECT ON mfa_challenge_claims TO bridgeleads_system;
+GRANT DELETE ON mfa_challenge_claims TO bridgeleads_system;
+-- ...and nothing the ALL TABLES grant above handed it: the claims are the API's.
+REVOKE INSERT, UPDATE ON mfa_challenge_claims FROM bridgeleads_system;
 -- pending_email_changes (111): the beat drainer SELECTs + UPDATEs the confirmed
 -- rows' outbox state. Explicit because the ALL TABLES grant above does not cover
 -- a table created after it ran. Nothing on user_avatars / user_sessions.
@@ -401,6 +411,9 @@ BEGIN
         GRANT USAGE ON SCHEMA public TO bridgeleads_purge;
         GRANT SELECT (id, is_active, deletion_state) ON users TO bridgeleads_purge;
         GRANT UPDATE (deletion_state) ON users TO bridgeleads_purge;
+        -- claim_account_deletion bumps the credential version (184).
+        GRANT SELECT (credential_generation), UPDATE (credential_generation)
+              ON users TO bridgeleads_purge;
         GRANT SELECT, INSERT, UPDATE ON account_deletions TO bridgeleads_purge;
         GRANT SELECT, INSERT ON consumed_trial_emails TO bridgeleads_purge;
         GRANT EXECUTE ON FUNCTION request_account_deletion(),

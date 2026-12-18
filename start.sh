@@ -1,5 +1,12 @@
 #!/bin/sh
-echo "start.sh: RAILWAY_SERVICE_NAME=${RAILWAY_SERVICE_NAME:-unset}"
+# SERVICE_ROLE (api, worker or beat) lets a service of any name run as that role, e.g. a
+# second worker service. Unset: the Railway service name decides, as before.
+echo "start.sh: RAILWAY_SERVICE_NAME=${RAILWAY_SERVICE_NAME:-unset} SERVICE_ROLE=${SERVICE_ROLE:-unset}"
+case "${SERVICE_ROLE:-}" in
+  ""|api|worker|beat) ;;
+  *) echo "SERVICE_ROLE must be api, worker or beat; refusing to start"; exit 1 ;;
+esac
+ROLE="${SERVICE_ROLE:-$RAILWAY_SERVICE_NAME}"
 
 # ─── Worker concurrency (configurable via env) ──────────────────────────────
 # WORKER_CONCURRENCY: how many parallel scrape tasks per worker instance.
@@ -53,7 +60,7 @@ wait_for_schema() {
   fi
 }
 
-if [ "$RAILWAY_SERVICE_NAME" = "worker" ]; then
+if [ "$ROLE" = "worker" ]; then
   wait_for_schema worker
   echo "Starting Celery worker (concurrency=$CONCURRENCY, queues=$QUEUES)..."
 
@@ -82,7 +89,7 @@ if [ "$RAILWAY_SERVICE_NAME" = "worker" ]; then
     --queues="$QUEUES" \
     --hostname="worker-${RAILWAY_REPLICA_ID:-0}@%h" \
     --max-tasks-per-child=3
-elif [ "$RAILWAY_SERVICE_NAME" = "beat" ]; then
+elif [ "$ROLE" = "beat" ]; then
   wait_for_schema beat
   echo "Starting Celery beat scheduler..."
   exec celery -A src.workers beat --loglevel=info --scheduler celery.beat.PersistentScheduler

@@ -84,7 +84,7 @@ def test_recovery_reenqueues_a_pending_child_past_90_but_not_past_the_hard_cap(m
     from src.workers.scheduler import batch_recovery_sweep
 
     delivered: list[str] = []
-    monkeypatch.setattr(tasks.run_scrape_job, "delay", lambda jid, *a, **k: delivered.append(str(jid)))
+    monkeypatch.setattr(tasks.run_scrape_job, "apply_async", lambda args, **k: delivered.append(args[0]))
     _, (mid,) = _run_with(120, ["pending"])
     _, (late,) = _run_with(BATCH_HARD_FORCE_MINUTES + 5, ["pending"])
     try:
@@ -103,7 +103,7 @@ def test_the_stuck_batch_alert_waits_for_the_hard_cap(monkeypatch):
     retrying, _ = _run_with(4 * 60, ["pending"])
     found = _alert_stuck_batch_runs(now)
     assert retrying not in found
-    assert retrying in _alert_stuck_batch_runs(now + timedelta(hours=4))
+    assert retrying in _alert_stuck_batch_runs(now + timedelta(hours=24))
 
 
 def test_a_child_finishing_during_a_forced_finalize_reads_done():

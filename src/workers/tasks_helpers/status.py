@@ -88,31 +88,48 @@ _RESERVATION_STILL_HELD = reservation_is_current_sql(
     rolling="false",
 )
 
-# Delivery download links: prefer a revocable app download-token URL (honors
-# logout-all + the jti blacklist, scoped to user+job) over a raw 48h R2
-# presigned bearer URL sitting in an inbox. Falls back to the presigned URL
-# only until settings.API_BASE_URL is configured, so delivery never breaks.
+# Delivery download links: always a revocable app download-token URL bound to the
+# owner's credential generation (scoped to user+job, honors the jti blacklist),
+# never a raw storage presign. Requires settings.API_BASE_URL.
 _DELIVERY_TOKEN_TTL = 172800  # 48h — matches the prior presigned URL lifetime
 
 
-def _delivery_download_url(job_id: str, user_id, object_key: str, exporter) -> str:
-    if settings.API_BASE_URL:
-        from src.api.download_tokens import mint_download_token
-        token = mint_download_token(str(user_id), job_id, ttl_seconds=_DELIVERY_TOKEN_TTL)
-        return f"{settings.API_BASE_URL.rstrip('/')}/jobs/{job_id}/download?token={token}"
-    # API_BASE_URL unset: the only remaining path is the raw R2/S3 presign, which
-    # 401s in production (the R2 S3 presign keypair is broken — see BACKLOG §4).
-    # Fail the delivery LOUDLY instead of emailing the customer a dead link they
-    # only notice days later: a failed job is visible to ops (M6 alerting) and
-    # retryable, whereas a silent 401 link looks successful internally. This
-    # guard is naturally worker-scoped (only the worker mints delivery links).
-    if settings.ENVIRONMENT.strip().lower() == "production":
+def delivery_snapshot(db, config_id) -> tuple[dict, int, str]:
+    """A config's delivery destinations, its owner's credential generation and plan,
+    read together in ONE statement right before a channel is sent, so a destination
+    the owner removed and then signed out everywhere can never get a link carrying
+    the new generation, and a plan change is seen (Codex). Nothing to deliver ({})
+    if the config is gone or the owner is inactive or being deleted."""
+    from sqlalchemy import select
+
+    from src.db.models import ScraperConfig, User
+
+    row = db.execute(
+        select(ScraperConfig.deliver, User.credential_generation, User.plan)
+        .join(User, User.id == ScraperConfig.user_id)
+        .where(ScraperConfig.id == config_id, User.is_active, User.deletion_state.is_(None))
+    ).first()
+    if row is None:
+        return {}, 0, "starter"
+    return (row.deliver or {}), row.credential_generation, (row.plan or "starter")
+
+
+def _delivery_download_url(job_id: str, user_id, cg: int) -> str:
+    """The app download link for a delivered job, bound to the owner's generation
+    `cg` from the same delivery_snapshot read as the destination: it dies with any
+    sign-out-everywhere after it, by version. Raises when API_BASE_URL is unset, in
+    every environment: the only alternative is a raw storage presign that no
+    revocation can reach (and that 401s in production) (Codex)."""
+    if not settings.API_BASE_URL:
         raise RuntimeError(
-            "API_BASE_URL is required in production to mint delivery download "
-            "links; the R2/S3 presign fallback is broken in prod (401). Set "
-            "API_BASE_URL on the Railway worker service."
+            "API_BASE_URL is required to mint delivery download links; there is no "
+            "storage-presign fallback (it cannot be revoked). Set API_BASE_URL on the "
+            "worker service."
         )
-    return exporter.get_download_url(object_key, expires_in=_DELIVERY_TOKEN_TTL)
+    from src.api.download_tokens import mint_download_token
+
+    token = mint_download_token(str(user_id), job_id, ttl_seconds=_DELIVERY_TOKEN_TTL, cg=cg)
+    return f"{settings.API_BASE_URL.rstrip('/')}/jobs/{job_id}/download?token={token}"
 
 
 class JobUpdateFields(TypedDict, total=False):
@@ -787,8 +804,57 @@ def retry_not_due(db, job_id: str) -> bool:
         {"j": str(job_id), "g": RETRY_CLAIM_GRACE_S}).first())
 
 
-def claim_attempt(db, job_id: str) -> AttemptToken | None:
+class AtShare(NamedTuple):
+    """claim_attempt's answer when the job is due but its account already runs its
+    share: nothing changed. ``retry_count`` is the generation seen under the lock."""
+
+    retry_count: int
+
+
+def retry_due_clause():
+    """SQL: a pending job's backed-off retry may start now (the claim's own rule).
+
+    A backed-off retry may not START before its wait is over: a duplicate or early
+    Celery delivery is a no-op, the countdown delivery claims on time, and the
+    stranded-retry watchdog re-enqueues it if that message is lost. The grace
+    absorbs worker-vs-DB clock skew on the countdown's ETA."""
+    from sqlalchemy import func, or_, text
+
+    from src.db.models import Job
+
+    return or_(Job.next_retry_at.is_(None),
+               Job.next_retry_at <= func.now() + text(f"interval '{RETRY_CLAIM_GRACE_S} seconds'"))
+
+
+def account_slot_cap() -> int | None:
+    """Most scrapes one account may run at once: half the slots, at least one."""
+    total = settings.SCRAPE_SLOTS_TOTAL
+    return max(1, total // 2) if total > 0 else None
+
+
+def account_slots_busy(db, user_id) -> int:
+    """Started runs of this account that still hold a worker (Job.holds_run_slot
+    minus the jobs that are only waiting)."""
+    from sqlalchemy import func, select
+
+    from src.db.models import Job
+
+    return db.execute(
+        select(func.count()).select_from(Job).where(
+            Job.user_id == str(user_id), Job.status != "pending", Job.holds_run_slot())
+    ).scalar_one()
+
+
+def claim_attempt(db, job_id: str, *, user_id=None, cap: int | None = None,
+                  generation: int | None = None) -> AttemptToken | AtShare | None:
     """The claim above, returning the whole attempt token (see AttemptToken).
+
+    With ``cap``, the account's share is checked in the same transaction: an
+    advisory lock per account serializes its claims, then its busy runs are
+    counted (a separate statement, so the count sees a claim committed while this
+    one waited). At the cap, a job that is otherwise claimable gets AtShare and
+    nothing changes. With ``generation`` (a share wake-up's), only that retry
+    generation of the job can be claimed.
 
     ``started_at`` and ``retry_count`` both come from the claim UPDATE's own
     RETURNING, so they are the values of the row this attempt won, never a separate
@@ -796,21 +862,26 @@ def claim_attempt(db, job_id: str) -> AttemptToken | None:
     claim_job_for_attempt for why). run_scrape_job uses this;
     ``claim_job_for_attempt`` stays for older callers.
     """
-    from sqlalchemy import func, or_, text, update
+    from sqlalchemy import func, text, update
 
     from src.db.models import Job
 
+    claimable = [Job.id == job_id, Job.status == "pending", retry_due_clause()]
+    if generation is not None:
+        claimable.append(Job.retry_count == generation)
+    if cap is not None:
+        claimable.append(Job.user_id == str(user_id))
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                   {"k": f"scrape-share:{user_id}"})
+        if account_slots_busy(db, user_id) >= cap:
+            from sqlalchemy import select
+
+            due = db.execute(select(Job.retry_count).where(*claimable)).first()
+            db.rollback()
+            return AtShare(int(due.retry_count or 0)) if due is not None else None
     won = db.execute(
         update(Job)
-        .where(
-            Job.id == job_id, Job.status == "pending",
-            # A backed-off retry may not START before its wait is over: a duplicate or
-            # early Celery delivery is a no-op, the countdown delivery claims on time,
-            # and the stranded-retry watchdog re-enqueues it if that message is lost.
-            # The grace absorbs worker-vs-DB clock skew on the countdown's ETA.
-            or_(Job.next_retry_at.is_(None),
-                Job.next_retry_at <= func.now() + text(f"interval '{RETRY_CLAIM_GRACE_S} seconds'")),
-        )
+        .where(*claimable)
         .values(
             status="queued",
             started_at=func.now(),

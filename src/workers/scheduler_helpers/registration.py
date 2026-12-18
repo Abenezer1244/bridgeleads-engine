@@ -6,6 +6,8 @@
     row, so a signup made while Redis (the Celery broker) is down is drained and
     sent once Redis recovers, never lost on a fire-and-forget enqueue.
   * `_purge_expired_pending_registrations_impl` — batched delete of expired rows.
+  * `_purge_expired_mfa_challenge_claims_impl` — the same for redeemed MFA
+    challenge claims (migration 184) whose challenge can no longer be presented.
 """
 
 from datetime import UTC, datetime, timedelta
@@ -273,3 +275,37 @@ def _purge_expired_pending_registrations_impl() -> None:
                 break
     if total:
         _logger.info("Purged %d expired pending registrations", total)
+
+
+def _purge_expired_mfa_challenge_claims_impl() -> None:
+    """Delete MFA challenge claims past their expires_at in bounded batches.
+
+    A claim (migration 184) only has to outlive its challenge JWT (expires_at is
+    the token's exp plus a skew margin), so an expired row protects nothing. Runs
+    here, not in the login path, so the redeem never waits on this DELETE while
+    holding a users row lock (Codex).
+    """
+    from sqlalchemy import text
+
+    from src.db.session import system_sync_session
+
+    total = 0
+    with system_sync_session() as db:
+        while True:
+            result = db.execute(
+                text(
+                    # No FOR UPDATE: the system role holds no UPDATE here, and a
+                    # claim row is never updated, so there is nothing to race.
+                    "DELETE FROM mfa_challenge_claims WHERE expires_at < now() AND jti IN ("
+                    "  SELECT jti FROM mfa_challenge_claims WHERE expires_at < now() "
+                    "  LIMIT :batch)"
+                ),
+                {"batch": _PURGE_BATCH},
+            )
+            db.commit()
+            count = result.rowcount or 0
+            total += count
+            if count < _PURGE_BATCH:
+                break
+    if total:
+        _logger.info("Purged %d expired MFA challenge claims", total)

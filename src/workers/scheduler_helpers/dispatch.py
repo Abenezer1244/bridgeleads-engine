@@ -1,61 +1,69 @@
 """Body logic for the schedule-dispatch beat tasks.
 
 Holds the verbatim bodies of dispatch_scheduled_jobs and
-dispatch_scheduled_batches, plus the shared _should_run_now / _dispatch_due_batches
-helpers. scheduler.py re-exports _should_run_now and _dispatch_due_batches so
-existing imports (and tests) keep resolving from src.workers.scheduler.
+dispatch_scheduled_batches, the shared _due_occurrence, and redeliver() for jobs whose
+Celery message may be lost. scheduler.py re-exports _dispatch_due_batches so existing
+imports (and tests) keep resolving from src.workers.scheduler.
 """
 
 import calendar
 from datetime import UTC, datetime, timedelta
 
-from src.config.constants import ACTIVE_STATUSES
 from src.utils.logger import setup_logger
 
 _logger = setup_logger("worker.scheduler")
 
-# Dedup window for scheduled single-config jobs. _should_run_now's ±1-minute
-# tolerance fires up to 3 adjacent beat ticks (target-1, target, target+1) ~60s
-# apart for one occurrence. The active-job check alone misses a duplicate when a
-# fast scrape finishes (-> terminal, no longer ACTIVE) before the next tick, so
-# we also block on a scheduled job CREATED within this window. 3 min covers the
-# ~2-min tick span with margin; under an unchanged schedule, occurrences of one
-# config are >=24h apart (daily/weekly/monthly) so it can never bridge two legit
-# occurrences (a run-time edit within the window may suppress one fire). This is a
-# single-beat mitigation, NOT a concurrency guarantee — the durable fix is a
-# (config, occurrence) unique key like batches' uq_batch_runs_occurrence.
+# A `scheduled` job created this recently blocks another for the same config. The unique
+# (config, scheduled_for) key is what stops a double run of one time; this also covers a
+# schedule edited to a neighbouring minute right after its run.
 _SCHEDULED_DEDUP_MINUTES = 3
 
 
-def _scheduled_dispatch_blocker_exists(db, config_id: str, now: datetime) -> bool:
-    """True if dispatching a scheduled job for this config now would duplicate.
+# A run the scheduler could not start on time is still started this long after.
+_CATCH_UP = timedelta(hours=6)
+_TICK_DRIFT = timedelta(minutes=1)
+# Configs handled per transaction.
+_DISPATCH_CHUNK = 500
 
-    Skips when EITHER (a) any job is currently active for the config (any
-    trigger — the original overlap guard, so a scheduled run never starts on top
-    of a manual/test run), OR (b) a `scheduled` job for this config was created
-    within _SCHEDULED_DEDUP_MINUTES (catches the just-finished fast scrape so the
-    target / target+1 ticks no-op). The trigger filter keeps a manual "Run now"
-    from suppressing the scheduled occurrence and vice-versa.
+
+def _scheduled_dispatch_blockers(
+    db, due: dict[str, datetime], now: datetime
+) -> set[str]:
+    """Of the due configs (id -> scheduled time), those that must not get a job now.
+
+    Blocked when any job holds the config's run slot (any trigger: a scheduled run never
+    starts on top of another), a `scheduled` one was created within
+    _SCHEDULED_DEDUP_MINUTES, this scheduled time already has its job, or, for a late
+    run, another run was under way at that time (an overlap is skipped, not deferred).
+    A manual "Run now" outside these does not suppress the scheduled run.
     """
     from sqlalchemy import and_, or_, select
 
     from src.db.models import Job
 
+    if not due:
+        return set()
     cutoff = now - timedelta(minutes=_SCHEDULED_DEDUP_MINUTES)
-    return db.execute(
-        select(Job.id)
-        .where(
-            Job.scraper_config_id == config_id,
-            or_(
-                # Active, or cancelled mid-run and its worker not yet stopped: the
-                # same run-slot rule POST /jobs and the batch fan-out apply (UX
-                # audit F-003).
-                Job.holds_run_slot(),
-                and_(Job.trigger == "scheduled", Job.created_at >= cutoff),
-            ),
+    oldest = min(due.values())
+    slot = Job.holds_run_slot()
+    recent = and_(Job.trigger == "scheduled", Job.created_at >= cutoff)
+    rows = db.execute(
+        select(
+            Job.scraper_config_id, or_(slot, recent).label("blocks"),
+            Job.scheduled_for, Job.created_at, Job.finished_at,
+        ).where(
+            Job.scraper_config_id.in_(due),
+            or_(slot, recent, Job.scheduled_for >= oldest, Job.finished_at >= oldest),
         )
-        .limit(1)
-    ).scalar() is not None
+    ).all()
+    blocked = set()
+    for config_id, blocks, scheduled_for, created_at, finished_at in rows:
+        at = due[config_id]
+        overlapped = (_is_late(at, now) and finished_at is not None
+                      and created_at <= at <= finished_at)
+        if blocks or scheduled_for == at or overlapped:
+            blocked.add(config_id)
+    return blocked
 
 
 def _coerce_schedule_int(value: object, lo: int, hi: int, fallback: int) -> int:
@@ -74,202 +82,206 @@ def _coerce_schedule_int(value: object, lo: int, hi: int, fallback: int) -> int:
 
 
 def _dispatch_due_jobs(db, now: datetime, unavailable: list[dict] | None = None) -> list[str]:
-    """Create a 'pending' Job for each active config whose schedule matches now.
+    """Create a 'pending' Job for each active config whose schedule is due.
 
-    Returns the created job ids; the caller enqueues AFTER commit
-    (commit-before-delay, mirroring _dispatch_due_batches). Skips configs that are
-    manual, not due, over the user's record limit, or already have an active /
-    recently-dispatched job (_scheduled_dispatch_blocker_exists). No broker I/O,
-    so it is unit-testable with a fixed `now`.
+    Returns the created job ids; the caller enqueues them after. Skips configs that are
+    manual, not due, over the user's record limit, frozen, outside their plan, or blocked
+    (_scheduled_dispatch_blockers). Commits every _DISPATCH_CHUNK configs: everyone on the
+    default 06:00 comes due in one minute, and one at a time 10,000 cost 40,006 queries.
+
+    A config created or edited after a missed time does not catch it up: that time was not
+    its schedule yet. A run refused for payment or plan can still start within the catch-up
+    window once the account may run again.
+
+    No broker I/O, so it is unit-testable with a fixed `now`.
     """
     import uuid
-    from typing import cast
 
     from sqlalchemy import select
     from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-    from src.api.schemas import ScheduleConfigDict
-    from src.db.models import CountyConnector, Job, ScraperConfig, User
+    from src.api.entitlements import ConfigRow, config_run_violation, should_block_run
+    from src.api.quota import quota_block_reason
+    from src.config import settings
+    from src.db.models import CountyConnector, Job, JobLog, ScraperConfig, User
     from src.scrapers.registry import unavailable_record_type
 
     created: list[str] = []
     skipped_limit = 0
-    configs = db.execute(
-        select(ScraperConfig).where(ScraperConfig.active)
+    configs = db.execute(select(ScraperConfig).where(ScraperConfig.active)
+        # One lock order for two ticks inserting at once.
+        .order_by(ScraperConfig.id)
     ).scalars().all()
     connectors = db.execute(
         select(CountyConnector).where(CountyConnector.active)
     ).scalars().all()
-    for config in configs:
-        schedule: ScheduleConfigDict = cast(ScheduleConfigDict, config.schedule or {})
-        frequency = schedule.get("frequency", "manual")
 
-        if frequency == "manual":
+    active_by_user: dict[str, list[ConfigRow]] = {}
+    due: dict[str, datetime] = {}
+    by_id: dict[str, ScraperConfig] = {}
+    for c in configs:
+        active_by_user.setdefault(c.user_id, []).append(ConfigRow(
+            c.id, c.state, c.county, c.record_type, c.created_at, c.active, c.paused_reason))
+        at = _due_occurrence(c.schedule or {}, now)
+        if at is None or (_is_late(at, now) and max(c.created_at, c.updated_at) > at):
             continue
+        due[c.id] = at
+        by_id[c.id] = c
 
-        # Day/time selectors. run_at_weekday/run_at_day_of_month default to
-        # Monday / the 1st so configs saved before the day picker existed keep
-        # their old behavior (see ScheduleConfig contract). run_hour/run_minute
-        # are captured here because they also form the occurrence key below.
-        run_hour = schedule.get("run_at_hour", 6)
-        run_minute = schedule.get("run_at_minute", 0)
-        if not _should_run_now(
-            frequency,
-            now,
-            run_hour,
-            run_minute,
-            schedule.get("run_at_weekday", 0),
-            schedule.get("run_at_day_of_month", 1),
-        ):
-            continue
-
-        # Record-limit gate BEFORE creating the job. WINDOW-AWARE: a raw
-        # records_used read would skip a scheduled job on the PREVIOUS
-        # entitlement window's usage during the gap before the lazy rollover
-        # catches up. Also refuses a run for an account frozen on a failed
-        # payment, with the honest reason in the log.
-        from src.api.quota import quota_block_reason
-
-        user = db.execute(select(User).where(User.id == config.user_id)).scalar_one_or_none()
-        _blocked = quota_block_reason(user) if user else None
-        if _blocked:
-            _logger.info(
-                "Skipping %s — user %s blocked: %s",
-                config.name, user.email, _blocked,
-            )
-            skipped_limit += 1
-            continue
-
-        # Execution-time entitlement guard (audit until ENTITLEMENT_ENFORCEMENT).
-        # A config can outlive a downgrade; re-validate against the CURRENT plan.
-        from src.api.entitlements import ConfigRow, config_run_violation, should_block_run
-        _active = db.execute(
-            select(
-                ScraperConfig.id, ScraperConfig.state, ScraperConfig.county,
-                ScraperConfig.record_type, ScraperConfig.created_at,
-                ScraperConfig.active, ScraperConfig.paused_reason,
-            ).where(ScraperConfig.user_id == config.user_id, ScraperConfig.active)
-        ).all()
-        if should_block_run(
-            config_run_violation(
-                user.plan if user else "starter", config.state, config.county,
-                config.record_type, [ConfigRow(*r) for r in _active],
-            ),
-            user_id=str(config.user_id), plan=(user.plan if user else "starter"),
-            context="schedule_single",
-        ):
-            continue
-
-        # Idempotency, two layers:
-        #  1. Cheap pre-check (_scheduled_dispatch_blocker_exists): skip if a job
-        #     is already active for this config (overlap guard, any trigger) OR a
-        #     scheduled job fired within the dedup window — avoids a wasted insert
-        #     on every duplicate tick and stops a scheduled run starting on top of
-        #     a manual one. This is read-then-check, so it can lose a race.
-        #  2. Durable backstop: the unique (scraper_config_id, scheduled_for) so
-        #     even two CONCURRENT beats that both pass the pre-check can't both
-        #     create a job for the same occurrence — the second insert no-ops at
-        #     the DB (Codex P1). Mirrors the batch path's uq_batch_runs_occurrence.
-        if _scheduled_dispatch_blocker_exists(db, config.id, now):
-            _logger.debug("Skipping %s — recent/active job for config", config.name)
-            continue
-
-        # Occurrence key = now truncated to the (coerced) run minute. Coerce with
-        # the SAME helper the matcher used so a corrupted persisted hour/minute
-        # that slipped past _should_run_now can't crash now.replace(), and the key
-        # stays consistent with what actually fired.
-        occurrence = now.replace(
-            hour=_coerce_schedule_int(run_hour, 0, 23, 6),
-            minute=_coerce_schedule_int(run_minute, 0, 59, 0),
-            second=0,
-            microsecond=0,
-        )
-        job_id = str(uuid.uuid4())
-        # No active connector serves it (D1): the occurrence is recorded as a failed
-        # run with the reason, so the customer sees why it did not run (a skip left
-        # only a log line), and is never enqueued. Same occurrence key, so one row.
-        reason = unavailable_record_type(connectors, config.county, config.state,
-                                         config.record_type)
-        if reason:
-            from src.db.models import JobLog
-
-            failed = db.execute(
-                pg_insert(Job.__table__)
-                .values(
-                    id=job_id, user_id=config.user_id, scraper_config_id=config.id,
-                    status="failed", trigger="scheduled", page_current=0, page_total=0,
-                    record_count=0, retry_count=0, scheduled_for=occurrence,
-                    finished_at=now, error_message=reason,
+    ids = list(due)
+    for start in range(0, len(ids), _DISPATCH_CHUNK):
+        chunk = {cid: due[cid] for cid in ids[start:start + _DISPATCH_CHUNK]}
+        try:
+            # Cheap pre-check; the unique (scraper_config_id, scheduled_for) and the
+            # one-active-run index are what two concurrent ticks cannot get past.
+            blocked = _scheduled_dispatch_blockers(db, chunk, now)
+            ready = [by_id[cid] for cid in chunk if cid not in blocked]
+            users = {u.id: u for u in db.execute(
+                select(User).where(User.id.in_({c.user_id for c in ready}))
+            ).scalars()}
+            rows: list[dict] = []
+            notices: list[dict] = []
+            for config in ready:
+                at = chunk[config.id]
+                user = users.get(config.user_id)
+                # A late config is looked at again every minute: say why it is refused once.
+                late = _is_late(at, now)
+                # WINDOW-AWARE (a raw records_used read would skip on the previous window's
+                # usage), and refuses an account frozen on a failed payment.
+                refused = quota_block_reason(user) if user else None
+                if refused:
+                    skipped_limit += 1
+                    if not late:
+                        _logger.info("Skipping config %s — user %s blocked: %s",
+                                     config.id, config.user_id, refused)
+                    continue
+                # A config can outlive a downgrade: re-validate against the CURRENT plan.
+                plan = user.plan if user else "starter"
+                violation = config_run_violation(
+                    plan, config.state, config.county, config.record_type,
+                    active_by_user[config.user_id],
                 )
-                .on_conflict_do_nothing()
-            ).rowcount
-            if failed:
-                db.add(JobLog(job_id=job_id, level="error", message=reason))
-                if unavailable is not None:
-                    unavailable.append({"user_id": str(config.user_id), "job_id": job_id,
-                                        "name": config.name, "county": config.county,
-                                        "reason": reason})
+                if violation and (
+                    settings.ENTITLEMENT_ENFORCEMENT if late
+                    else should_block_run(violation, user_id=str(config.user_id), plan=plan,
+                                          context="schedule_single")
+                ):
+                    continue
+                # No active connector serves it (D1): the occurrence is recorded as a failed
+                # run with the reason, so the customer sees why it did not run, and is never
+                # enqueued. Same occurrence key, so one row.
+                reason = unavailable_record_type(connectors, config.county, config.state,
+                                                 config.record_type)
+                # Core insert, so Python-side default= does not apply: every NOT-NULL
+                # column without a server_default is set here.
+                rows.append({
+                    "id": str(uuid.uuid4()), "user_id": config.user_id,
+                    "scraper_config_id": config.id, "trigger": "scheduled",
+                    "status": "failed" if reason else "pending",
+                    "finished_at": now if reason else None, "error_message": reason,
+                    "page_current": 0, "page_total": 0, "record_count": 0, "retry_count": 0,
+                    "scheduled_for": at,
+                })
+            if not rows:
+                continue
+            # DO NOTHING has no target: an occurrence another tick already dispatched, or a
+            # run of this config that started meanwhile, is skipped either way.
+            inserted = set(db.execute(
+                pg_insert(Job.__table__).values(rows).on_conflict_do_nothing()
+                .returning(Job.__table__.c.id)
+            ).scalars())
+            for row in rows:
+                if row["id"] not in inserted:
+                    continue
+                reason = row["error_message"]
+                if reason is None:
+                    continue
+                config = by_id[row["scraper_config_id"]]
+                db.add(JobLog(job_id=row["id"], level="error", message=reason))
+                notices.append({"user_id": str(config.user_id), "job_id": row["id"],
+                                "name": config.name, "county": config.county,
+                                "reason": reason})
                 _logger.info("Scheduled run %s not started: %s (job_id=%s)",
-                             config.id, reason, job_id)
-            continue
-        # pg_insert (not ORM add/flush) so ON CONFLICT DO NOTHING is atomic at the
-        # DB. It bypasses ORM Python-side default=, so every NOT-NULL column
-        # without a server_default is set explicitly here (created_at and
-        # billed_count have server_defaults; all other cols are nullable).
-        inserted = db.execute(
-            pg_insert(Job.__table__)
-            .values(
-                id=job_id,
-                user_id=config.user_id,
-                scraper_config_id=config.id,
-                status="pending",
-                trigger="scheduled",
-                page_current=0,
-                page_total=0,
-                record_count=0,
-                retry_count=0,
-                scheduled_for=occurrence,
-            )
-            .on_conflict_do_nothing()  # dup (config, occurrence) -> no-op
-        ).rowcount
-        if inserted:
-            created.append(job_id)
-            _logger.info(
-                "Scheduled job created: %s (job_id=%s, occurrence=%s)",
-                config.name, job_id, occurrence.isoformat(),
-            )
-        else:
-            # ON CONFLICT DO NOTHING has no target, so two unique keys can land
-            # here: this occurrence already dispatched, or (migration 104) a run
-            # of this config already active. Say which, so the logs don't read an
-            # overlapping run as a duplicate occurrence.
-            from sqlalchemy import select as _select
+                             config.id, reason, row["id"])
+            db.commit()
+            created += [row["id"] for row in rows
+                        if row["id"] in inserted and row["error_message"] is None]
+            if unavailable is not None:
+                unavailable += notices
+        except Exception:
+            # Only this chunk: the ones committed before it must still be enqueued by the
+            # caller, and the next tick catches this one up.
+            db.rollback()
+            _logger.exception("dispatch_scheduled_jobs: %d config(s) not dispatched",
+                              len(chunk))
 
-            from src.db.models import Job as _Job
-
-            active = db.execute(
-                _select(_Job.id).where(
-                    _Job.scraper_config_id == config.id,
-                    _Job.status.in_(ACTIVE_STATUSES),
-                ).limit(1)
-            ).scalar()
-            if active is not None:
-                _logger.info(
-                    "Skipping %s occurrence %s: a run is already active (job_id=%s)",
-                    config.name, occurrence.isoformat(), active,
-                )
-            else:
-                _logger.debug(
-                    "Skipping %s — occurrence %s already dispatched (unique key)",
-                    config.name, occurrence.isoformat(),
-                )
-
-    if created or skipped_limit:
+    if created:
         _logger.info(
             "dispatch_scheduled_jobs: created %d, skipped %d (over limit)",
             len(created), skipped_limit,
         )
     return created
+
+
+# One tick re-sends at most this many waiting jobs, and each at most hourly: the broker
+# does not dedupe, so in a backlog every sweep used to send the same jobs again.
+_REDELIVER_LIMIT = 500
+_REDELIVER_EVERY_S = 3600
+
+
+def redeliver(jobs: list[tuple[str, int]]) -> int:
+    """Re-send the Celery message of 'pending' jobs, given as (id, retry_count), in the
+    order given. Returns how many were sent. Never raises: the next sweep tries again.
+
+    A job re-queued since (a higher retry_count) is sent at once. Extra messages are
+    harmless (run_scrape_job claims pending -> queued once), only wasteful.
+    """
+    from sqlalchemy import select
+
+    from src.config.constants import SCRAPE_QUEUE_DEFAULT, scrape_queue_for_plan
+    from src.db.models import Job, User
+    from src.db.session import system_sync_session
+    from src.workers.scheduler_helpers.health import _redis
+    from src.workers.tasks import run_scrape_job
+
+    if not jobs:
+        return 0
+    keys = {str(jid): f"scrape-redelivered:{jid}:{retry}" for jid, retry in jobs}
+    sent = failed = 0
+    try:
+        r = _redis(timeout_s=2)
+        ids, fresh = list(keys), []
+        for start in range(0, len(ids), 1000):
+            page = ids[start:start + 1000]
+            seen = r.mget([keys[j] for j in page])
+            fresh += [j for j, s in zip(page, seen, strict=True) if s is None]
+        fresh = fresh[:_REDELIVER_LIMIT]
+        if not fresh:
+            return 0
+        with system_sync_session() as db:
+            plans = dict(db.execute(
+                select(Job.id, User.plan).join(User, User.id == Job.user_id)
+                .where(Job.id.in_(fresh))
+            ).all())
+        for jid in fresh:
+            if not r.set(keys[jid], "1", nx=True, ex=_REDELIVER_EVERY_S):
+                continue  # another sweep sent it meanwhile
+            queue = scrape_queue_for_plan(plans[jid]) if jid in plans else SCRAPE_QUEUE_DEFAULT
+            try:
+                run_scrape_job.apply_async(args=[jid], queue=queue)
+            except Exception as exc:  # noqa: BLE001 — the others still go
+                r.delete(keys[jid])  # not sent: do not make it wait an hour
+                failed += 1
+                _logger.warning("Re-sending job %s failed: %s", jid, str(exc)[:200])
+                if failed == 3:
+                    break  # the broker is down, and each try waits out its timeout
+                continue
+            sent += 1
+        _logger.warning("Re-sent %d waiting job(s)", sent)
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Re-sending waiting jobs stopped after %d of %d: %s",
+                        sent, len(jobs), str(exc)[:200])
+    return sent
 
 
 def _dispatch_scheduled_jobs_impl() -> None:
@@ -337,44 +349,38 @@ def _dispatch_scheduled_jobs_impl() -> None:
             )
 
 
-def _should_run_now(
-    frequency: str,
-    now: datetime,
-    run_hour: int = 6,
-    run_minute: int = 0,
-    run_weekday: int = 0,
-    run_day_of_month: int = 1,
-) -> bool:
-    """Return True if this schedule should fire at `now` (UTC).
+def _due_occurrence(schedule: dict, now: datetime) -> datetime | None:
+    """The scheduled time (UTC) this schedule should run for at `now`, or None.
 
-    ±1-minute tolerance window so beat-tick drift (firing at 06:01 instead of
-    06:00) does not skip an occurrence. `run_weekday` (0=Mon..6=Sun, matching
-    datetime.weekday()) gates "weekly"; `run_day_of_month` (1..31, clamped to
-    the month's last day so "31" fires on the last day of short months) gates
-    "monthly". These come from a persisted JSON column, so they are coerced +
-    range-clamped defensively here — a hand-edited / legacy bad value can't
-    crash the beat or fire on a nonsense day. Defaults (Mon / 1st) reproduce
-    the pre-picker hardcoded behavior for configs that lack the new keys.
+    Its latest time no more than _CATCH_UP old, or one minute ahead (beat-tick drift).
+    The tick shares worker slots with hour-long scrapes: with the old one-minute window,
+    a tick two minutes late lost the run for the day. Values come from a persisted JSON
+    column, so bad ones fall back (Monday, the 1st); day 31 is a short month's last day.
     """
-    run_hour = _coerce_schedule_int(run_hour, 0, 23, 6)
-    run_minute = _coerce_schedule_int(run_minute, 0, 59, 0)
-    run_weekday = _coerce_schedule_int(run_weekday, 0, 6, 0)
-    run_day_of_month = _coerce_schedule_int(run_day_of_month, 1, 31, 1)
+    frequency = schedule.get("frequency")
+    hour = _coerce_schedule_int(schedule.get("run_at_hour", 6), 0, 23, 6)
+    minute = _coerce_schedule_int(schedule.get("run_at_minute", 0), 0, 59, 0)
+    weekday = _coerce_schedule_int(schedule.get("run_at_weekday", 0), 0, 6, 0)
+    month_day = _coerce_schedule_int(schedule.get("run_at_day_of_month", 1), 1, 31, 1)
+    this_minute = now.replace(second=0, microsecond=0)
+    latest = this_minute + _TICK_DRIFT
+    for day in (latest, latest - timedelta(days=1)):
+        at = day.replace(hour=hour, minute=minute)
+        if not this_minute - _CATCH_UP <= at <= latest:
+            continue
+        last_day = calendar.monthrange(at.year, at.month)[1]
+        if (
+            frequency == "daily"
+            or (frequency == "weekly" and at.weekday() == weekday)
+            or (frequency == "monthly" and at.day == min(month_day, last_day))
+        ):
+            return at
+    return None
 
-    # Check if we're within ±1 minute of the target time
-    target_minutes = run_hour * 60 + run_minute
-    current_minutes = now.hour * 60 + now.minute
-    if abs(current_minutes - target_minutes) > 1:
-        return False
 
-    if frequency == "daily":
-        return True
-    if frequency == "weekly":
-        return now.weekday() == run_weekday
-    if frequency == "monthly":
-        last_day = calendar.monthrange(now.year, now.month)[1]
-        return now.day == min(run_day_of_month, last_day)
-    return False
+def _is_late(occurrence: datetime, now: datetime) -> bool:
+    """A catch-up run, rather than one fired at its time."""
+    return now.replace(second=0, microsecond=0) - occurrence > _TICK_DRIFT
 
 
 def _dispatch_due_batches(db, now: datetime) -> list[str]:
@@ -382,10 +388,9 @@ def _dispatch_due_batches(db, now: datetime) -> list[str]:
 
     Returns the created run ids (caller enqueues AFTER commit). Idempotency is
     DURABLE, not read-then-insert (Codex P1s):
-      - occurrence key = the batch's scheduled TARGET minute on `now`'s date —
-        NOT the tick minute. _should_run_now has a ±1-minute window, so two
-        adjacent ticks both match one occurrence; keying on the tick minute
-        would create two runs. uq_batch_runs_occurrence dedupes the second.
+      - occurrence key = the batch's scheduled time (_due_occurrence), NOT the tick
+        minute: many ticks match one occurrence and uq_batch_runs_occurrence keeps
+        the first.
       - a still-active previous run also rejects the insert (partial unique
         uq_batch_runs_one_active) — a batch can't stack runs.
     Both collisions surface through INSERT .. ON CONFLICT DO NOTHING (no
@@ -393,7 +398,7 @@ def _dispatch_due_batches(db, now: datetime) -> list[str]:
     """
     import uuid as _uuid
 
-    from sqlalchemy import select
+    from sqlalchemy import or_, select
     from sqlalchemy.dialects.postgresql import insert as pg_insert
 
     from src.db.models import BatchRun, ScraperBatch, User
@@ -402,24 +407,31 @@ def _dispatch_due_batches(db, now: datetime) -> list[str]:
     batches = db.execute(
         select(ScraperBatch).where(ScraperBatch.status == "active")
     ).scalars().all()
+    due = {}
     for batch in batches:
-        schedule = batch.schedule or {}
-        frequency = schedule.get("frequency", "manual")
-        if frequency == "manual":
+        at = _due_occurrence(batch.schedule or {}, now)
+        # A batch's schedule cannot be edited, so only its creation can postdate a time.
+        if at is not None and not (_is_late(at, now) and batch.created_at > at):
+            due[batch.id] = at
+    runs = db.execute(
+        select(BatchRun.batch_id, BatchRun.scheduled_for, BatchRun.created_at,
+               BatchRun.completed_at)
+        .where(BatchRun.batch_id.in_(due),
+               or_(BatchRun.scheduled_for >= min(due.values()),
+                   BatchRun.completed_at >= min(due.values())))
+    ).all() if due else []
+    # This time already has its run, or (late only) another run was under way at it: an
+    # overlap is skipped, not deferred, as it is on time (uq_batch_runs_one_active).
+    settled = {
+        r.batch_id for r in runs
+        if r.scheduled_for == due[r.batch_id]
+        or (_is_late(due[r.batch_id], now) and r.completed_at is not None
+            and r.created_at <= due[r.batch_id] <= r.completed_at)
+    }
+    for batch in batches:
+        if batch.id not in due or batch.id in settled:
             continue
-        run_hour = schedule.get("run_at_hour", 6)
-        run_minute = schedule.get("run_at_minute", 0)
-        # run_hour/run_minute are reused below for the occurrence key; weekday/
-        # day-of-month default to Monday / the 1st for pre-picker batches.
-        if not _should_run_now(
-            frequency,
-            now,
-            run_hour,
-            run_minute,
-            schedule.get("run_at_weekday", 0),
-            schedule.get("run_at_day_of_month", 1),
-        ):
-            continue
+        occurrence = due[batch.id]
 
         from src.api.quota import quota_block_reason
 
@@ -429,31 +441,13 @@ def _dispatch_due_batches(db, now: datetime) -> list[str]:
         user = db.get(User, batch.user_id)
         _blocked = quota_block_reason(user) if user else None
         if _blocked:
-            _logger.info(
-                "dispatch_scheduled_batches: skipping batch %s — %s",
-                batch.id, _blocked,
-            )
+            if not _is_late(occurrence, now):  # a late one is looked at every minute
+                _logger.info(
+                    "dispatch_scheduled_batches: skipping batch %s — %s",
+                    batch.id, _blocked,
+                )
             continue
 
-        # NOTE (Codex, documented-not-fixed): _should_run_now's ±1-minute window
-        # is not midnight-wraparound-aware, so a 23:59 target matches ticks
-        # 23:58/23:59 (not next-day 00:00) and a 00:00 target matches
-        # 00:00/00:01 (not prior-day 23:59). The matching ticks are therefore
-        # always SAME-DAY as the target, so this key is consistent for every tick
-        # that can reach it and is never doubled. Under a healthy beat 2 same-day
-        # ticks still match (only the cross-midnight tick is dropped); an
-        # occurrence is missed only if the beat ALSO skips both same-day ticks.
-        # Fixing true wraparound tolerance lives with the shared helper.
-        # Coerce with the SAME helper the matcher used (Codex P1): a corrupted
-        # persisted hour/minute that slips past _should_run_now must not then
-        # crash now.replace(hour=...). Clamped here == clamped in the matcher,
-        # so the occurrence key stays consistent with what fired.
-        occurrence = now.replace(
-            hour=_coerce_schedule_int(run_hour, 0, 23, 6),
-            minute=_coerce_schedule_int(run_minute, 0, 59, 0),
-            second=0,
-            microsecond=0,
-        )
         run_id = str(_uuid.uuid4())
         inserted = db.execute(
             pg_insert(BatchRun.__table__)

@@ -288,6 +288,18 @@ def test_claim_takes_only_a_due_deletion_whose_billing_is_stopped(conn) -> None:
                         {"u": other}).scalar() == "queued"
 
 
+def test_claim_bumps_the_credential_version(conn) -> None:
+    # Deactivation at claim time is a revocation like every other (migration 184):
+    # tokens granted before it are dead by version, not only by is_active.
+    uid = _user(conn)
+    _open_due(conn, uid, stripe="not_applicable")
+    gen = "SELECT credential_generation FROM users WHERE id = :u"
+    before = conn.execute(text(gen), {"u": uid}).scalar()
+    claimed = _claim(conn)
+    assert claimed is not None and str(claimed.user_id) == uid
+    assert conn.execute(text(gen), {"u": uid}).scalar() == before + 1
+
+
 def test_claim_waits_for_the_deadline_and_the_backoff(conn) -> None:
     uid = _user(conn)
     _open_due(conn, uid, due=False)
