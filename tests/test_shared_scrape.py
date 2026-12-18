@@ -114,19 +114,21 @@ def test_a_copy_comes_back_exactly_in_order(monkeypatch):
     assert shared_scrape.load(_share(monkeypatch, date_to=_date(7))) is None
 
 
+# Built when the test runs, not at collection: a date computed before Pacific midnight
+# and a share key computed after it would disagree about "today".
 @pytest.mark.parametrize("records,complete", [
-    ([_rec()], False),
-    ([], True),
-    ([_rec(), _rec(date_recorded=None)], True),
-    ([_rec(date_recorded="13/45/2026")], True),
-    ([_rec(date_recorded=_date(91))], True),
-    ([_rec(date_recorded=_date(-1))], True),
-    ([_rec(enrichment_data={"d": datetime.now()})], True),   # not JSON
-    ([_rec(enrichment_data={1: "a"})], True),                # JSON, but not the same back
+    (lambda: [_rec()], False),
+    (lambda: [], True),
+    (lambda: [_rec(), _rec(date_recorded=None)], True),
+    (lambda: [_rec(date_recorded="13/45/2026")], True),
+    (lambda: [_rec(date_recorded=_date(91))], True),
+    (lambda: [_rec(date_recorded=_date(-1))], True),
+    (lambda: [_rec(enrichment_data={"d": datetime.now()})], True),   # not JSON
+    (lambda: [_rec(enrichment_data={1: "a"})], True),                # JSON, but not the same back
 ])
 def test_a_doubtful_scrape_is_not_kept(monkeypatch, records, complete):
     share = _share(monkeypatch)
-    assert shared_scrape.save(share, records, complete=complete) is False
+    assert shared_scrape.save(share, records(), complete=complete) is False
     assert _count() == 0
 
 
