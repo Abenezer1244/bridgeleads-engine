@@ -69,6 +69,23 @@ async def run_refused_handler(request: Request, exc: RunRefusedHTTPException) ->
     )
 
 
+class RefHTTPException(HTTPException):
+    """A refusal caused by an infrastructure fault (not by the request), whose body
+    carries a reference id beside its unchanged ``detail``: the same id is logged with
+    the cause, so a support ticket quoting it finds the log line. Without its handler
+    it still renders as the plain ``{"detail": ...}``."""
+
+    def __init__(self, status_code: int, detail: str, ref: str,
+                 headers: dict[str, str] | None = None) -> None:
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
+        self.ref = ref
+
+
+async def ref_http_handler(request: Request, exc: RefHTTPException) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "ref": exc.ref},
+                        headers=exc.headers)
+
+
 # ─── no-store on a contact-bearing route's errors ────────────────────────────
 # A route that returns lead contacts (phones, emails) or a download capability
 # sets `Cache-Control: no-store` on its success response. FastAPI builds an
@@ -148,9 +165,8 @@ def _raised_in_asyncpg(exc: BaseException) -> bool:
     return False
 
 
-def is_database_unavailable(exc: BaseException) -> bool:
-    """True when ``exc`` (or anything in its cause/context chain) means the
-    database could not be reached, as opposed to a query that failed."""
+def _chain(exc: BaseException) -> Iterator[BaseException]:
+    """``exc`` and everything in its cause/context chain, at most _MAX_CHAIN links."""
     seen: set[int] = set()
     pending: list[BaseException] = [exc]
     while pending and len(seen) < _MAX_CHAIN:
@@ -158,6 +174,18 @@ def is_database_unavailable(exc: BaseException) -> bool:
         if id(link) in seen:
             continue
         seen.add(id(link))
+        yield link
+        # Both branches: `raise X from Y` inside an except block sets them apart.
+        pending.extend(e for e in (link.__context__, link.__cause__) if e is not None)
+        # A TaskGroup raises its children's failures as one ExceptionGroup.
+        if isinstance(link, BaseExceptionGroup):
+            pending.extend(link.exceptions)
+
+
+def is_database_unavailable(exc: BaseException) -> bool:
+    """True when ``exc`` (or anything in its cause/context chain) means the
+    database could not be reached, as opposed to a query that failed."""
+    for link in _chain(exc):
         if isinstance(link, _UNAVAILABLE):
             return True
         # SQLAlchemy sets this when the connection died under a statement.
@@ -165,9 +193,18 @@ def is_database_unavailable(exc: BaseException) -> bool:
             return True
         if isinstance(link, (ConnectionError, TimeoutError)) and _raised_in_asyncpg(link):
             return True
-        # Both branches: `raise X from Y` inside an except block sets them apart.
-        pending.extend(e for e in (link.__context__, link.__cause__) if e is not None)
-        # A TaskGroup raises its children's failures as one ExceptionGroup.
-        if isinstance(link, BaseExceptionGroup):
-            pending.extend(link.exceptions)
+    return False
+
+
+def is_database_lock_contention(exc: BaseException) -> bool:
+    """True when a statement gave up waiting for a lock (55P03: the API's
+    lock_timeout ran out, or a NOWAIT lock was taken). Retryable in seconds, so it
+    is told apart from an outage. Routes that answer 55P03 themselves (a duplicate
+    Stripe event, break-glass) catch it before this is ever asked."""
+    for link in _chain(exc):
+        if isinstance(link, _pg.LockNotAvailableError):
+            return True
+        # A wrapper that kept only the driver's SQLSTATE, not the asyncpg exception.
+        if isinstance(link, _sa.DBAPIError) and getattr(link.orig, "sqlstate", None) == "55P03":
+            return True
     return False

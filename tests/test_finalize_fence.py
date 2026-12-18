@@ -543,7 +543,7 @@ def test_run_scrape_job_passes_the_whole_token_everywhere():
     from src.workers.tasks import run_scrape_job
 
     body = _live(inspect.getsource(run_scrape_job.__wrapped__))
-    assert "attempt_token = claim_attempt(db, job_id)" in body
+    assert "attempt_token = claim_attempt(db, job_id, user_id=_boot_user_id, cap=cap," in body
     assert "claim_job_for_attempt(" not in body
     assert "attempt_token.started_at" not in body and "attempt_started_at" not in body
     assert "finalize_billing_and_done(" in body

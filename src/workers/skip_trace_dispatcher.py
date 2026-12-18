@@ -144,6 +144,9 @@ def dispatch_pending_skip_trace() -> dict:
         return _dispatch_tick()
     finally:
         _publish_pause_state()
+        # However the tick ended (the daily cap returns early): these are already paid.
+        # Last, so a slow provider or alert here holds up neither.
+        _recover_completed_queues()
 
 
 def _pause_fence(db) -> str | None:
@@ -2273,6 +2276,68 @@ def _reconcile_stale_claims(db) -> dict:
     return summary
 
 
+_WEBHOOK_OVERDUE_AFTER = timedelta(minutes=30)
+_STUCK_QUEUE_ALERT_AFTER = timedelta(hours=24)
+
+
+def _recover_completed_queues() -> None:
+    """Ingest batches Tracerfy finished whose completion webhook never reached us.
+
+    A submitted batch has no download_url until its webhook, so the redrive below cannot
+    see it, and Tracerfy does not reliably retry. Its own queue list says which finished;
+    the ingest asks it again and is idempotent. Asks only while a batch is overdue.
+    Never raises.
+    """
+    from sqlalchemy import select
+
+    from src.db.models import SkipTraceQueue
+    from src.db.session import system_sync_session
+    from src.scrapers.enrichment.skip_trace import TracerfyError, fetch_queues
+    from src.workers.tracerfy_ingest import ingest_tracerfy_batch
+
+    now = datetime.now(UTC)
+    try:
+        with system_sync_session() as db:
+            overdue = db.execute(
+                select(SkipTraceQueue.tracerfy_queue_id, SkipTraceQueue.submitted_at).where(
+                    SkipTraceQueue.status == "pending",
+                    SkipTraceQueue.download_url.is_(None),
+                    SkipTraceQueue.submitted_at < now - _WEBHOOK_OVERDUE_AFTER,
+                )
+            ).all()
+        if not overdue:
+            return
+        try:
+            finished = {q["id"] for q in fetch_queues() if isinstance(q, dict)
+                        and type(q.get("id")) is int
+                        and q.get("pending") is False and q.get("download_url")}
+        except TracerfyError as exc:
+            _logger.warning("Queue recovery: Tracerfy's queue list is unavailable: %s",
+                            str(exc)[:200])
+            finished = set()
+        for qid, _ in overdue:
+            if qid in finished:
+                _logger.warning("Queue recovery: Tracerfy finished queue %s but its webhook "
+                                "never arrived; ingesting it", qid)
+                try:
+                    ingest_tracerfy_batch.delay(queue_id=qid)
+                except Exception as exc:  # noqa: BLE001 — the next tick tries again
+                    _logger.warning("Queue recovery: queue %s not queued (%s)", qid,
+                                    type(exc).__name__)
+        stuck = sorted(qid for qid, at in overdue if at < now - _STUCK_QUEUE_ALERT_AFTER)
+        if stuck:
+            from src.workers.ops_alerts import send_ops_alert
+
+            send_ops_alert(
+                "skip_trace", "queues_stuck",
+                "Paid skip-trace batches are still not collected",
+                f"{len(stuck)} Tracerfy queue(s) were submitted over 24 hours ago and their "
+                f"results have not been stored: {stuck[:20]}. Check them on Tracerfy.",
+            )
+    except Exception as exc:  # noqa: BLE001 — must not cost the tick
+        _logger.warning("Queue recovery failed: %s", str(exc)[:200])
+
+
 def _redrive_unigested_adoptions(db) -> None:
     """Re-enqueue ingest for adopted queues whose redrive never landed.
 
@@ -2331,8 +2396,8 @@ def _redrive_completed_queue(queue: dict) -> None:
     if not download_url:
         # Completed but no URL to fetch: nothing can ingest it, and because the
         # queue is now recorded it is excluded from future reconciliation AND
-        # from the redrive sweep (which requires a download_url). That is a
-        # silent dead end, so say so loudly (Codex, 2026-09-07).
+        # from the redrive sweep (which requires a download_url). Only
+        # _recover_completed_queues looks again, so say so (Codex, 2026-09-07).
         _logger.error(
             "Reconciliation adopted completed Tracerfy queue %s but it carries NO "
             "download_url — its paid results cannot be ingested automatically",

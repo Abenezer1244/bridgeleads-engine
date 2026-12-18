@@ -1049,8 +1049,8 @@ class IdempotencyKeyReusedDetail(BaseModel):
 
 
 class IdempotencyKeyReusedResponse(BaseModel):
-    """422 from POST /jobs: the idempotency key was already used by this account
-    for a different run request (another scraper or trigger)."""
+    """422 from POST /jobs or POST /batches: the idempotency key was already used
+    by this account for a different request."""
 
     detail: IdempotencyKeyReusedDetail
 
@@ -1294,6 +1294,11 @@ class BatchCreateRequest(BaseModel):
     # single scrapes. Existing batches (created before this field) stay
     # 'everything' via the DB default; the route persists this value explicitly.
     delivery_mode: Literal["overlaps_only", "everything"] = "overlaps_only"
+    # Optional idempotency key (migration 187), as JobCreate's: one per intended
+    # batch (a UUID), reused when retrying a create whose response was lost.
+    idempotency_key: str | None = Field(
+        default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
 
     @field_validator("state")
     @classmethod

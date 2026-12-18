@@ -866,16 +866,27 @@ async def test_a_forced_race_takes_the_unique_constraint_path_and_returns_the_wi
     calls: list = []
     both_checked = asyncio.Event()
 
-    async def barrier_spy(db_, quote_id, user_id):
+    async def counting_spy(db_, quote_id, user_id):
         row = await real(db_, quote_id, user_id)
         calls.append(row)
-        if len(calls) == 2:
-            both_checked.set()
-        if len(calls) <= 2:
-            await asyncio.wait_for(both_checked.wait(), 10)
         return row
 
-    monkeypatch.setattr(jobs_routes, "_action_for_quote", barrier_spy)
+    # The barrier sits after the quote read, so both confirms hold the quote and both
+    # insert: the loser really meets the unique constraint (not the missing-quote re-check).
+    real_bounded = jobs_routes._bounded
+    reads: list = []
+
+    async def barrier_after_quote_read(fn, *args, **kwargs):
+        out = await real_bounded(fn, *args, **kwargs)
+        if getattr(fn, "__name__", "") == "get":
+            reads.append(out)
+            if len(reads) == 2:
+                both_checked.set()
+            await asyncio.wait_for(both_checked.wait(), 10)
+        return out
+
+    monkeypatch.setattr(jobs_routes, "_action_for_quote", counting_spy)
+    monkeypatch.setattr(jobs_routes, "_bounded", barrier_after_quote_read)
     a, b = await asyncio.gather(_confirm(client, business_token, job, qid),
                                 _confirm(client, business_token, job, qid))
 
@@ -963,3 +974,34 @@ def test_the_api_never_imports_the_worker_module_at_load():
     names = {n.module for n in top if isinstance(n, ast.ImportFrom)} | {
         a.name for n in top if isinstance(n, ast.Import) for a in n.names}
     assert not any(m and m.startswith("src.workers") for m in names), names
+
+
+@pytest.mark.parametrize("then", ["removed", "replaced_by_a_newer_quote"])
+async def test_a_confirm_that_finds_its_quote_already_bought_returns_that_purchase(
+    db, client, business_user, business_token, _lookups_on, published, monkeypatch, then,
+):
+    """A double click: the other confirm bought the quote and removed it after this one's
+    replay check. This one answers with that purchase, never "expired" (R1, 2026-12-12)."""
+    job = _job(business_user.id)
+    _seed(business_user.id, job, [{}, {}])
+    qid = await _quoted(client, business_token, job)
+    first = await _confirm(client, business_token, job, qid)
+    assert first.status_code == 202
+    newer = await _quoted(client, business_token, job) if then != "removed" else None
+    real = jobs_routes._action_for_quote
+    calls = 0
+
+    async def late_replay_check(db_, quote_id, user_id):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None  # the replay check ran before the other confirm committed
+        return await real(db_, quote_id, user_id)
+    monkeypatch.setattr(jobs_routes, "_action_for_quote", late_replay_check)
+    again = await _confirm(client, business_token, job, qid)
+    assert again.status_code == 202, again.text
+    assert again.json()["action_id"] == first.json()["action_id"]
+    assert calls == 2  # the re-check after the quote was gone
+    assert _actions_of(business_user.id) == 1
+    if newer:  # the newer quote is left for its own confirm
+        assert (await _confirm(client, business_token, job, newer)).status_code == 202

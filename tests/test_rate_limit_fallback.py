@@ -22,13 +22,13 @@ def test_flood_of_throwaway_keys_cannot_reset_an_active_counter():
     now = 1000.0
     for _ in range(5):
         _fallback_allow("victim", 5, 60, now)
-    assert _fallback_allow("victim", 5, 60, now) is False, "victim should be limited"
+    assert _fallback_allow("victim", 5, 60, now) is not None, "victim should be limited"
 
     # Attacker pushes the map well past its bound with distinct keys.
     for i in range(_FALLBACK_MAX_KEYS + 500):
         _fallback_allow(f"flood-{i}", 5, 60, now)
 
-    assert _fallback_allow("victim", 5, 60, now) is False, (
+    assert _fallback_allow("victim", 5, 60, now) is not None, (
         "the victim's counter was reset by an unrelated key flood — the "
         "wholesale-clear bypass is back"
     )
@@ -55,5 +55,5 @@ def test_expired_buckets_are_reclaimed_so_normal_traffic_is_not_denied():
     # so a legitimate new caller is still admitted rather than failing closed
     # forever after one historical flood.
     later = now + 3600
-    assert _fallback_allow("fresh-caller", 5, 60, later) is True
+    assert _fallback_allow("fresh-caller", 5, 60, later) is None
     _reset()

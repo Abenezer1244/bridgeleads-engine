@@ -43,6 +43,7 @@ REQUIRED_DELETE_TABLES = (
     "mfa_backup_codes",
     "mfa_break_glass_codes",
     "pending_registrations",
+    "mfa_challenge_claims",  # 184: hourly expired-claim purge
     "skip_trace_cache",
     "pending_skip_trace_rows",  # O-D: the claim's lost-race withdrawal
 )

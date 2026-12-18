@@ -230,6 +230,9 @@ class BridgeScraper:
         # Installed by the worker. Call it through report_stage(), never directly.
         self.on_stage: Callable[[str], None] | None = None
         self._egress_proxy: EgressProxy | None = None
+        # Set True by a connector that can PROVE its result is whole; only then may the
+        # scrape be reused by other runs (src/workers/shared_scrape.py).
+        self.scrape_complete = False
 
     # ─── Progress reporting ───────────────────────────────────────────────────
 

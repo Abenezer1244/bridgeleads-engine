@@ -248,14 +248,25 @@ async def test_without_a_key_nothing_changes(
     assert job.idempotency_key is None
 
 
-def _hold_then_commit(job: Job, inserted: threading.Event, hold_s: float = 4.0):
+def _hold_then_commit(job: Job, inserted: threading.Event, max_hold_s: float = 10.0):
     """Insert ``job`` on another connection and hold its transaction open, so a
-    request started meanwhile cannot see it, then commit."""
+    request started meanwhile cannot see it, then commit as soon as that request
+    is seen waiting on this insert: well inside the API's lock_timeout."""
     with SyncSessionLocal() as s:
         s.add(job)
         s.flush()
+        pid = s.execute(text("SELECT pg_backend_pid()")).scalar_one()
         inserted.set()
-        threading.Event().wait(hold_s)
+        with SyncSessionLocal() as probe:
+            for _ in range(int(max_hold_s / 0.01)):
+                if probe.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                                      "AND wait_event_type = 'Lock' AND wait_event = 'transactionid' "
+                                      "AND :p = ANY(pg_blocking_pids(pid))"), {"p": pid}).scalar_one():
+                    break
+                probe.rollback()
+                threading.Event().wait(0.01)
+            else:
+                raise AssertionError("the request never waited on the held insert")
         s.commit()
 
 

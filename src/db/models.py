@@ -266,6 +266,11 @@ class User(Base):
     # rate-limited or unreachable — see the Phase 0 Codex adversarial
     # review of the auth fail-closed posture.
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    # Credential version (migration 183). Every revocation increments it in the
+    # same transaction as the change it protects; every token carries the value it
+    # was granted from (claim "cg") and is dead once they differ. Revocation by
+    # version, not by clock: see src/api/auth.py token_generation.
+    credential_generation = Column(BigInteger, nullable=False, default=0, server_default=text("0"))
     # MFA (H2): TOTP. mfa_secret_encrypted holds a Fernet token of the TOTP
     # secret (src/utils/crypto.py) — never the raw secret. Backup codes live in
     # the mfa_backup_codes table. mfa_enabled gates the login MFA challenge.
@@ -514,6 +519,10 @@ class UserSession(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     last_seen_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    # The credential generation this family's tokens carry (migration 184); NULL for
+    # a family recorded before then. Listing compares it with the user's current
+    # generation instead of comparing clocks.
+    credential_generation = Column(BigInteger, nullable=True)
 
 
 class PendingEmailChange(Base):
@@ -692,6 +701,14 @@ class ScraperBatch(Base):
     # this composite-unique exists solely to be the FK target.
     __table_args__ = (
         UniqueConstraint("id", "user_id", name="uq_scraper_batches_id_user"),
+        # Migration 187, built CONCURRENTLY (alembic/env.py CONCURRENT_INDEXES).
+        Index(
+            "uq_scraper_batches_user_idempotency_key",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
         # Delivery-mode allowlist at the DB layer (Codex P2): scraper_batches is
         # also written by tests/scheduler paths, so bad data must fail early —
         # API validation alone doesn't cover non-API writers.
@@ -725,6 +742,12 @@ class ScraperBatch(Base):
         String(16), nullable=False, default="everything", server_default="everything"
     )
     status = Column(String(16), nullable=False, default="active")  # active | archived
+    # Migration 187: POST /batches repeat protection, as jobs.idempotency_key. A
+    # client retrying a create whose response was lost gets this batch back instead
+    # of a second fan-out. request_fingerprint (sha256 of the request without the
+    # key) refuses a different request reusing a key. NULL = created without one.
+    idempotency_key = Column(String(64), nullable=True)
+    request_fingerprint = Column(String(64), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
@@ -1925,10 +1948,12 @@ class DialerDelivery(Base):
         nullable=False,
     )
     vendor_id = Column(String(32), nullable=False)
-    # pending | delivered | failed
+    # pending | sending | delivered | failed | skipped | unknown (may have landed)
     status = Column(String(16), nullable=False, default="pending", index=True)
     attempts = Column(Integer, nullable=False, default=0)
     last_error = Column(String(256), nullable=True)
+    # When it last became pending or sending. NULL: queued before migration 185.
+    touched_at = Column(DateTime(timezone=True), nullable=True)
     vendor_response_code = Column(Integer, nullable=True)
     vendor_contact_id = Column(String(128), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -2153,6 +2178,19 @@ class ProbateNoticeRow(Base):
     privacy_suppression_id = Column(
         UUID(as_uuid=False), ForeignKey("privacy_suppressions.id", ondelete="RESTRICT"),
         nullable=True)
+
+
+class SharedScrape(Base):
+    """One day's county scrape, reused by runs asking the same question (migration 186).
+    System-only under RLS; every reader and writer is src/workers/shared_scrape.py."""
+
+    __tablename__ = "shared_scrapes"
+
+    key = Column(String(64), primary_key=True)
+    payload = Column(Text, nullable=False)
+    generation = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
 
 
 class ExternalSourceHealth(Base):

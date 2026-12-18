@@ -1,3 +1,4 @@
+# DORMANT: not deployed, none of these rules can fire; see the header of docker-compose.prod.yml.
 groups:
   - name: bridgeleads
     interval: 30s

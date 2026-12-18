@@ -331,6 +331,10 @@ def test_one_run_at_a_time(made) -> None:
 
 def test_the_link_is_emailed_once_to_the_current_address(made, mail_on) -> None:
     a = _account(made)
+    # A non-zero generation, so a worker that omits cg or hard-codes 0 is caught.
+    with sync_engine.begin() as c:
+        c.execute(text("UPDATE users SET credential_generation = 3 WHERE id = :u"),
+                  {"u": a["user"]})
     sent = Sent()
     _run(send=sent)
     assert len(sent.calls) == 1
@@ -344,6 +348,7 @@ def test_the_link_is_emailed_once_to_the_current_address(made, mail_on) -> None:
                         audience="bridgeleads-download", issuer="bridgeleads")
     assert (claims["purpose"], claims["export_id"], claims["sub"]) == (
         "account_export", a["export"], a["user"])
+    assert claims["cg"] == 3  # bound to the owner's generation
     assert abs(claims["exp"] - row.expires_at.timestamp()) < 5  # the link dies with it
     _run(send=sent)
     assert len(sent.calls) == 1

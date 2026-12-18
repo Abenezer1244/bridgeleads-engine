@@ -408,7 +408,7 @@ async def test_a_download_token_for_one_run_cannot_open_another(
     await _row(db, theirs, business_user.id, tag="THEIRS", duplicate=True, reason="prior_run")
 
     # My valid token, replayed against their run and against my own other run.
-    token = mint_download_token(str(starter_user.id), run["viewed"], ttl_seconds=60)
+    token = mint_download_token(str(starter_user.id), run["viewed"], ttl_seconds=60, cg=0)
     for target in (theirs, run["earlier"]):
         resp = await client.get(f"/jobs/{target}/download",
                                 params={"token": token, "category": "already_delivered"})

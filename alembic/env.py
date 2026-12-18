@@ -94,6 +94,7 @@ CONCURRENT_INDEXES = {
     "ix_jobs_user_status_finished",           # migration 178, CONCURRENTLY
     "uq_jobs_user_idempotency_key",           # migration 181, CONCURRENTLY
     "ix_jobs_user_config_done_created",       # migration 182, CONCURRENTLY
+    "uq_scraper_batches_user_idempotency_key",  # migration 187, CONCURRENTLY
 }
 
 

@@ -1,4 +1,5 @@
-"""Unit tests for _should_run_now — the schedule day/time matcher.
+"""Unit tests for _due_occurrence, the schedule day/time matcher (catch-up itself is in
+test_schedule_catch_up.py).
 
 Proves the weekly day-of-week and monthly day-of-month selectors (Q1 fix),
 the short-month clamp, back-compat defaults (Monday / the 1st), and the
@@ -15,8 +16,14 @@ from datetime import UTC, datetime
 
 from src.workers.scheduler_helpers.dispatch import (
     _coerce_schedule_int,
-    _should_run_now,
+    _due_occurrence,
 )
+
+
+def _should_run_now(frequency, now, hour, minute, run_weekday=0, run_day_of_month=1) -> bool:
+    return _due_occurrence({
+        "frequency": frequency, "run_at_hour": hour, "run_at_minute": minute,
+        "run_at_weekday": run_weekday, "run_at_day_of_month": run_day_of_month}, now) is not None
 
 
 def _dt(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
@@ -27,7 +34,9 @@ def test_daily_fires_at_target_with_drift_tolerance():
     assert _should_run_now("daily", _dt(2026, 6, 12, 6, 0), 6, 0) is True
     assert _should_run_now("daily", _dt(2026, 6, 12, 6, 1), 6, 0) is True   # +1 drift
     assert _should_run_now("daily", _dt(2026, 6, 12, 5, 59), 6, 0) is True  # -1 drift
-    assert _should_run_now("daily", _dt(2026, 6, 12, 6, 2), 6, 0) is False  # outside window
+    assert _should_run_now("daily", _dt(2026, 6, 12, 5, 58), 6, 0) is False  # too early
+    assert _should_run_now("daily", _dt(2026, 6, 12, 12, 0), 6, 0) is True   # 6 h late
+    assert _should_run_now("daily", _dt(2026, 6, 12, 12, 1), 6, 0) is False  # too late
 
 
 def test_weekly_fires_only_on_chosen_weekday():

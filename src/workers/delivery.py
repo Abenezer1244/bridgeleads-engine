@@ -310,6 +310,19 @@ def _send_payment_failed_email(email: str, attempt_count: int) -> None:
         _logger.error("Failed to send payment failed email to %s: %s", email, exc)
 
 
+@app.task(
+    name="src.workers.delivery.deliver_lockout_notification",
+    soft_time_limit=30,  # the Resend SDK sends with no timeout
+    time_limit=45,
+)
+def deliver_lockout_notification(sealed: str) -> None:
+    """Off the login request. The address and IP travel sealed (P0-04b)."""
+    from src.utils.crypto import unseal_task_args
+
+    args = unseal_task_args(sealed, required=("email", "failure_count", "ip"))
+    send_lockout_notification(args["email"], args["failure_count"], args["ip"])
+
+
 def send_lockout_notification(email: str, failure_count: int, ip: str) -> None:
     """Notify a user that their account is under a brute-force attack.
 

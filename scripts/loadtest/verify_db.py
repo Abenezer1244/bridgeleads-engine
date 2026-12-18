@@ -1,0 +1,105 @@
+"""Check the accounts a load-test run created, straight from the load stack's database.
+
+    python scripts/loadtest/verify_db.py --run docs/loadtest/baseline/signup-100.json
+    python scripts/loadtest/verify_db.py --run docs/loadtest/baseline/signup-100.json --self-test
+
+Per created account: exactly one users row, plan "pro" on a 7-day trial whose quota
+window equals the trial, zero records used, a positive records limit, exactly one
+login session. Across the run window: no users row the run did not get a 201 for
+(a failed signup must leave nothing behind) and no duplicate email_hmac anywhere.
+
+--self-test runs the same checks on deliberately corrupted inputs (an id that does
+not exist; a real account hidden from the success list) and passes only if BOTH
+are caught: the positive control that the checker can fail.
+
+Only connects to the local load stack (127.0.0.1:55460); refuses any other host.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from datetime import datetime, timedelta
+
+import psycopg2
+
+DSN = os.environ.get("LOADTEST_PG_DSN", "postgresql://bl:bl_loadtest_only@127.0.0.1:55460/bl_loadtest")
+
+
+def check(cur, created: list[str], seeded: list[str], start: str, end: str) -> list[str]:
+    problems: list[str] = []
+    cur.execute(
+        "SELECT u.id, u.plan, u.records_used, u.records_limit, u.created_at, u.trial_ends_at, "
+        "u.quota_period_end, (SELECT count(*) FROM user_sessions s WHERE s.user_id = u.id) "
+        "FROM users u WHERE u.id = ANY(%s::uuid[])", (created,))
+    rows = {str(r[0]): r for r in cur.fetchall()}
+    for uid in created:
+        r = rows.get(uid)
+        if r is None:
+            problems.append(f"missing users row for created id {uid}")
+            continue
+        _, plan, used, limit, created_at, trial_end, quota_end, sessions = r
+        if plan != "pro":
+            problems.append(f"{uid}: plan {plan!r}, expected 'pro' trial")
+        if used != 0:
+            problems.append(f"{uid}: records_used {used}, expected 0")
+        if not limit or limit <= 0:
+            problems.append(f"{uid}: records_limit {limit}")
+        if trial_end is None or abs((trial_end - created_at) - timedelta(days=7)) > timedelta(minutes=5):
+            problems.append(f"{uid}: trial_ends_at {trial_end} not ~7 days after {created_at}")
+        if quota_end != trial_end:
+            problems.append(f"{uid}: quota_period_end {quota_end} != trial_ends_at {trial_end}")
+        if sessions != 1:
+            problems.append(f"{uid}: {sessions} login sessions, expected 1")
+    cur.execute("SELECT id FROM users WHERE created_at BETWEEN %s AND %s", (start, end))
+    known = set(created) | set(seeded)
+    orphans = [str(r[0]) for r in cur.fetchall() if str(r[0]) not in known]
+    if orphans:
+        problems.append(f"{len(orphans)} users rows in the run window with no 201 (partial/orphan accounts): {orphans[:3]}")
+    cur.execute("SELECT count(*) FROM (SELECT email_hmac FROM users GROUP BY email_hmac HAVING count(*) > 1) d")
+    dupes = cur.fetchone()[0]
+    if dupes:
+        problems.append(f"{dupes} duplicate email_hmac values")
+    return problems
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", required=True)
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+    if "127.0.0.1:55460" not in DSN:
+        raise SystemExit("refusing: verify_db only reads the local load stack database")
+    data = json.loads(open(args.run, encoding="utf-8").read())
+    created, seeded = data["created_user_ids"], data.get("seeded_user_ids", [])
+    start, end = data["started_at"], data["ended_at"]
+    # every request of the run has returned by ended_at, so only clock skew between
+    # host and container needs padding; keep it well under the 5 s gap between
+    # scenarios or the window swallows the neighbouring run's accounts
+    start = (datetime.fromisoformat(start) - timedelta(seconds=2)).isoformat()
+    end = (datetime.fromisoformat(end) + timedelta(seconds=2)).isoformat()
+    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+        if args.self_test:
+            if not created:
+                raise SystemExit("self-test needs a run that created accounts")
+            bogus = check(cur, created + ["00000000-0000-0000-0000-000000000001"], seeded, start, end)
+            hidden = check(cur, created[1:], seeded, start, end)
+            caught_missing = any("missing users row" in p for p in bogus)
+            caught_orphan = any("orphan" in p for p in hidden)
+            print(f"bogus id caught: {caught_missing}; hidden account caught: {caught_orphan}")
+            if caught_missing and caught_orphan:
+                print("SELF-TEST OK")
+            else:
+                raise SystemExit(1)
+            return
+        problems = check(cur, created, seeded, start, end)
+    print(f"{data['scenario']}: {len(created)} created accounts checked")
+    for p in problems:
+        print("  FAIL", p)
+    if problems:
+        raise SystemExit(1)
+    print("DB VERIFY OK")
+
+
+if __name__ == "__main__":
+    main()

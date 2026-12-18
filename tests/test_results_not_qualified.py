@@ -212,7 +212,7 @@ async def test_an_unenriched_copy_shows_the_original_owner_and_mailing(
         "SELECT party_name, mailing_address, parcel_id FROM results WHERE id = :i"),
         {"i": copy})).one()
     assert tuple(stored) == (None, "   ", None)
-    token = mint_download_token(str(business_user.id), second, ttl_seconds=60)
+    token = mint_download_token(str(business_user.id), second, ttl_seconds=60, cg=0)
     dl = await client.get(f"/jobs/{second}/download",
                           params={"token": token, "category": "already_delivered"})
     assert dl.status_code == 200, dl.text

@@ -1,0 +1,317 @@
+"""bcrypt off the event loop, bounded admission, and a fresh re-read at login
+(src/api/auth.py, src/api/routes/auth_helpers/login.py).
+
+A cost-12 hash is ~0.2 s of CPU. Inline in an async route it stalls every
+request on the process (docs/loadtest/BASELINE.md: /health waited 3 s during a
+signup burst); behind an unbounded queue, logins waited past 60 s
+(docs/loadtest/PHASE1A.md). The HTTP tests hold the login hash thread with a
+real blocking job, so a request's verify is genuinely queued while the test
+acts; no part of the auth path is replaced.
+"""
+import asyncio
+import threading
+import time
+import uuid
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.api import auth as auth_module
+from src.api.auth import (
+    hash_password,
+    hash_password_async,
+    verify_password,
+    verify_password_async,
+)
+from src.config import settings
+from src.db import User
+
+# A loop that is free ticks every ~5 ms; one bcrypt hash on the loop is ~200 ms.
+_STALL_MS = 100
+_PASSWORD = "SecurePass1!"
+
+
+async def _max_loop_gap_ms(work) -> float:
+    """Run `work` while a ticker records the longest gap between its wake-ups."""
+    gaps: list[float] = []
+    done = asyncio.Event()
+
+    async def ticker() -> None:
+        last = time.perf_counter()
+        while not done.is_set():
+            await asyncio.sleep(0.005)
+            now = time.perf_counter()
+            gaps.append((now - last) * 1000)
+            last = now
+
+    task = asyncio.create_task(ticker())
+    await asyncio.sleep(0.02)  # let the ticker start before the work
+    try:
+        await work()
+    finally:
+        done.set()
+        await task
+    return max(gaps)
+
+
+async def test_inline_hash_stalls_the_loop():
+    # Control: proves the measurement can fail. If this stops stalling (much faster
+    # hardware or a lower cost), _STALL_MS no longer separates the two cases.
+    async def inline() -> None:
+        hash_password("correct horse battery staple")
+
+    assert await _max_loop_gap_ms(inline) > _STALL_MS
+
+
+async def test_async_hash_and_verify_keep_the_loop_responsive():
+    stored: list[str] = []
+
+    async def offloaded() -> None:
+        stored.append(await hash_password_async("correct horse battery staple"))
+        assert await verify_password_async("correct horse battery staple", stored[0])
+        assert not await verify_password_async("wrong password", stored[0])
+
+    assert await _max_loop_gap_ms(offloaded) < _STALL_MS
+    # same hash format and cost as the sync path, so existing hashes still verify
+    assert stored[0].startswith("$2b$12$")
+    assert verify_password("correct horse battery staple", stored[0])
+
+
+class _HeldLoginThread:
+    """Occupy the login hash thread (PASSWORD_HASH_WORKERS=1) until released."""
+
+    def __enter__(self):
+        assert settings.PASSWORD_HASH_WORKERS == 1, "these tests assume one hash thread per kind"
+        self.release = threading.Event()
+        running = threading.Event()
+
+        def hold() -> None:
+            running.set()
+            self.release.wait(30)
+
+        self.pool = auth_module._hash_pool("login")
+        self.job = self.pool.submit(hold)
+        # until it runs, the hold job itself would count as a queued verify
+        assert running.wait(10), "login hash thread never picked up the hold job"
+        return self
+
+    async def until_queued(self, n: int) -> None:
+        """Wait until n verifies are queued behind the held job."""
+        for _ in range(500):
+            if self.pool._work_queue.qsize() >= n:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"{n} login verify(s) never reached the hash queue")
+
+    def __exit__(self, *exc):
+        self.release.set()
+        self.job.result(timeout=30)
+
+
+async def _register(client: AsyncClient) -> str:
+    email = f"test_{uuid.uuid4().hex[:8]}@test.bridgeleads.io"
+    resp = await client.post("/auth/register", json={
+        "first_name": "Test", "last_name": "User", "email": email, "password": _PASSWORD,
+    })
+    assert resp.status_code == 201, resp.text
+    return email
+
+
+def _login(client: AsyncClient, email: str):
+    return asyncio.create_task(client.post("/auth/login", json={"email": email, "password": _PASSWORD}))
+
+
+async def test_login_while_queued_succeeds_when_nothing_changed(client: AsyncClient, db: AsyncSession):
+    # Control for the next test: holding the hash thread alone does not fail a login.
+    email = await _register(client)
+    with _HeldLoginThread() as held:
+        task = _login(client, email)
+        await held.until_queued(1)
+    resp = await task
+    assert resp.status_code == 200, resp.text
+    assert "access_token" in resp.json()
+
+
+async def test_password_change_during_queued_verify_refuses_the_login(client: AsyncClient, db: AsyncSession):
+    email = await _register(client)
+    with _HeldLoginThread() as held:
+        task = _login(client, email)
+        await held.until_queued(1)  # the login has read the row and waits for its verify
+        # A password reset commits while the verify of the OLD password is queued.
+        await db.execute(
+            update(User).where(User.email_hmac == _email_hmac(email))
+            .values(password_hash=hash_password("A-new-password-9!"))
+        )
+        await db.commit()
+    resp = await task
+    # The old password still matches the row read before the wait; the fresh
+    # re-read must catch the change and refuse to issue tokens.
+    assert resp.status_code == 401, resp.text
+    assert "access_token" not in resp.json()
+
+
+async def test_logins_past_the_slots_get_503_with_retry_after(client: AsyncClient, db: AsyncSession, monkeypatch):
+    email, other = await _register(client), await _register(client)
+    monkeypatch.setattr(settings, "LOGIN_HASH_SLOTS", 1)
+    with _HeldLoginThread() as held:
+        first = _login(client, email)
+        await held.until_queued(1)
+        started = time.perf_counter()
+        # a different account, so the per-email lockout lease is not what refuses it
+        refused = await client.post("/auth/login", json={"email": other, "password": _PASSWORD})
+        refused_ms = (time.perf_counter() - started) * 1000
+    assert refused.status_code == 503
+    assert refused.headers["retry-after"] == "5"
+    assert refused.json()["detail"] == "auth-busy"
+    assert refused_ms < 1000  # refused at once, not after waiting in the queue
+    assert (await first).status_code == 200
+    assert auth_module._hash_in_flight == {"signup": 0, "login": 0}  # slots released
+
+
+async def test_signups_past_the_slots_get_auth_busy_and_nothing_is_written(client: AsyncClient, db: AsyncSession, monkeypatch):
+    # The website retries this exact refusal (bridgeleads-web lib/signup-retry.ts),
+    # which is only safe because the account is not written before the slot check.
+    monkeypatch.setattr(settings, "SIGNUP_HASH_SLOTS", 0)
+    email = f"busy_{uuid.uuid4().hex[:8]}@test.bridgeleads.io"
+    refused = await client.post("/auth/register", json={
+        "first_name": "Test", "last_name": "User", "email": email, "password": _PASSWORD,
+    })
+    assert refused.status_code == 503
+    assert refused.headers["retry-after"] == "5"
+    assert refused.json()["detail"] == "auth-busy"
+    found = await db.execute(select(User).where(User.email_hmac == _email_hmac(email)))
+    assert found.scalars().first() is None
+
+
+def _email_hmac(email: str) -> str:
+    from src.utils.crypto import blind_index
+    return blind_index(email)
+
+
+
+async def _wait_for(predicate, what: str) -> None:
+    for _ in range(500):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+async def test_cancelled_request_keeps_its_slot_until_the_running_hash_returns():
+    # bcrypt in a thread cannot be interrupted, so a cancelled request (client gone)
+    # must not free its slot while the hash still burns CPU: that would over-admit.
+    release, running = threading.Event(), threading.Event()
+
+    def stand_in_for_bcrypt() -> None:
+        running.set()
+        release.wait(30)
+
+    async def request() -> None:
+        async with auth_module.password_work_slot("login"):
+            await auth_module._run_hash("login", stand_in_for_bcrypt)
+
+    task = asyncio.create_task(request())
+    await _wait_for(running.is_set, "the job to start")
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert auth_module._hash_in_flight["login"] == 1  # still held by the running job
+    release.set()
+    await _wait_for(lambda: auth_module._hash_in_flight["login"] == 0, "the slot to be released")
+
+
+async def test_cancelled_queued_job_keeps_its_slot_until_dropped_and_skips_bcrypt():
+    # A request cancelled while its job waits in the executor queue: the job is not
+    # cancelled (a cancelled future counts as done while its work item still sits
+    # in the queue); it is marked abandoned, keeps the slot until a worker dequeues
+    # it, and the worker skips the bcrypt. So queued work never exceeds the slots.
+    with _HeldLoginThread():
+        ran = threading.Event()
+
+        async def request() -> None:
+            async with auth_module.password_work_slot("login"):
+                await auth_module._run_hash("login", ran.set)
+
+        task = asyncio.create_task(request())
+        await _wait_for(lambda: auth_module._hash_in_flight["login"] == 1, "the slot to be taken")
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0.05)
+        assert auth_module._hash_in_flight["login"] == 1  # job still queued behind the hold
+    await _wait_for(lambda: auth_module._hash_in_flight["login"] == 0, "the slot to be released")
+    assert not ran.is_set()  # the worker dropped the abandoned job without running it
+
+
+# ─── Lockout lease: check + record is no longer check-then-act ─────────────────
+
+async def test_second_concurrent_login_for_same_email_is_refused(client: AsyncClient, db: AsyncSession):
+    email = await _register(client)
+    with _HeldLoginThread() as held:
+        first = _login(client, email)
+        await held.until_queued(1)  # first attempt holds the lease, verify queued
+        second = await client.post("/auth/login", json={"email": email, "password": "WrongPass1!"})
+    assert second.status_code == 429
+    assert second.headers["retry-after"] == "1"
+    assert (await first).status_code == 200
+    # lease released: a later attempt is admitted again
+    assert (await client.post("/auth/login", json={"email": email, "password": _PASSWORD})).status_code == 200
+
+
+async def test_expired_lease_is_purged_and_its_late_release_spares_the_new_owner(redis_client):
+    from fastapi import HTTPException
+
+    from src.api.middleware.auth_hardening import BruteForceProtection as BF
+
+    email = f"lease_{uuid.uuid4().hex[:8]}@test.bridgeleads.io"
+    key = f"{BF._INFLIGHT_PREFIX}email:{_email_hmac(email)}"
+    # A lease that expired (score in the past) inside a set that is still alive:
+    # only score pruning, not the key's TTL, can free it.
+    redis_client.zadd(key, {"stale-attempt": 1})
+    redis_client.pexpire(key, 60_000)
+    async with BF.attempt("10.1.1.2", email):  # stale lease pruned: admitted
+        # the stale attempt "finishes" late: owner-only release of its own id
+        from src.api.middleware.auth_hardening import _RELEASE_ATTEMPT_LUA, _get_redis
+        await _get_redis().eval(_RELEASE_ATTEMPT_LUA, 2, f"{BF._INFLIGHT_PREFIX}ip:10.1.1.9", key, "stale-attempt")
+        with pytest.raises(HTTPException) as refused:  # the new owner's lease survived
+            async with BF.attempt("10.1.1.3", email):
+                pass
+        assert refused.value.status_code == 429
+    assert redis_client.zcard(key) == 0  # and it released its own lease on exit
+
+
+async def test_ip_holds_at_most_five_attempts_in_flight():
+    from contextlib import AsyncExitStack
+
+    from fastapi import HTTPException
+
+    from src.api.middleware.auth_hardening import BruteForceProtection as BF
+
+    ip = f"10.2.{uuid.uuid4().int % 250}.7"
+    async with AsyncExitStack() as stack:
+        for i in range(5):  # the documented per-IP cap, not read from the code under test
+            await stack.enter_async_context(BF.attempt(ip, f"ip{i}_{uuid.uuid4().hex[:6]}@test.bridgeleads.io"))
+        with pytest.raises(HTTPException) as refused:
+            async with BF.attempt(ip, f"ip6_{uuid.uuid4().hex[:6]}@test.bridgeleads.io"):
+                pass
+        assert refused.value.status_code == 429
+
+
+async def test_replayed_verify_link_is_refused_before_any_hash(client: AsyncClient, db: AsyncSession, monkeypatch):
+    from src.api.routes.auth_helpers.tokens import _mint_verify_token
+    from src.db import PendingRegistration
+
+    monkeypatch.setattr(settings, "EMAIL_VERIFICATION_ENABLED", True)
+    email = f"verify_{uuid.uuid4().hex[:8]}@test.bridgeleads.io"
+    assert (await client.post("/auth/register", json={"email": email})).status_code == 200
+    pending = (await db.execute(
+        select(PendingRegistration).where(PendingRegistration.email_hmac == _email_hmac(email))
+    )).scalars().one()
+    token = _mint_verify_token(pending.id, pending.expires_at)
+    body = {"token": token, "new_password": _PASSWORD, "first_name": "V", "last_name": "O"}
+    assert (await client.post("/auth/verify-email", json=body)).status_code == 200
+    # With no signup hash slots at all, a replay can only answer 400 if it never
+    # asked for one (a request that needed a hash would get 503).
+    monkeypatch.setattr(settings, "SIGNUP_HASH_SLOTS", 0)
+    replay = await client.post("/auth/verify-email", json=body)
+    assert replay.status_code == 400

@@ -223,8 +223,10 @@ def drive_privacy_erasures(*, budget_s: float = _TICK_BUDGET_S, store: R2Store |
                            now: datetime | None = None) -> dict:
     """One bounded tick over every open erasure. Returns {rule_id: phase} plus counts."""
     from src.db.session import system_sync_session
+    from src.workers import shared_scrape
 
     deadline = time.monotonic() + budget_s
+    shared_scrape.purge_stale()
     store = store or R2Store()
     with system_sync_session() as lock_db:
         if not lock_db.execute(text("SELECT pg_try_advisory_lock(:k)"),

@@ -8,16 +8,20 @@ Usage:
         await rate_limit(request, zone="auth")
 """
 
+import asyncio
 import ipaddress
 import logging
+import math
 import secrets
 import time
+import uuid
 
 import redis.asyncio as aioredis
 import redis.exceptions as redis_exceptions
 from fastapi import HTTPException, Request, status
 
 from src.config import settings
+from src.utils.redis_breaker import request_client
 
 _logger = logging.getLogger("security.rate_limit")
 
@@ -86,7 +90,25 @@ _ZONES: dict[str, tuple[int, int]] = {
     "privacy_address": (3, 86400),
     "privacy_domain": (100, 86400),
     "privacy_budget": (500, 86400),
+    # Every authenticated request, per user (JWT and API key alike), on top of the route's
+    # own zone: one account (or one stolen token) cannot flood the uncovered reads, each of
+    # which opens a database connection. A user with several tabs polls ~30-120/min.
+    # Refuses (503) while the limiter is unavailable (_HARD_FAIL_ZONES): authenticated
+    # requests already need Redis for the revocation checks.
+    "account": (300, 60),
+    # POST /auth/logout, per verified token subject; it decodes its own tokens.
+    "account_logout": (20, 60),
+    # POST /auth/logout-all, per session family: only that session spends it, so neither a
+    # flood from the same account nor another (stolen) session can block signing out
+    # everywhere. API-key callers spend `account` instead.
+    "account_logout_all": (10, 60),
+    # GET /jobs/{id}/logs, per user: how often live log streams may be started (the
+    # lease store separately caps how many stay open at once, 5).
+    "sse_start": (15, 60),
 }
+for _zone, (_limit, _window) in _ZONES.items():
+    if _limit <= 0 or _window <= 0:
+        raise RuntimeError(f"rate limit zone {_zone!r} needs a positive limit and window")
 
 _redis_client: aioredis.Redis | None = None
 
@@ -94,7 +116,7 @@ _redis_client: aioredis.Redis | None = None
 def _get_redis() -> aioredis.Redis:
     global _redis_client
     if _redis_client is None:
-        _redis_client = aioredis.from_url(settings.REDIS_URL, **settings.redis_kwargs())
+        _redis_client = request_client(settings.REDIS_URL, **settings.redis_request_kwargs())
     return _redis_client
 
 
@@ -224,15 +246,30 @@ _FALLBACK_ZONES = frozenset(
 # Zones that refuse outright while Redis is down: their limit is global (one shared send
 # budget), which a per-process fallback cannot enforce (Codex review of Phase 6 P8).
 _HARD_FAIL_ZONES = frozenset(
-    {"privacy_ip", "privacy_net", "privacy_address", "privacy_domain", "privacy_budget"}
+    {"privacy_ip", "privacy_net", "privacy_address", "privacy_domain", "privacy_budget",
+     # Live log streams start only on a confirmed admission (Codex R1 review 2): a terminal
+     # replay takes no stream lease, so nothing else bounds it during an outage.
+     "sse_start"}
 )
+# Per-account ceilings (R1a): while Redis cannot answer, each process enforces its share, so
+# reads still proceed (the recorded Q1/AO4 decisions: a stalled limiter must not turn reads
+# into 503s). Degraded mode, owner decision 2026-12-12: the local counts do not see Redis's,
+# so in the minute Redis fails or recovers (or with one replica on each) an account can
+# reach up to about twice its ceiling; a process restarted during the outage starts a fresh
+# count, so a restart in that same minute can add one more share (owner accepted, same day).
+# shortcut: assumes 2 API replicas; raise it when the API scales out.
+_API_REPLICAS = 2
+_SHARED_FALLBACK_ZONES = frozenset({"account", "account_logout", "account_logout_all"})
 # Insertion-ordered (dict preserves order), so the oldest keys are the cheapest
 # to find when we need to reclaim space.
 _fallback_hits: dict[str, list[float]] = {}
 _FALLBACK_MAX_KEYS = 10_000
+# While the map is full of live buckets: when the soonest of them expires. Until then a new
+# key is refused without another full scan (one scan per expiry, not one per newcomer).
+_fallback_full_until = 0.0
 
 
-def _fallback_allow(key: str, max_requests: int, window_seconds: int, now: float) -> bool:
+def _fallback_allow(key: str, max_requests: int, window_seconds: int, now: float) -> float | None:
     """Per-process limiter used only while Redis is unavailable.
 
     Memory is bounded by EXPIRY-ONLY eviction, never by clearing. The previous
@@ -246,12 +283,20 @@ def _fallback_allow(key: str, max_requests: int, window_seconds: int, now: float
     rather than evicting someone else's. During an outage a new client seeing a
     429 is the correct trade against silently disarming the limiter for all
     existing ones. (Codex.)
+
+    Returns None when admitted, else the seconds until a request would be. Like the Redis
+    limiter, only admitted requests are counted.
     """
+    global _fallback_full_until
     cutoff = now - window_seconds
+    if key not in _fallback_hits and len(_fallback_hits) >= _FALLBACK_MAX_KEYS \
+            and now < _fallback_full_until:
+        return _fallback_full_until - now  # a retry hint: live traffic can extend it
     bucket = _fallback_hits.setdefault(key, [])
     bucket[:] = [t for t in bucket if t > cutoff]
 
     if len(_fallback_hits) > _FALLBACK_MAX_KEYS:
+        soonest = float("inf")
         # Drop only EXPIRED buckets, oldest-first. A bucket's stale timestamps
         # are normally pruned only when ITS OWN key is next seen, so a candidate
         # must be re-filtered here before deciding it is empty — otherwise
@@ -259,17 +304,17 @@ def _fallback_allow(key: str, max_requests: int, window_seconds: int, now: float
         # caller forever. (Caught by
         # test_expired_buckets_are_reclaimed_so_normal_traffic_is_not_denied.)
         #
-        # Using this call's cutoff is sound because every _FALLBACK_ZONES zone
-        # shares the same 60s window. Adding a fallback zone with a LONGER window
-        # would make this prune another zone's entries early — widen the cutoff
-        # here if that ever happens.
+        # Each bucket is judged by its own zone's window (the key starts with the zone):
+        # `avatar` counts over an hour, the others over a minute.
         for k in list(_fallback_hits):
             if len(_fallback_hits) <= _FALLBACK_MAX_KEYS:
                 break
             if k == key:
                 continue
             other = _fallback_hits[k]
-            if other and other[-1] > cutoff:
+            other_window = _ZONES.get(k.split(":", 1)[0], _ZONES["general"])[1]
+            if other and other[-1] > now - other_window:
+                soonest = min(soonest, other[-1] + other_window)
                 continue  # still live, leave it alone
             del _fallback_hits[k]
         if len(_fallback_hits) > _FALLBACK_MAX_KEYS:
@@ -277,13 +322,19 @@ def _fallback_allow(key: str, max_requests: int, window_seconds: int, now: float
             # evicting an active one. Do not leave an empty bucket behind.
             if not bucket:
                 _fallback_hits.pop(key, None)
-            return False
+            _fallback_full_until = soonest
+            return soonest - now
 
+    if len(bucket) >= max_requests:
+        return bucket[len(bucket) - max_requests] + window_seconds - now
     bucket.append(now)
-    return len(bucket) <= max_requests
+    return None
 
 
-async def rate_limit(request: Request, zone: str = "general", identifier: str | None = None) -> None:
+async def rate_limit(
+    request: Request, zone: str = "general", identifier: str | None = None,
+    bound: float | None = None,
+) -> None:
     """Raises HTTP 429 if the caller exceeds the zone's rate limit.
 
     Args:
@@ -292,22 +343,37 @@ async def rate_limit(request: Request, zone: str = "general", identifier: str | 
             'export', 'writes', 'lookup_quote', 'lookup_read'). An unknown zone falls back to
             'general'.
         identifier: Custom key (e.g. user_id). Falls back to client IP.
+        bound: Seconds to wait for Redis; no answer in time is handled as an outage.
     """
     max_requests, window_seconds = _ZONES.get(zone, _ZONES["general"])
     key_id = identifier or client_ip(request)
     redis_key = f"rl:{zone}:{key_id}"
 
+    global _redis_down
     now = time.time()
-    window_start = now - window_seconds
-
     r = _get_redis()
-    pipe = r.pipeline()
-    pipe.zremrangebyscore(redis_key, "-inf", window_start)
-    pipe.zadd(redis_key, {str(now): now})
-    pipe.zcard(redis_key)
-    pipe.expire(redis_key, window_seconds)
     try:
-        results = await pipe.execute()
+        # Every authenticated request runs the per-account check. After a lost connection it
+        # skips this client for a few seconds, so an outage does not cost every request a
+        # connection timeout there. Only the account checks use the pause: a route's own
+        # check (a purchase's, AO4) always asks Redis, so it still sees a stall. A stall past
+        # `bound` or a command error (ResponseError) fails only this check.
+        paused_zone = zone in _SHARED_FALLBACK_ZONES
+        if paused_zone and _redis_down[0] is r and _monotonic() < _redis_down[1]:
+            raise redis_exceptions.ConnectionError("rate limiter Redis recently failed")
+        try:
+            admitted, wait = await asyncio.wait_for(r.eval(
+                _SLIDING_WINDOW_LUA, 1, redis_key, now, window_seconds, max_requests,
+                uuid.uuid4().hex,
+            ), bound)
+        except TimeoutError as exc:
+            # A stall, not a lost connection: no pause, so a caller with its own outer bound
+            # (the purchase routes, AO4) still sees the stall and refuses rather than buys.
+            raise redis_exceptions.TimeoutError("rate limiter Redis did not answer") from exc
+        except (redis_exceptions.ConnectionError, redis_exceptions.TimeoutError):
+            if paused_zone:
+                _redis_down = (r, _monotonic() + _REDIS_SKIP_AFTER_ERROR_S)
+            raise
     except redis_exceptions.RedisError as exc:
         # Rate limiting is best-effort defense — if the limiter itself
         # cannot run (Upstash quota throttle, network blip, connection
@@ -331,24 +397,54 @@ async def rate_limit(request: Request, zone: str = "general", identifier: str | 
         # I2: for security-critical zones, fall back to a per-process limiter
         # instead of fully failing open — a Redis incident must not hand an
         # attacker an unthrottled /auth/login or webhook-spray window.
-        if zone in _FALLBACK_ZONES and not _fallback_allow(
-            f"{zone}:{key_id}", max_requests, window_seconds, now
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many requests. Please slow down.",
-                headers={"Retry-After": str(window_seconds)},
-            )
+        now = _monotonic()  # after the wait, and never backwards: buckets stay in order
+        if zone in _SHARED_FALLBACK_ZONES:
+            max_requests = max(1, max_requests // _API_REPLICAS)
+        if zone in _FALLBACK_ZONES or zone in _SHARED_FALLBACK_ZONES:
+            wait = _fallback_allow(f"{zone}:{key_id}", max_requests, window_seconds, now)
+            if wait is not None:
+                raise _too_many(wait)
         return
 
-    request_count: int = results[2]
+    if not admitted:
+        raise _too_many(float(wait))
 
-    if request_count > max_requests:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many requests. Please slow down.",
-            headers={"Retry-After": str(window_seconds)},
-        )
+
+def _too_many(wait_seconds: float) -> HTTPException:
+    """429 with the seconds until a request would be admitted again."""
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Too many requests. Please slow down.",
+        headers={"Retry-After": str(max(1, math.ceil(wait_seconds)))},
+    )
+
+
+_REDIS_SKIP_AFTER_ERROR_S = 5.0
+_monotonic = time.monotonic  # bound at import: tests replace this module's `time`
+# The client that last lost its connection, and until when it is skipped; a replaced client
+# (a reconnect, a test) starts trusted.
+_redis_down: tuple[object, float] = (None, 0.0)
+
+# Admitted-only sliding window, atomic (Codex 2026-12-12). A refused request is not counted,
+# so a client retrying in a loop never locks itself out with its own refusals, and the answer
+# says when the oldest admitted request leaves the window. Scores are the API host's clock in
+# seconds, as before (no TIME in a writing script: src/api/sse_leases.py), so replicas on the
+# old code still read the same sets during a deploy; a set the old code overfilled frees a
+# slot only when its (count - limit)th entry expires.
+_SLIDING_WINDOW_LUA = """
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+local n = redis.call('ZCARD', KEYS[1])
+if n >= limit then
+  local oldest = redis.call('ZRANGE', KEYS[1], n - limit, n - limit, 'WITHSCORES')
+  return {0, tostring(tonumber(oldest[2]) + window - now)}
+end
+redis.call('ZADD', KEYS[1], now, ARGV[4])
+redis.call('EXPIRE', KEYS[1], window)
+return {1, '0'}
+"""
 
 
 async def once_per(key: str, ttl_seconds: int) -> bool:

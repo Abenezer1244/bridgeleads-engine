@@ -52,7 +52,16 @@ async def _pending(db: AsyncSession, user: User) -> list[PendingEmailChange]:
 
 
 def _link_token(row: PendingEmailChange) -> str:
-    return _mint_token(row.id, row.user_id, row.expires_at)
+    """The link the request emailed: it carries the account's generation then, which
+    no test here moves between the request and the confirm."""
+    from sqlalchemy import text
+
+    from src.db.session import sync_engine
+
+    with sync_engine.connect() as c:
+        cg = c.execute(text("SELECT credential_generation FROM users WHERE id = :u"),
+                       {"u": row.user_id}).scalar_one()
+    return _mint_token(row.id, row.user_id, row.expires_at, cg)
 
 
 async def _confirm(client: AsyncClient, token: str):
@@ -155,7 +164,7 @@ async def test_expired_tampered_and_foreign_tokens_are_refused(
     await _request(client, auth, "later@example.com")
     (row,) = await _pending(db, starter_user)
     good = _link_token(row)
-    for bad in (good[:-2] + "xx", _mint_reset_token(starter_user.id), "garbage"):
+    for bad in (good[:-2] + "xx", _mint_reset_token(starter_user.id, starter_user.credential_generation), "garbage"):
         assert (await _confirm(client, bad)).status_code == 400
     await db.execute(update(PendingEmailChange).where(PendingEmailChange.id == row.id)
                      .values(expires_at=datetime.now(UTC) - timedelta(seconds=1)))

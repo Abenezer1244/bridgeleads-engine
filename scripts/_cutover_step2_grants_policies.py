@@ -40,6 +40,9 @@ _GRANTS = [
     # pending_registrations (074): register INSERT + verify SELECT/DELETE (2nd
     # allowlisted app DELETE — verify drops the address's sibling staging rows).
     "GRANT SELECT, INSERT, DELETE ON pending_registrations TO bridgeleads_app",
+    # mfa_challenge_claims (184): redeem claims a challenge jti; append-only for the app.
+    "GRANT SELECT, INSERT ON mfa_challenge_claims TO bridgeleads_app",
+    "REVOKE UPDATE, DELETE ON mfa_challenge_claims FROM bridgeleads_app",
     "REVOKE DELETE ON users, scraper_configs, jobs FROM bridgeleads_app",
     "REVOKE UPDATE, DELETE ON county_connectors, password_history FROM bridgeleads_app",
     "REVOKE INSERT, UPDATE, DELETE ON results, job_logs, referral_events, "
@@ -134,6 +137,11 @@ _GRANTS = [
     "GRANT DELETE ON mfa_backup_codes, mfa_break_glass_codes TO bridgeleads_system",
     # pending_registrations (074): worker dispatch SELECT/UPDATE (ALL TABLES) + purge DELETE
     "GRANT DELETE ON pending_registrations TO bridgeleads_system",
+    # mfa_challenge_claims (184): the hourly beat deletes expired claims.
+    "GRANT SELECT ON mfa_challenge_claims TO bridgeleads_system",
+    "GRANT DELETE ON mfa_challenge_claims TO bridgeleads_system",
+    # ...and nothing the ALL TABLES grant above handed it: the claims are the API's.
+    "REVOKE INSERT, UPDATE ON mfa_challenge_claims FROM bridgeleads_system",
     # skip_trace_cache: the §7 retention sweep deletes aged rows. NULLing the PII
     # on `results` needs no new grant (the ALL TABLES UPDATE above covers it);
     # this is the only new privilege the retention task requires.
@@ -208,6 +216,7 @@ _VERIFY_APP_ACTION_COLUMNS = """
 #   mfa_backup_codes         scripts/reset_user_mfa.py
 #   mfa_break_glass_codes    scripts/reset_user_mfa.py
 #   pending_registrations    hourly expired-row purge
+#   mfa_challenge_claims     hourly expired-claim purge (scheduler_helpers/registration.py)
 #   skip_trace_cache         daily §7 retention purge (scheduler_helpers/retention.py)
 #   pending_skip_trace_rows  the claim's lost-race withdrawal (skip_trace_claim.py), O-D
 _SYSTEM_DELETE_TABLES = (
@@ -217,6 +226,7 @@ _SYSTEM_DELETE_TABLES = (
     "mfa_backup_codes",
     "mfa_break_glass_codes",
     "pending_registrations",
+    "mfa_challenge_claims",
     "skip_trace_cache",
     "pending_skip_trace_rows",
 )

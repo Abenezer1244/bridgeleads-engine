@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import logging
 import uuid
 from contextlib import asynccontextmanager
@@ -19,12 +21,18 @@ from src.api import (
     segments_router,
     webhooks_router,
 )
-from src.api.errors import RunRefusedHTTPException, run_refused_handler
+from src.api.errors import (
+    RefHTTPException,
+    RunRefusedHTTPException,
+    ref_http_handler,
+    run_refused_handler,
+)
 from src.api.middleware import DatabaseUnavailableMiddleware, SecurityHeadersMiddleware
 from src.api.middleware.rate_limit import require_valid_bff_assertion
 from src.api.readiness import database_ready
 from src.config import settings
 from src.utils.error_tracking import init_error_tracking, tag_request_ref
+from src.utils.ops_counters import OpsCounterMiddleware
 
 # P0-03: before the app is built, so the Starlette/FastAPI integration wraps it.
 # No-op unless SENTRY_DSN is set (src/utils/error_tracking.py).
@@ -57,7 +65,21 @@ async def lifespan(app: FastAPI):
     # SECRET_KEY-derived fallback in prod/strict (incident 2026-06).
     from src.utils.crypto import _instance
     _instance()
-    yield
+    from src.api.auth import shutdown_password_pools
+
+    # Phase 5: response counters to Redis for the ops alerts (src/utils/ops_counters.py)
+    from src.utils.ops_counters import run_flusher
+    flusher = asyncio.create_task(run_flusher())
+    try:
+        yield
+    finally:
+        flusher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await flusher  # its last bounded flush runs here
+        shutdown_password_pools()
+        # A bounded API pool keeps idle sessions open: hand them back on shutdown.
+        import src.db.session as _db_session
+        await _db_session.async_engine.dispose()
 
 
 app = FastAPI(
@@ -95,6 +117,9 @@ app.add_middleware(
     # origin from the API) cannot read how long to wait after a 429/503.
     expose_headers=["Retry-After"],
 )
+# Added last, so outermost: it counts every response, CORS and the 503s above included
+# (src/utils/ops_counters.py).
+app.add_middleware(OpsCounterMiddleware)
 
 # ─── Routers ──────────────────────────────────────────────────────────────────
 
@@ -140,6 +165,8 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 # A refused run's 402 carries a machine code beside its unchanged sentence
 # (src/api/errors.py). Resolved by MRO, so it wins over the HTTPException default.
 app.add_exception_handler(RunRefusedHTTPException, run_refused_handler)
+# An infrastructure refusal (e.g. the revocation store is down) carries a logged ref.
+app.add_exception_handler(RefHTTPException, ref_http_handler)
 
 
 # ─── Logging: strip secrets from access logs ─────────────────────────────────

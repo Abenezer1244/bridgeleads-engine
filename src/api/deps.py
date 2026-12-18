@@ -16,7 +16,7 @@ from src.db.session import get_db
 
 async def get_rls_db(
     current_user: Annotated[User, Depends(get_current_user)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_db, scope="function")],
 ) -> AsyncSession:
     """Yields an async DB session with PostgreSQL RLS enforced for the current user.
 

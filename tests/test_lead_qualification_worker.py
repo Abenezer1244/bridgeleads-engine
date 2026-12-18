@@ -467,7 +467,7 @@ async def test_results_and_download_exclude_held_rows(client, db, business_user,
     assert [i["party_name"] for i in body["items"]] == ["QUALIFIED OWNER ONE"]
     assert body["new_count"] == 1
 
-    token = mint_download_token(str(business_user.id), job_id, ttl_seconds=60)
+    token = mint_download_token(str(business_user.id), job_id, ttl_seconds=60, cg=0)
     dl = await client.get(f"/jobs/{job_id}/download", params={"token": token})
     assert dl.status_code == 200, dl.text
     assert "QUALIFIED OWNER ONE" in dl.text and "77 HELD ST" not in dl.text

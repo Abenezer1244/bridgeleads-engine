@@ -366,13 +366,48 @@ def _send_export_ready(to: str, link: str, expires_at: datetime) -> None:
     _send(to, subject, preheader, lines, cta=cta)
 
 
+def export_link(db, export_id, *, unsent_only: bool = True) -> tuple[str, str] | None:
+    """(owner's current address, download link) for one ready export, or None.
+
+    Read-only: one read just before minting checks the owner is still active and not
+    being deleted and the export still ready and not near expiry (and, for the send
+    loop, still unsent). The link carries the owner's generation from that same read,
+    so a deletion requested after it bumps the generation and the link dies even if
+    the account is later restored (Codex). Also the operator canary's entry point
+    (unsent_only=False): it sends nothing and marks nothing."""
+    from sqlalchemy import DateTime, column, table
+
+    from src.api.download_tokens import mint_account_export_token
+    from src.db.models import User
+
+    e = table("account_exports", column("id"), column("user_id"), column("status"),
+              column("email_sent_at"), column("expires_at", DateTime(timezone=True)))
+    conds = [e.c.id == str(export_id), e.c.status == "ready",
+             e.c.expires_at > text("now() + interval '1 hour'"),
+             User.is_active, User.deletion_state.is_(None)]
+    if unsent_only:
+        conds.append(e.c.email_sent_at.is_(None))
+    row = db.execute(
+        select(User, e.c.expires_at).join(e, e.c.user_id == User.id).where(*conds)
+        .execution_options(populate_existing=True)
+    ).first()
+    if row is None:
+        db.rollback()
+        return None
+    owner, expires_at = row
+    # ORM: the decrypted, CURRENT address.
+    email, cg, user_id = owner.email, owner.credential_generation, str(owner.id)
+    db.rollback()
+    ttl = int((expires_at - datetime.now(UTC)).total_seconds())
+    token = mint_account_export_token(user_id, str(export_id), ttl_seconds=ttl, cg=cg)
+    return email, f"{settings.API_BASE_URL.rstrip('/')}/auth/export/{export_id}/download?token={token}"
+
+
 def _send_links(db, send) -> int:
     if not settings.RESEND_API_KEY or not settings.API_BASE_URL:
         # A config error, not a delivery failure: leave the emails owed.
         _logger.error("RESEND_API_KEY or API_BASE_URL unset: export emails left pending")
         return 0
-    from src.api.download_tokens import mint_account_export_token
-    from src.db.models import User
     from src.workers.delivery import _email_error_summary
 
     rows = db.execute(text("""
@@ -386,11 +421,10 @@ def _send_links(db, send) -> int:
     """), {"max": _EMAIL_MAX_ATTEMPTS, "n": _BATCH}).all()
     sent = 0
     for row in rows:
-        email = db.get(User, row.user_id).email  # ORM: decrypted, the CURRENT address
-        db.rollback()
-        ttl = int((row.expires_at - datetime.now(UTC)).total_seconds())
-        token = mint_account_export_token(str(row.user_id), str(row.id), ttl_seconds=ttl)
-        link = f"{settings.API_BASE_URL.rstrip('/')}/auth/export/{row.id}/download?token={token}"
+        found = export_link(db, row.id)  # re-checked in one read just before minting
+        if found is None:
+            continue
+        email, link = found
         try:
             send(email, link, row.expires_at)
         except Exception as exc:  # noqa: BLE001 - recorded and retried with backoff

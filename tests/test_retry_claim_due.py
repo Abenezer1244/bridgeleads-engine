@@ -78,7 +78,7 @@ def test_watchdog_recovers_a_young_retry_whose_countdown_was_lost(monkeypatch):
     from src.workers.scheduler import watchdog_stuck_jobs
 
     delivered: list[str] = []
-    monkeypatch.setattr(tasks.run_scrape_job, "delay", lambda jid, *a, **k: delivered.append(str(jid)))
+    monkeypatch.setattr(tasks.run_scrape_job, "apply_async", lambda args, **k: delivered.append(args[0]))
     lost, just_due, waiting = _pending_retry(-15 * 60), _pending_retry(-60), _pending_retry(600)
     try:
         watchdog_stuck_jobs()

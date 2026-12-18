@@ -637,6 +637,20 @@
               "property_address": true
             }
           },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 8,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
           "include_living_owner_tod": {
             "anyOf": [
               {
@@ -3399,7 +3413,7 @@
         "type": "object"
       },
       "IdempotencyKeyReusedResponse": {
-        "description": "422 from POST /jobs: the idempotency key was already used by this account\nfor a different run request (another scraper or trigger).",
+        "description": "422 from POST /jobs or POST /batches: the idempotency key was already used\nby this account for a different request.",
         "properties": {
           "detail": {
             "$ref": "#/components/schemas/IdempotencyKeyReusedDetail"
@@ -8679,6 +8693,7 @@
         ]
       },
       "post": {
+        "description": "Create a batch and start its first run. With `idempotency_key`, a repeat of the same request returns the batch it already created, with its current run status, and starts nothing; keys are scoped to the account for the life of the batch.",
         "operationId": "create_batch_batches_post",
         "requestBody": {
           "content": {
@@ -8726,11 +8741,22 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/RequestValidationErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/IdempotencyKeyReusedResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PlainRefusalResponse"
+                    }
+                  ],
+                  "title": "Response 422 Create Batch Batches Post"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "A malformed body (validation list); the idempotency key already used for a different batch request (`idempotency_key_reused`); or a sentence for a refused batch (size cap, delivery, unsupported counties)."
           }
         },
         "security": [
@@ -11413,7 +11439,7 @@
     },
     "/scrapers/{config_id}/jobs/{job_id}/dialer-replay": {
       "post": {
-        "description": "Re-queue FAILED native-dialer (outbox) deliveries for a job.\n\nNative bulk-less dialers (e.g. PhoneBurner) deliver one contact per POST, so a\njob can finish with some contacts failed (rate-limit/401/outage). This resets\nonly the failed rows to pending and re-runs the outbox drain — delivered rows\nare never re-pushed. The reset runs on the RLS app session (H1: the API holds\napp-role credentials only — no system session in the request path) with the\nexplicit user_id filter kept as the suspenders.",
+        "description": "Re-queue FAILED native-dialer (outbox) deliveries for a job.\n\n``include_unknown`` also re-sends contacts whose worker died mid-send, which may\nalready be in the dialer: off unless asked for.\n\nNative bulk-less dialers (e.g. PhoneBurner) deliver one contact per POST, so a\njob can finish with some contacts failed (rate-limit/401/outage). This resets\nonly the failed rows to pending and re-runs the outbox drain — delivered rows\nare never re-pushed. The reset runs on the RLS app session (H1: the API holds\napp-role credentials only — no system session in the request path) with the\nexplicit user_id filter kept as the suspenders.",
         "operationId": "replay_dialer_push_scrapers__config_id__jobs__job_id__dialer_replay_post",
         "parameters": [
           {
@@ -11432,6 +11458,16 @@
             "schema": {
               "title": "Job Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_unknown",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Unknown",
+              "type": "boolean"
             }
           }
         ],
