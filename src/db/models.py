@@ -85,6 +85,15 @@ def _uuid():
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        # Migration 189, built CONCURRENTLY (alembic/env.py CONCURRENT_INDEXES).
+        Index(
+            "uq_users_verified_from_pending_id",
+            "verified_from_pending_id",
+            unique=True,
+            postgresql_where=text("verified_from_pending_id IS NOT NULL"),
+        ),
+    )
 
     id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     # H3 (P5): encrypted at rest. Fernet is non-deterministic, so this column can
@@ -239,6 +248,9 @@ class User(Base):
     # user's link; referral_credit_cents accumulates $20 per successful
     # conversion of a referred user to a paid plan.
     referral_code = Column(String(16), unique=True, nullable=True, index=True)
+    # The pending_registrations row (the emailed link) this account was verified from
+    # (migration 189): a retry of that link after an unseen success is told to sign in.
+    verified_from_pending_id = Column(UUID(as_uuid=False), nullable=True)
     referred_by_user_id = Column(
         UUID(as_uuid=False),
         ForeignKey("users.id", ondelete="SET NULL"),
