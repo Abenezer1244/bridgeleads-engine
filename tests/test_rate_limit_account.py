@@ -269,10 +269,10 @@ async def test_with_redis_the_whole_ceiling_applies_whatever_the_process_count(
     assert await _admitted_until_refused("account_logout", uuid.uuid4().hex, 6) == 6
 
 
-@pytest.mark.parametrize("value", [1, 2, 4])
-def test_process_count_accepts_positive_whole_numbers(value):
+@pytest.mark.parametrize(("value", "expected"), [(1, 1), (2, 2), (4, 4), ("4", 4), (2.0, 2)])
+def test_process_count_accepts_positive_whole_numbers(value, expected):
     from src.config.settings import Settings
-    assert Settings(API_PROCESS_COUNT=value).API_PROCESS_COUNT == value
+    assert Settings(API_PROCESS_COUNT=value).API_PROCESS_COUNT == expected
 
 
 @pytest.mark.parametrize("value", [0, -1, "two", 1.5])
@@ -287,7 +287,7 @@ def test_process_count_refuses_anything_else(value):
 def test_process_count_defaults_to_two(monkeypatch):
     from src.config.settings import Settings
     monkeypatch.delenv("API_PROCESS_COUNT", raising=False)
-    assert Settings().API_PROCESS_COUNT == 2
+    assert Settings(_env_file=None).API_PROCESS_COUNT == 2  # no local .env can override it
 
 
 async def test_a_command_error_does_not_pause_the_limiter(monkeypatch):
