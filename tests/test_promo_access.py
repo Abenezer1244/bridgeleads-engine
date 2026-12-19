@@ -807,12 +807,13 @@ async def test_a_recorded_event_is_acknowledged_without_running_its_handler_agai
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("api_ms", "shown"), [(None, "2s"), (0, "0"), (700, "700ms")])
+@pytest.mark.parametrize(("api_ms", "shown"), [(None, None), (0, "0"), (700, "700ms")])
 async def test_a_handler_row_lock_keeps_the_connections_own_lock_timeout(
     client, db, monkeypatch, api_lock_timeout, api_ms, shown
 ):
     """The event lock's timeout is undone to what the connection had, not TO DEFAULT,
-    which would drop the API's per-connection bound for the rest of the event."""
+    which would drop the API's per-connection bound for the rest of the event.
+    None: the suite engine's own bound, whatever API_DB_LOCK_TIMEOUT_MS this run has."""
     b = _billing()
     monkeypatch.setattr(b, "_WEBHOOK_LOCK_TIMEOUT", "1s")
     if api_ms is not None:
@@ -834,7 +835,11 @@ async def test_a_handler_row_lock_keeps_the_connections_own_lock_timeout(
     )
 
     assert resp.status_code == 200, resp.text
-    assert captured == [shown], captured
+    if shown is None:
+        from src.db.session import _pg_ms
+        assert [_pg_ms(c) for c in captured] == [settings.API_DB_LOCK_TIMEOUT_MS], captured
+    else:
+        assert captured == [shown], captured
 
 
 def _release_later(holder: AsyncSession, seconds: float = 6.0) -> asyncio.Task:
@@ -1186,10 +1191,14 @@ async def test_a_plan_change_that_waited_on_a_checkout_sees_the_customer_it_save
 
 @pytest.mark.asyncio
 async def test_a_plan_change_behind_a_held_billing_lock_is_a_503_and_touches_no_stripe(
-    client, db, monkeypatch
+    client, db, monkeypatch, api_lock_timeout
 ):
     """With the default API lock bound, a plan change queued behind another billing
     operation gives up with the retryable 503 before any Stripe read or write."""
+    from src.config.settings import Settings
+
+    # The shipped default, set here: a run with another API_DB_LOCK_TIMEOUT_MS (0) too.
+    await api_lock_timeout(Settings.model_fields["API_DB_LOCK_TIMEOUT_MS"].default)
     b = _billing()
     _stub_catalog_prices(monkeypatch, b)
     stripe_calls: list = []
