@@ -93,8 +93,8 @@ _ZONES: dict[str, tuple[int, int]] = {
     # Every authenticated request, per user (JWT and API key alike), on top of the route's
     # own zone: one account (or one stolen token) cannot flood the uncovered reads, each of
     # which opens a database connection. A user with several tabs polls ~30-120/min.
-    # Refuses (503) while the limiter is unavailable (_HARD_FAIL_ZONES): authenticated
-    # requests already need Redis for the revocation checks.
+    # While Redis is down each API process enforces its share of the ceiling
+    # (_SHARED_FALLBACK_ZONES, settings.API_PROCESS_COUNT), so reads keep working.
     "account": (300, 60),
     # POST /auth/logout, per verified token subject; it decodes its own tokens.
     "account_logout": (20, 60),
@@ -336,8 +336,8 @@ _HARD_FAIL_ZONES = frozenset(
 # so in the minute Redis fails or recovers (or with one replica on each) an account can
 # reach up to about twice its ceiling; a process restarted during the outage starts a fresh
 # count, so a restart in that same minute can add one more share (owner accepted, same day).
-# shortcut: assumes 2 API replicas; raise it when the API scales out.
-_API_REPLICAS = 2
+# The share is the ceiling / settings.API_PROCESS_COUNT, read per request, at least 1. During
+# a deploy overlap old and new processes both run, so the sum can briefly reach twice it.
 _SHARED_FALLBACK_ZONES = frozenset({"account", "account_logout", "account_logout_all"})
 # Insertion-ordered (dict preserves order), so the oldest keys are the cheapest
 # to find when we need to reclaim space.
@@ -478,7 +478,7 @@ async def rate_limit(
         # attacker an unthrottled /auth/login or webhook-spray window.
         now = _monotonic()  # after the wait, and never backwards: buckets stay in order
         if zone in _SHARED_FALLBACK_ZONES:
-            max_requests = max(1, max_requests // _API_REPLICAS)
+            max_requests = max(1, max_requests // settings.API_PROCESS_COUNT)
         if zone in _FALLBACK_ZONES or zone in _SHARED_FALLBACK_ZONES:
             wait = _fallback_allow(f"{zone}:{key_id}", max_requests, window_seconds, now)
             if wait is not None:

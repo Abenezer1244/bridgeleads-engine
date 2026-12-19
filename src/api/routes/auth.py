@@ -199,12 +199,13 @@ async def register(
 async def verify_email(
     body: VerifyEmailRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db, scope="function"),
 ) -> TokenResponse:
     """Redeem the email-verification link (EMAIL_VERIFICATION_ENABLED flow):
     validate the single-use token, create the account from the staged pending
     registration, and auto-login (mint session tokens)."""
-    return await _registration_helpers.verify_user_email(body, request, db)
+    return await _registration_helpers.verify_user_email(body, request, background_tasks, db)
 
 
 @router.post("/login", response_model=LoginResponse)

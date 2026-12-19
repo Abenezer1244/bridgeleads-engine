@@ -845,6 +845,111 @@ def account_slots_busy(db, user_id) -> int:
     ).scalar_one()
 
 
+class Admitted(NamedTuple):
+    """admit_next_scrape's choice: the job this worker now runs, already claimed."""
+
+    job_id: str
+    token: AttemptToken
+
+
+def admit_next_scrape(db, delivered_id: str, cap: int,
+                      generation: int | None = None) -> Admitted | AtShare | None:
+    """Fair admission: a delivered run_scrape_job message is one free slot, filled by
+    the eligible job of the account running the fewest scrapes, not by whichever
+    message the broker handed this worker.
+
+    Eligible: pending, due, of an account below ``cap``, in the delivered job's queue
+    class (priority plans keep their own queue). Order: fewest running, then the
+    account admitted longest ago (its newest started_at: a durable rotation, so equal
+    accounts take turns and none waits forever while slots keep turning over), then
+    the oldest job. Selection and claim are one transaction under one lock shared by
+    every scrape worker, so two workers never both admit by a stale count; the chosen
+    row is claimed with the same compare-and-set writes as claim_attempt.
+
+    ``generation`` (a share wake-up's) is checked under the lock: a wake-up whose job
+    has moved to a newer retry since it was minted admits nothing, and never claims
+    that newer retry.
+
+    Returns Admitted (possibly another job than the delivered one: the caller runs it
+    and offers the delivered one again), AtShare when nothing is eligible and the
+    delivered job is due (its account is at the cap: deferred, as before), or None
+    (nothing to run and nothing to defer: not pending, not yet due, or being admitted
+    by another worker). Call with no transaction open; it commits or rolls back."""
+    from sqlalchemy import func, not_, select, update
+
+    from src.config.constants import PRIORITY_QUEUE_PLANS
+    from src.db.models import Job, User
+
+    def priority(plan_col):
+        return func.lower(func.trim(func.coalesce(plan_col, "starter"))).in_(
+            sorted(PRIORITY_QUEUE_PLANS))
+
+    delivered = db.execute(
+        select(Job.status, Job.retry_count, priority(User.plan).label("prio"),
+               retry_due_clause().label("due"))
+        .join(User, User.id == Job.user_id).where(Job.id == delivered_id)
+    ).first()
+    if delivered is None:
+        db.rollback()
+        return None
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext('scrape-admission'))"))
+    if generation is not None and db.execute(
+            select(Job.retry_count).where(Job.id == delivered_id)).scalar() != generation:
+        db.rollback()
+        return None  # a stale wake-up: the job's newer retry has its own message
+    in_class = priority(User.plan) if delivered.prio else not_(priority(User.plan))
+    for _ in range(5):
+        # Statements after the lock, so each sees every admission committed before it.
+        busy = (select(Job.user_id, func.count().label("n"))
+                .where(Job.status != "pending", Job.holds_run_slot())
+                .group_by(Job.user_id).cte("busy"))
+        oldest = (select(Job.id, Job.user_id, Job.retry_count, Job.created_at)
+                  .join(User, User.id == Job.user_id)
+                  .where(Job.status == "pending", retry_due_clause(), in_class)
+                  .distinct(Job.user_id).order_by(Job.user_id, Job.created_at, Job.id)
+                  .cte("oldest"))
+        n = func.coalesce(busy.c.n, 0)
+        last_admitted = (select(func.max(Job.started_at))
+                         .where(Job.user_id == oldest.c.user_id).scalar_subquery())
+        pick = db.execute(
+            select(oldest.c.id, oldest.c.user_id, oldest.c.retry_count)
+            .outerjoin(busy, busy.c.user_id == oldest.c.user_id)
+            .where(n < cap)
+            .order_by(n, last_admitted.asc().nulls_first(), oldest.c.created_at, oldest.c.id)
+            .limit(1)
+        ).first()
+        if pick is None:
+            break
+        if generation is not None and str(pick.id) == str(delivered_id) \
+                and pick.retry_count != generation:
+            db.rollback()
+            return None
+        # The per-account lock claim_attempt takes: a worker still on the previous
+        # release (account lock only) and this one cannot both count one free slot.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                   {"k": f"scrape-share:{pick.user_id}"})
+        if account_slots_busy(db, pick.user_id) >= cap:
+            continue
+        won = db.execute(
+            update(Job)
+            .where(Job.id == pick.id, Job.status == "pending",
+                   Job.retry_count == pick.retry_count, retry_due_clause())
+            # statement_timestamp(), not now(): the stamp is not aged by the lock wait
+            # (rotation order and the first heartbeat both read it).
+            .values(status="queued", started_at=func.statement_timestamp(),
+                    last_heartbeat_at=func.statement_timestamp(), next_retry_at=None)
+            .returning(Job.started_at, Job.retry_count)
+        ).first()
+        if won is None:  # changed since the pick (cancelled, or an older worker took it)
+            continue
+        db.commit()
+        return Admitted(str(pick.id), AttemptToken(won.started_at, int(won.retry_count)))
+    db.rollback()
+    if delivered.status == "pending" and delivered.due:
+        return AtShare(int(delivered.retry_count or 0))
+    return None
+
+
 def claim_attempt(db, job_id: str, *, user_id=None, cap: int | None = None,
                   generation: int | None = None) -> AttemptToken | AtShare | None:
     """The claim above, returning the whole attempt token (see AttemptToken).
@@ -1199,6 +1304,13 @@ class HeartbeatThread:
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
+
+    def arm(self, started_at) -> "HeartbeatThread":
+        """Record the claimed attempt without beating yet, so __exit__ acknowledges
+        its exit even when the task returns before start() (fair admission claims
+        the job before the task body reaches the heartbeat)."""
+        self._started_at = started_at
+        return self
 
     def __enter__(self) -> "HeartbeatThread":
         # Does NOT start the thread — the caller starts it only after claiming the

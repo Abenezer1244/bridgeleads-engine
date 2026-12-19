@@ -241,3 +241,67 @@ async def test_a_throttled_repeat_does_not_strand_the_link_already_sent(
     (row,) = await _pending(db, starter_user)
     assert row.status == "pending", "the throttled repeat superseded the live link"
     assert (await _confirm(client, _link_token(row))).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_fails_after_the_cooldown_can_be_retried_at_once(
+    client: AsyncClient, db: AsyncSession, starter_user: User, api_lock_timeout
+) -> None:
+    """The per-address cooldown is claimed before the writes. When they fail (here the
+    pending row is locked past the lock_timeout: 503), nothing was sent, so the
+    retry the 503 asks for must send the link, not be swallowed by the cooldown."""
+    from sqlalchemy import text
+
+    from src.db.session import sync_engine
+
+    auth = await _session(client, starter_user)
+    assert (await _request(client, auth, "first@example.com")).status_code == 202
+    await api_lock_timeout(500)
+    with sync_engine.connect() as holder:
+        with holder.begin():
+            holder.execute(text("SELECT 1 FROM pending_email_changes WHERE user_id = :u FOR UPDATE"),
+                           {"u": starter_user.id})
+            assert (await _request(client, auth, "retry@example.com")).status_code == 503
+    assert (await _request(client, auth, "retry@example.com")).status_code == 202
+    first, retry = await _pending(db, starter_user)
+    assert (first.status, retry.status, retry.new_email) == ("superseded", "pending", "retry@example.com")
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_request_gives_the_cooldown_back(
+    client: AsyncClient, starter_user: User, api_lock_timeout, redis_client
+) -> None:
+    """A request cancelled while it waits on its writes sent nothing: the address's
+    cooldown is released. Checked on the gate itself: in this in-process harness the
+    cancelled request's connection is left open in its transaction (it keeps the
+    users row), so it is terminated here before the test ends."""
+    import asyncio
+
+    from sqlalchemy import text
+
+    from src.db import session as dbs
+    from src.utils.crypto import blind_index, normalize_email
+    from tests.test_database_unavailable import _the_one_waiter
+
+    auth = await _session(client, starter_user)
+    assert (await _request(client, auth, "first@example.com")).status_code == 202
+    gate = f"once:emailchg:{blind_index(normalize_email('cancel@example.com'))}"
+    await api_lock_timeout(8000)  # waits on the held row until cancelled, never hangs
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(text("SELECT 1 FROM pending_email_changes WHERE user_id = :u FOR UPDATE"),
+                             {"u": starter_user.id})
+        blocker = (await holder.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        request = asyncio.create_task(_request(client, auth, "cancel@example.com"))
+        waiter = None
+        try:
+            waiter = await _the_one_waiter(blocker, 10, "%UPDATE pending_email_changes%")
+            assert redis_client.exists(gate), "the request claimed the cooldown before its writes"
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+            await holder.rollback()
+            if waiter is not None:
+                await holder.execute(text("SELECT pg_terminate_backend(:p)"), {"p": waiter})
+                await holder.rollback()
+    assert request.cancelled()
+    assert not redis_client.exists(gate), "a cancelled request kept the address's cooldown"

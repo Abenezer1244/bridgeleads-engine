@@ -334,6 +334,11 @@ class Settings(BaseSettings):
     SIGNUP_HASH_SLOTS: int = 10
     LOGIN_HASH_SLOTS: int = 10
     WORKER_CONCURRENCY: int = 2
+    # API processes across ALL API replicas (replicas x uvicorn processes each; start.sh
+    # runs one per replica). While Redis is down, each process enforces this share of the
+    # per-account ceilings (rate_limit _SHARED_FALLBACK_ZONES), so together they allow about
+    # the ceiling. shortcut: set by hand, so it must follow every API scale change.
+    API_PROCESS_COUNT: int = 2
     # API database connections per process (D4). 0 = unbounded (one per session,
     # the old behaviour). N: replicas x 2 (deploy overlap) x (N + 1 for /ready) must fit the
     # Supavisor session pool size (dashboard), with headroom. Past N a request
@@ -572,6 +577,14 @@ class Settings(BaseSettings):
         wait_s = info.data.get("API_DB_CONNECT_WAIT_S")
         if v and wait_s is not None and v >= wait_s * 1000:
             raise ValueError("API_DB_LOCK_TIMEOUT_MS must be below API_DB_CONNECT_WAIT_S")
+        return v
+
+    @field_validator("API_PROCESS_COUNT")
+    @classmethod
+    def api_process_count_is_positive(cls, v: int) -> int:
+        """At least one process serves the API; 0 would divide the fallback ceilings by zero."""
+        if v < 1:
+            raise ValueError("API_PROCESS_COUNT must be at least 1")
         return v
 
     @field_validator("REDIS_BREAKER_OPEN_S")

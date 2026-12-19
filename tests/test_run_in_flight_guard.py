@@ -18,6 +18,7 @@ from src.config.constants import ACTIVE_STATUSES
 from src.db.models import BatchRun, Job, ScraperConfig, User
 from src.db.session import SyncSessionLocal
 from src.workers.batch_tasks import _is_one_active_job_violation
+from tests._race_holder import InsertHolder
 from tests.test_batch_dispatch import _batch_with_pending_run, _children, _dispatch, _user
 
 TERMINAL = ("done", "failed")
@@ -164,40 +165,12 @@ async def test_losing_the_race_at_the_index_is_a_clean_409_every_time(
     transaction commits, and fails there. That path must answer 409 naming the
     winner, never 500 (it once did: the rollback expired config.id and reading it
     lazy-loaded outside the async context)."""
-    import threading
-
     config_id = await _config(db, business_user)
-    user_id = business_user.id
     winner_id = str(uuid.uuid4())
-    inserted = threading.Event()
-
-    def _hold_then_commit():
-        with SyncSessionLocal() as s:
-            s.add(Job(id=winner_id, user_id=user_id, scraper_config_id=config_id,
-                      status="queued", trigger="scheduled"))
-            s.flush()
-            pid = s.execute(text("SELECT pg_backend_pid()")).scalar_one()
-            inserted.set()
-            # commit once POST /jobs is seen blocked on this insert: inside its lock_timeout
-            with SyncSessionLocal() as probe:
-                for _ in range(1000):
-                    if probe.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-                                          "AND wait_event_type = 'Lock' AND wait_event = 'transactionid' "
-                                          "AND :p = ANY(pg_blocking_pids(pid))"),
-                                     {"p": pid}).scalar_one():
-                        break
-                    probe.rollback()
-                    threading.Event().wait(0.01)
-                else:
-                    raise AssertionError("POST /jobs never waited on the held insert")
-            s.commit()
-
-    holder = threading.Thread(target=_hold_then_commit)
-    holder.start()
-    assert inserted.wait(10)
-    resp = await client.post("/jobs", json={"scraper_config_id": config_id, "trigger": "manual"},
-                             headers=_auth(business_token))
-    holder.join(10)
+    with InsertHolder(Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
+                              status="queued", trigger="scheduled")):
+        resp = await client.post("/jobs", json={"scraper_config_id": config_id, "trigger": "manual"},
+                                 headers=_auth(business_token))
     assert resp.status_code == 409, resp.text
     assert resp.json()["detail"]["job_id"] == winner_id
     assert (await client.get("/jobs", headers=_auth(business_token))).status_code == 200
