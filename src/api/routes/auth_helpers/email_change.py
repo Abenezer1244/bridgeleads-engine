@@ -20,6 +20,7 @@ a link works once and an older link can never confirm a newer request.
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -30,7 +31,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.middleware import MfaFailureGuard, audit_log, once_per, rate_limit
+from src.api.middleware import MfaFailureGuard, audit_log, once_per, rate_limit, release_once
 from src.api.middleware.auth_hardening import under_user_lock
 from src.config import settings
 from src.db.models import PendingEmailChange, User
@@ -118,35 +119,46 @@ async def request_email_change(
 
     # Called UNCONDITIONALLY so a taken address costs the same round-trip as a
     # free one (no timing oracle for "does this address have an account").
-    fresh = await under_user_lock(once_per(f"emailchg:{new_hmac}", _SEND_INTERVAL_SECONDS))
-    taken = (
-        await db.execute(select(User.id).where(User.email_hmac == new_hmac))
-    ).scalar_one_or_none() is not None
-
-    # Only a request that will actually send a link replaces the previous one: a
-    # throttled or taken-address request must not strand a link already sent.
-    expires_at = datetime.now(UTC) + _LINK_TTL
-    pending_id = None
-    if fresh and not taken:
-        await bind_tenant(db, user_id)
-        await db.execute(
-            update(PendingEmailChange)
-            .where(PendingEmailChange.user_id == user_id, PendingEmailChange.status == "pending")
-            .values(status="superseded")
-        )
-        pending_id = str(uuid.uuid4())
-        db.add(PendingEmailChange(
-            id=pending_id, user_id=user_id, new_email=new_email, expires_at=expires_at
-        ))
+    gate = f"emailchg:{new_hmac}"
+    fresh = await under_user_lock(once_per(gate, _SEND_INTERVAL_SECONDS))
     try:
-        # Always commit: it also keeps a consumed second-factor code consumed.
-        await db.commit()
-    except IntegrityError:
-        # The one-pending-per-user index: a concurrent request won the race.
-        await db.rollback()
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "Another email change is in progress. Try again."
-        ) from None
+        taken = (
+            await db.execute(select(User.id).where(User.email_hmac == new_hmac))
+        ).scalar_one_or_none() is not None
+
+        # Only a request that will actually send a link replaces the previous one: a
+        # throttled or taken-address request must not strand a link already sent.
+        expires_at = datetime.now(UTC) + _LINK_TTL
+        pending_id = None
+        if fresh and not taken:
+            await bind_tenant(db, user_id)
+            await db.execute(
+                update(PendingEmailChange)
+                .where(PendingEmailChange.user_id == user_id, PendingEmailChange.status == "pending")
+                .values(status="superseded")
+            )
+            pending_id = str(uuid.uuid4())
+            db.add(PendingEmailChange(
+                id=pending_id, user_id=user_id, new_email=new_email, expires_at=expires_at
+            ))
+        try:
+            # Always commit: it also keeps a consumed second-factor code consumed.
+            await db.commit()
+        except IntegrityError:
+            # The one-pending-per-user index: a concurrent request won the race.
+            await db.rollback()
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "Another email change is in progress. Try again."
+            ) from None
+    except BaseException as exc:  # a cancelled request too: it sent nothing either
+        # Nothing committed, so no link goes out: give the address its cooldown back
+        # so the retry the 409/503 asks for can send one. Rolled back first: no row
+        # lock held over Redis.
+        if fresh:
+            if not isinstance(exc, asyncio.CancelledError):  # a cancelled session cleans up itself
+                await db.rollback()
+            await release_once(gate)
+        raise
 
     if pending_id is not None:
         from src.workers.account_emails import (

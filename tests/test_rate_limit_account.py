@@ -192,17 +192,102 @@ async def test_a_failed_redis_is_skipped_for_a_while(monkeypatch):
     assert calls == 3  # tried again once the pause is over
 
 
-async def test_without_redis_each_process_enforces_its_share_of_the_ceiling(monkeypatch):
-    import redis.asyncio as aioredis
-    monkeypatch.setattr(rl, "_redis_client", aioredis.from_url("redis://127.0.0.1:1/0"))
+def _redis_down(monkeypatch):
+    """Redis refusing connections at once: a dead port can take the whole 0.5 s bound
+    to fail on some hosts, long enough for the 60 s window to start freeing hits."""
+    import redis.exceptions as rexc
+
+    class _Down:
+        async def eval(self, *a, **k):
+            raise rexc.ConnectionError("Connection refused")
+    monkeypatch.setattr(rl, "_redis_client", _Down())
+    monkeypatch.setattr(rl, "_redis_down", (None, 0.0))
+
+
+async def _admitted_until_refused(zone: str, identifier: str, cap: int) -> int:
+    """Requests one process admits before its first 429 (which must say when to retry)."""
+    for n in range(cap + 1):
+        try:
+            await rl.rate_limit(_request(), zone=zone, identifier=identifier, bound=0.5)
+        except HTTPException as exc:
+            assert exc.status_code == 429 and int(exc.headers["Retry-After"]) >= 1
+            return n
+    raise AssertionError(f"{zone}: more than {cap} admitted")
+
+
+# The real ceilings (account 300, account_logout 20, account_logout_all 10 per minute),
+# shared out per process. Literal values, not the implementation's arithmetic.
+@pytest.mark.parametrize(("processes", "shares"), [
+    (1, {"account": 300, "account_logout": 20, "account_logout_all": 10}),
+    (2, {"account": 150, "account_logout": 10, "account_logout_all": 5}),
+    (4, {"account": 75, "account_logout": 5, "account_logout_all": 2}),
+])
+async def test_without_redis_each_process_enforces_its_share_of_the_ceiling(
+        monkeypatch, processes, shares):
+    _redis_down(monkeypatch)
+    monkeypatch.setattr(rl.settings, "API_PROCESS_COUNT", processes)
+    for zone, share in shares.items():
+        total = 0
+        for _ in range(processes):  # each process keeps its own local counts
+            monkeypatch.setattr(rl, "_fallback_hits", {})
+            got = await _admitted_until_refused(zone, f"u-{zone}", 300)
+            assert got == share
+            total += got
+        assert total == share * processes
+
+
+async def test_the_share_is_never_below_one_request(monkeypatch):
+    _redis_down(monkeypatch)
+    monkeypatch.setattr(rl.settings, "API_PROCESS_COUNT", 20)
     monkeypatch.setattr(rl, "_fallback_hits", {})
-    for zone in ("account", "account_logout", "account_logout_all"):
-        monkeypatch.setitem(rl._ZONES, zone, (4, 60))
-        for _ in range(2):  # 4 / 2 replicas
-            await rl.rate_limit(_request(), zone=zone, identifier="u", bound=0.5)
-        with pytest.raises(HTTPException) as exc:
-            await rl.rate_limit(_request(), zone=zone, identifier="u", bound=0.5)
-        assert exc.value.status_code == 429
+    assert await _admitted_until_refused("account_logout_all", "u", 10) == 1
+
+
+async def test_a_process_restarted_during_an_outage_gets_exactly_one_fresh_share(monkeypatch):
+    _redis_down(monkeypatch)
+    monkeypatch.setattr(rl.settings, "API_PROCESS_COUNT", 2)
+    monkeypatch.setattr(rl, "_fallback_hits", {})
+    assert await _admitted_until_refused("account_logout", "u", 20) == 10
+    monkeypatch.setattr(rl, "_fallback_hits", {})  # the restart: local counts start over
+    assert await _admitted_until_refused("account_logout", "u", 20) == 10
+    assert await _admitted_until_refused("account_logout", "u", 20) == 0
+
+
+async def test_other_fallback_zones_keep_their_whole_limit(monkeypatch):
+    # Negative control: only the shared per-account zones are divided.
+    _redis_down(monkeypatch)
+    monkeypatch.setattr(rl.settings, "API_PROCESS_COUNT", 4)
+    monkeypatch.setattr(rl, "_fallback_hits", {})
+    assert rl._ZONES["auth"] == (10, 60)
+    assert await _admitted_until_refused("auth", "203.0.113.7", 10) == 10
+
+
+async def test_with_redis_the_whole_ceiling_applies_whatever_the_process_count(
+        monkeypatch, tiny_zone):
+    monkeypatch.setattr(rl.settings, "API_PROCESS_COUNT", 4)
+    monkeypatch.setitem(rl._ZONES, "account_logout", (6, 60))
+    assert await _admitted_until_refused("account_logout", uuid.uuid4().hex, 6) == 6
+
+
+@pytest.mark.parametrize(("value", "expected"), [(1, 1), (2, 2), (4, 4), ("4", 4), (2.0, 2)])
+def test_process_count_accepts_positive_whole_numbers(value, expected):
+    from src.config.settings import Settings
+    assert Settings(API_PROCESS_COUNT=value).API_PROCESS_COUNT == expected
+
+
+@pytest.mark.parametrize("value", [0, -1, "two", 1.5])
+def test_process_count_refuses_anything_else(value):
+    from pydantic import ValidationError
+
+    from src.config.settings import Settings
+    with pytest.raises(ValidationError):
+        Settings(API_PROCESS_COUNT=value)
+
+
+def test_process_count_defaults_to_two(monkeypatch):
+    from src.config.settings import Settings
+    monkeypatch.delenv("API_PROCESS_COUNT", raising=False)
+    assert Settings(_env_file=None).API_PROCESS_COUNT == 2  # no local .env can override it
 
 
 async def test_a_command_error_does_not_pause_the_limiter(monkeypatch):

@@ -496,6 +496,12 @@ def test_complete_needs_every_phase_and_the_24_hour_gap(conn) -> None:
     assert _sqlstate(conn, "SELECT record_deletion_progress(:d, :t, 'tombstoned')",
                      {"d": did, "t": token}) == "BLD34"
     conn.execute(text("UPDATE users SET first_name = NULL WHERE id = :u"), {"u": uid})
+    # Nor the link the account was verified from (migration 190).
+    conn.execute(text("UPDATE users SET verified_from_pending_id = gen_random_uuid() WHERE id = :u"),
+                 {"u": uid})
+    assert _sqlstate(conn, "SELECT record_deletion_progress(:d, :t, 'tombstoned')",
+                     {"d": did, "t": token}) == "BLD34"
+    conn.execute(text("UPDATE users SET verified_from_pending_id = NULL WHERE id = :u"), {"u": uid})
     # Tombstone parks the row until 24 h after the first sweep, lease released.
     _progress(conn, did, token, "tombstoned")
     row = _deletion(conn, did)

@@ -20,7 +20,6 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 
 from fastapi import BackgroundTasks, HTTPException, Request, Response, status
-from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -128,6 +127,38 @@ async def _notify_existing_account(email: str) -> None:
         )
 
 
+_ALREADY_VERIFIED = "This email is already verified. Please log in."
+
+
+async def _refuse_spent_link(db: AsyncSession, pending_id: str):
+    """Refuse a verification link whose pending row is gone. When THIS link created an
+    account (its answer never reached the client: a timeout, a 503 after a lost commit
+    acknowledgement), the retry is told to sign in; anything else gets the generic
+    answer. Only the holder of the signed link learns this. Never issues tokens."""
+    created = (await db.execute(
+        select(User.id).where(User.verified_from_pending_id == pending_id)
+    )).scalar_one_or_none()
+    await db.rollback()
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=_ALREADY_VERIFIED if created else "Invalid or expired verification link.",
+    )
+
+
+def _send_welcome_email(email: str) -> None:
+    """After the response (a BackgroundTask, in the threadpool: its opt-out read and
+    the Resend call both block): a slow send can no longer hold the answer that
+    carries a new account's tokens until the client times out. A failure never
+    affects the account; it is logged."""
+    try:
+        from src.workers.onboarding_emails import send_welcome_email
+
+        send_welcome_email(email)
+    except Exception as exc:  # the type only: a provider message can echo the address
+        _logger.error("welcome email failed (fp=%s, error=%s)",
+                      email_fingerprint(email), type(exc).__name__)
+
+
 async def _generate_referral_code(db: AsyncSession) -> str:
     """Generate a unique 8-char referral code. The DB unique constraint is the
     final authority; we pre-check to avoid most round-trips. Retry on collision."""
@@ -162,6 +193,7 @@ async def _create_real_user(
     password_hash: str,
     referred_by_id: str | None,
     referral_code: str,
+    verified_from_pending_id: str | None = None,
 ) -> User:
     """Insert the real users row (Pro 7-day trial) and flush. Raises
     IntegrityError on the email_hmac UNIQUE race — the caller decides how to map
@@ -219,6 +251,7 @@ async def _create_real_user(
         skip_trace_period_start=_period_start,
         referral_code=referral_code,
         referred_by_user_id=referred_by_id,
+        verified_from_pending_id=verified_from_pending_id,
     )
     db.add(user)
     await db.flush()
@@ -300,13 +333,14 @@ async def register_user(
                                        body.accepted_privacy_version)
     if settings.EMAIL_VERIFICATION_ENABLED:
         return await _register_user_verified(body, request, response, background_tasks, db)
-    return await _register_user_legacy(body, request, response, db)
+    return await _register_user_legacy(body, request, response, background_tasks, db)
 
 
 async def _register_user_legacy(
     body: UserRegister,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     db: AsyncSession,
 ) -> TokenResponse:
     """Legacy flow (EMAIL_VERIFICATION_ENABLED off): create the account
@@ -389,15 +423,7 @@ async def _register_user_legacy(
     token, refresh = create_token_pair(user.id, amr=["pwd"], fam=fam, cg=0)
     await db.commit()
     audit_log(request, "register", user.id)
-
-    # Welcome email (failure must not break registration). It is commercial, so it
-    # checks the opt-out list (a sync DB read) before the sync Resend call: run it
-    # in the threadpool so neither blocks this event loop.
-    try:
-        from src.workers.onboarding_emails import send_welcome_email
-        await run_in_threadpool(send_welcome_email, body.email)
-    except Exception:
-        pass
+    background_tasks.add_task(_send_welcome_email, body.email)
 
     response.status_code = status.HTTP_201_CREATED
     return TokenResponse(access_token=token, refresh_token=refresh)
@@ -488,6 +514,7 @@ async def _register_user_verified(
 async def verify_user_email(
     body: VerifyEmailRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: AsyncSession,
 ) -> TokenResponse:
     """Redeem an email-verification link: validate the single-use token, create
@@ -529,12 +556,9 @@ async def verify_user_email(
             )
         )
     ).scalar_one_or_none()
-    await db.rollback()
     if still_pending is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired verification link.",
-        )
+        await _refuse_spent_link(db, pending_id)
+    await db.rollback()
     # A refused request (503) has not touched the single-use link.
     async with password_work_slot("signup"):
         password_hash = await hash_password_async(body.new_password)
@@ -548,16 +572,13 @@ async def verify_user_email(
     )
     pending = res.scalar_one_or_none()
     if pending is None:
-        # Already redeemed (row deleted), expired, or never existed — all generic.
+        # Already redeemed (row deleted), expired, or never existed.
         # NOTE: no separate Redis single-use gate is needed. The token's `sub` is
         # THIS pending row; once a verify creates the account it deletes every
         # pending row for the address, so any later click of the same (or a
         # sibling) link finds no row and lands here. UNIQUE(users.email_hmac) is
         # the authority that prevents a second account under any race.
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired verification link.",
-        )
+        await _refuse_spent_link(db, pending_id)
 
     # Capture the (decrypted) pending email/hmac BEFORE the create attempt — a
     # later rollback would expire the ORM object and a re-access could re-query/
@@ -582,11 +603,15 @@ async def verify_user_email(
             password_hash=password_hash,
             referred_by_id=referred_by_id,
             referral_code=referral_code,
+            verified_from_pending_id=pending_id,
         )
     except IntegrityError as exc:
         await db.rollback()
         fields = _integrity_error_fields(exc)
-        if not _is_duplicate_email_violation(fields):
+        # Two redeems of THIS link at once: either unique index may fire first.
+        same_link = (fields.get("sqlstate") == "23505"
+                     and "verified_from_pending_id" in (fields.get("constraint_name") or ""))
+        if not (same_link or _is_duplicate_email_violation(fields)):
             # NOT the users.email_hmac race (e.g. a referral_code unique
             # collision). Do NOT claim the email is verified or drop the pending
             # rows — surface it (the generic 500 handler returns a reference id).
@@ -597,14 +622,14 @@ async def verify_user_email(
             raise
         # A real account for this email already exists (a concurrent verify of a
         # sibling link won, or the user registered another way). Drop ALL pending
-        # rows for the address and send them to login — never two accounts.
+        # rows for the address and send them to login — never two accounts. Any valid
+        # link proves control of the address, so saying it has an account is safe here.
         await db.execute(
             delete(PendingRegistration).where(PendingRegistration.email_hmac == email_hmac)
         )
         await db.commit()
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This email is already verified. Please log in.",
+            status_code=status.HTTP_400_BAD_REQUEST, detail=_ALREADY_VERIFIED,
         ) from None
 
     # Drop every pending row for this address (this attempt + any siblings) in the
@@ -623,13 +648,6 @@ async def verify_user_email(
     token, refresh = create_token_pair(user.id, amr=["pwd"], fam=fam, cg=0)
     await db.commit()
     audit_log(request, "register_verified", user.id)
-
-    # Welcome email (failure must not break verification). In the threadpool, as
-    # above: its opt-out check and the Resend call are both blocking.
-    try:
-        from src.workers.onboarding_emails import send_welcome_email
-        await run_in_threadpool(send_welcome_email, email)
-    except Exception:
-        pass
+    background_tasks.add_task(_send_welcome_email, email)
 
     return TokenResponse(access_token=token, refresh_token=refresh)

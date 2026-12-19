@@ -105,6 +105,7 @@ from src.workers.tasks_helpers.status import (
     _set_status,
     account_slot_cap,
     account_slots_busy,
+    admit_next_scrape,
     attempt_state,
     claim_attempt,
     delivery_snapshot,
@@ -516,7 +517,10 @@ class _RunScrapeJobTask(app.Task):
         # exceptions (which leave the job stuck non-terminal) terminalize here.
         if isinstance(exc, (SoftTimeLimitExceeded, TimeLimitExceeded)):
             return
-        job_id = args[0] if args else (kwargs or {}).get("job_id")
+        # The job this worker ran, which fair admission may have chosen over the
+        # delivered one; else the delivered one.
+        job_id = (getattr(self.request, "scrape_job_id", None)
+                  or (args[0] if args else (kwargs or {}).get("job_id")))
         if job_id:
             # started_at of THIS attempt, stashed on the request by run_scrape_job right
             # after it WON the claim. None if the crash happened before the claim — the
@@ -560,6 +564,52 @@ _SHARE_WAIT_RELEASE_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 return 0
 """
+
+
+# A full admission that found nothing to admit is remembered this long per queue: a
+# backlog of jobs whose accounts are all at their share is re-offered constantly, and
+# each re-offer of such a job then defers without the global admission lock.
+NOTHING_ADMISSIBLE_TTL_S = 5
+
+
+def _admit(r, db, job_id: str, cap: int, plan, generation: int | None, own_full: bool,
+           retry_count: int):
+    """admit_next_scrape, skipped when this delivery's own account is at its share and
+    a full admission just found nothing to admit (shortcut: an account that becomes
+    admissible meanwhile waits up to NOTHING_ADMISSIBLE_TTL_S for a delivery that runs
+    the full admission; any job below its share always does). Redis down: no shortcut."""
+    key = f"scrape-admission-none:{scrape_queue_for_plan(plan)}"
+    if own_full:
+        try:
+            if r.exists(key):
+                return AtShare(retry_count)
+        except Exception as exc:
+            reraise_time_limit(exc)
+            _logger.warning("Job %s: admission shortcut unavailable", job_id)
+    admitted = admit_next_scrape(db, job_id, cap, generation=generation)
+    if own_full and isinstance(admitted, AtShare):
+        try:
+            r.set(key, "1", ex=NOTHING_ADMISSIBLE_TTL_S)
+        except Exception as exc:
+            reraise_time_limit(exc)
+            _logger.warning("Job %s: could not record the admission shortcut", job_id)
+    return admitted
+
+
+def _offer_again(task, job_id: str, plan, share_wait: str | None) -> None:
+    """The delivered job lost its slot to a fairer one: publish it again at once, on
+    the queue it came from, carrying its share wake-up (if any) so that chain's lease
+    stays with a live message. A duplicate is harmless (the claim is a CAS); a failed
+    publish leaves it pending for the watchdog's resend."""
+    routed = (getattr(task.request, "delivery_info", None) or {}).get("routing_key")
+    queue = routed if routed in (SCRAPE_QUEUE_PRIORITY, SCRAPE_QUEUE_DEFAULT) else scrape_queue_for_plan(plan)
+    try:
+        run_scrape_job.apply_async(
+            args=[job_id], kwargs={"share_wait": share_wait} if share_wait else {}, queue=queue)
+    except Exception as exc:
+        reraise_time_limit(exc)
+        _logger.error("Job %s: re-offer publish failed; it stays pending for the watchdog",
+                      job_id, exc_info=True)
 
 
 def _defer_for_share(task, r, job_id: str, generation: int, plan, share_wait: str | None) -> None:
@@ -655,19 +705,63 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         if _boot_status == "cancelled":
             _logger.info("Job %s was cancelled before worker picked it up", job_id)
             return
-        # Cheap early answer for an account at its share (the claim re-checks under a
-        # lock): a waiting job is offered many times, so skip the rest of the setup.
-        at_share = (cap is not None and _boot_status == "pending" and _boot_due
-                    and account_slots_busy(_boot, _boot_user_id) >= cap)
-    if at_share:
-        _defer_for_share(self, r, job_id, int(_boot_retry_count or 0), _boot_plan, share_wait)
+        # Fair admission (item 14): this delivery is a free slot, given to the job of
+        # the account running the fewest scrapes (admit_next_scrape), which may not be
+        # the delivered one.
+        admitted = None
+        if cap is not None:
+            if share_wait and not share_wait.startswith(f"{int(_boot_retry_count or 0)}:"):
+                # A wake-up minted for an earlier attempt: a stale copy, not a slot.
+                _logger.info("Job %s: share wake-up from an earlier attempt; this one ends", job_id)
+                return
+            wake_gen = int(share_wait.split(":", 1)[0]) if share_wait else None
+            own_full = bool(_boot_status == "pending" and _boot_due
+                            and account_slots_busy(_boot, _boot_user_id) >= cap)
+            _boot.rollback()
+            admitted = _admit(r, _boot, job_id, cap, _boot_plan, wake_gen, own_full,
+                              int(_boot_retry_count or 0))
+    if isinstance(admitted, AtShare):
+        _defer_for_share(self, r, job_id, admitted.retry_count, _boot_plan, share_wait)
         return
+    if cap is not None and admitted is None:
+        _logger.info("Job %s: nothing to admit (not pending, not yet due, or taken)", job_id)
+        return
+    _hb = HeartbeatThread(admitted.job_id if admitted is not None else job_id)
+    if admitted is not None:
+        # Claimed already, before the task body. Every exit from here on acknowledges
+        # it (a cancelled attempt then releases its slot), and the crash hook
+        # (on_failure) fails exactly this attempt, never a newer one.
+        _hb.arm(admitted.token)
+        try:
+            self.request.scrape_job_id = admitted.job_id
+            self.request.scrape_started_at = admitted.token
+        except Exception:  # request context unavailable (e.g. direct call) — non-fatal
+            pass
+    try:
+        if admitted is not None and admitted.job_id != job_id:
+            if _boot_status == "pending" and _boot_due:
+                _offer_again(self, job_id, _boot_plan, share_wait)
+            _logger.info("Job %s delivered; admitting job %s (fewest running first)",
+                         job_id, admitted.job_id)
+            job_id = admitted.job_id
+            with system_sync_session() as _boot:
+                _boot_user_id, _boot_plan = _boot.execute(
+                    select(Job.user_id, User.plan).join(User, User.id == Job.user_id)
+                    .where(Job.id == job_id)).one()
+        try:  # the crash hook (on_failure) must clean up the job this worker runs
+            self.request.scrape_job_id = job_id
+        except Exception:  # request context unavailable (e.g. direct call) — non-fatal
+            pass
 
-    # Refresh the in-process SSRF allowlist from the connectors table before
-    # scraping. A connector added through POST /scrapers/connectors after this
-    # worker booted would otherwise still be missing from the frozenset that
-    # validate_scraping_target() checks. Idempotent and cheap.
-    register_connector_domains_from_db()
+        # Refresh the in-process SSRF allowlist from the connectors table before
+        # scraping. A connector added through POST /scrapers/connectors after this
+        # worker booted would otherwise still be missing from the frozenset that
+        # validate_scraping_target() checks. Idempotent and cheap.
+        register_connector_domains_from_db()
+    except BaseException:
+        if admitted is not None:  # not yet inside the heartbeat context below
+            _hb.__exit__(None, None, None)
+        raise
 
     # Everything past this point runs with the RLS policies bound to
     # this job's user_id. Inserts into results, delivered_records,
@@ -680,7 +774,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
     # self-reap + lifetime cap are backups). It is constructed here but only
     # .start()ed after the claim below, so a job this worker doesn't own never
     # gets a heartbeat.
-    with HeartbeatThread(job_id) as _hb, rls_sync_session(_boot_user_id) as db:
+    with _hb, rls_sync_session(_boot_user_id) as db:
         # ── Load job ─────────────────────────────────────────────────────────
         job = db.execute(select(Job).where(Job.id == job_id)).scalar_one_or_none()
         if job is None:
@@ -723,9 +817,12 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # and can never be re-queued on the previous attempt's stale one. See that
         # helper for why the CAS lives there rather than inline here.
         # A share wake-up claims only the retry generation it was minted for.
-        wake_gen = int(share_wait.split(":", 1)[0]) if share_wait else None
-        attempt_token = claim_attempt(db, job_id, user_id=_boot_user_id, cap=cap,
-                                      generation=wake_gen)
+        if admitted is not None:  # already claimed by the admission
+            attempt_token = admitted.token
+        else:
+            wake_gen = int(share_wait.split(":", 1)[0]) if share_wait else None
+            attempt_token = claim_attempt(db, job_id, user_id=_boot_user_id, cap=cap,
+                                          generation=wake_gen)
         if isinstance(attempt_token, AtShare):  # claim_attempt rolled back: no transaction open
             _defer_for_share(self, r, job_id, attempt_token.retry_count, _boot_plan, share_wait)
             return
