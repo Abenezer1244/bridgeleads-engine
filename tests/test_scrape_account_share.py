@@ -6,6 +6,7 @@ run_scrape_job (_defer_for_share). Real DB, real Redis, the production helpers.
 """
 import base64
 import json
+import secrets
 import threading
 import time
 import uuid
@@ -210,7 +211,7 @@ def _user(plan: str = "starter") -> str:
         s.execute(text("INSERT INTO users (id, email, email_hmac, password_hash, plan) "
                        "VALUES (:u, :e, :h, :p, :plan)"),
                   {"u": uid, "e": f"fair_{uid[:8]}@bl.test", "h": uuid.uuid4().hex,
-                   "p": hash_password("Pw-123456789"), "plan": plan})
+                   "p": hash_password(secrets.token_urlsafe(16)), "plan": plan})
         s.commit()
     return uid
 

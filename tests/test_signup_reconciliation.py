@@ -13,6 +13,7 @@ import asyncio
 import importlib.util
 import pathlib
 import re
+import secrets
 import uuid
 
 import pytest
@@ -27,7 +28,9 @@ from src.db import PendingRegistration, User
 from src.db.models import UserSession
 from src.utils.crypto import blind_index
 
-_PASSWORD = "SecurePass1!"
+# Made per run, never stored: one upper, lower, digit and symbol plus random tail.
+_PASSWORD = "Aa1!" + secrets.token_urlsafe(16)
+_OTHER_PASSWORD = "Bb2!" + secrets.token_urlsafe(16)
 _GENERIC = "Invalid or expired verification link."
 _CURRENT = {
     "accepted_terms_version": LEGAL_DOCUMENT_VERSIONS["terms"],
@@ -93,12 +96,12 @@ async def test_a_retry_after_an_unseen_success_is_told_to_sign_in(client, db, li
 async def test_a_retry_with_other_details_changes_nothing(client, db, link):
     email, body = link
     assert (await client.post("/auth/verify-email", json=body)).status_code == 200
-    other = {**body, "new_password": "AnotherPass9!", "first_name": "Mallory"}
+    other = {**body, "new_password": _OTHER_PASSWORD, "first_name": "Mallory"}
     retry = await client.post("/auth/verify-email", json=other)
     assert (retry.status_code, retry.json()["detail"]) == (400, _ALREADY_VERIFIED)
     user = await _account(db, email)
     assert user.first_name == "Recon"
-    assert (await client.post("/auth/login", json={"email": email, "password": "AnotherPass9!"})
+    assert (await client.post("/auth/login", json={"email": email, "password": _OTHER_PASSWORD})
             ).status_code == 401
     assert (await client.post("/auth/login", json={"email": email, "password": _PASSWORD})
             ).status_code == 200
