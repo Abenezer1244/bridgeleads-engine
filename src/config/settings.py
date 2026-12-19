@@ -312,6 +312,11 @@ class Settings(BaseSettings):
     # both sides; >= 32 chars. "new,old" accepts both during a rotation. Empty =
     # no assertion is ever trusted.
     BFF_SHARED_SECRET: str = ""
+    # Value the Cloudflare Transform Rule sets in X-BL-Edge-Secret for the API
+    # hostname (rate_limit._edge_client_ip, K1). With a match, CF-Connecting-IP is
+    # the client IP. Server-only; >= 32 chars; "new,old" during a rotation;
+    # independent of BFF_SHARED_SECRET. Empty = Cloudflare's header never trusted.
+    EDGE_SHARED_SECRET: str = ""
 
     # ─── Analytics (Phase 3) ──────────────────────────────────────────────────
     # Day-grouping timezone for the dashboard charts. Postgres groups
