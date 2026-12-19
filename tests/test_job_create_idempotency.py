@@ -6,7 +6,6 @@ Postgres, no mocks. POST /jobs is rate limited per user, so each case is its own
 test (the autouse Redis flush and a fresh user reset the limit between tests).
 """
 import importlib.util
-import threading
 import uuid
 from pathlib import Path
 
@@ -18,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.auth import create_secure_token, hash_password
 from src.db.models import Job, ScraperConfig, User
 from src.db.session import SyncSessionLocal, sync_engine
+from tests._race_holder import InsertHolder
 
 
 def _auth(token: str) -> dict:
@@ -248,28 +248,6 @@ async def test_without_a_key_nothing_changes(
     assert job.idempotency_key is None
 
 
-def _hold_then_commit(job: Job, inserted: threading.Event, max_hold_s: float = 10.0):
-    """Insert ``job`` on another connection and hold its transaction open, so a
-    request started meanwhile cannot see it, then commit as soon as that request
-    is seen waiting on this insert: well inside the API's lock_timeout."""
-    with SyncSessionLocal() as s:
-        s.add(job)
-        s.flush()
-        pid = s.execute(text("SELECT pg_backend_pid()")).scalar_one()
-        inserted.set()
-        with SyncSessionLocal() as probe:
-            for _ in range(int(max_hold_s / 0.01)):
-                if probe.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-                                      "AND wait_event_type = 'Lock' AND wait_event = 'transactionid' "
-                                      "AND :p = ANY(pg_blocking_pids(pid))"), {"p": pid}).scalar_one():
-                    break
-                probe.rollback()
-                threading.Event().wait(0.01)
-            else:
-                raise AssertionError("the request never waited on the held insert")
-        s.commit()
-
-
 async def test_a_concurrent_create_with_the_same_key_is_replayed(
     client: AsyncClient, business_token: str, business_user: User, db: AsyncSession
 ):
@@ -280,16 +258,13 @@ async def test_a_concurrent_create_with_the_same_key_is_replayed(
     config_id = await _config(db, business_user)
     key = _key()
     winner_id = str(uuid.uuid4())
-    inserted = threading.Event()
-    holder = threading.Thread(target=_hold_then_commit, args=(
-        Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
-            status="done", trigger="manual", idempotency_key=key), inserted))
-    holder.start()
-    assert inserted.wait(10)
+    holder = InsertHolder(Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
+                              status="done", trigger="manual", idempotency_key=key))
+    holder.begin()
     resp = await client.post(
         "/jobs", json={"scraper_config_id": config_id, "trigger": "manual", "idempotency_key": key},
         headers=_auth(business_token))
-    holder.join(10)
+    holder.finish()
     assert resp.status_code == 201, resp.text
     assert resp.json()["id"] == winner_id
     assert await _jobs_for(db, config_id) == [winner_id]
@@ -304,16 +279,13 @@ async def test_an_active_run_under_another_key_still_refuses_with_its_id(
     that holds the slot, never a replay of someone else's job."""
     config_id = await _config(db, business_user)
     winner_id = str(uuid.uuid4())
-    inserted = threading.Event()
-    holder = threading.Thread(target=_hold_then_commit, args=(
-        Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
-            status="queued", trigger="manual", idempotency_key=_key()), inserted))
-    holder.start()
-    assert inserted.wait(10)
+    holder = InsertHolder(Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
+                              status="queued", trigger="manual", idempotency_key=_key()))
+    holder.begin()
     resp = await client.post(
         "/jobs", json={"scraper_config_id": config_id, "trigger": "manual", "idempotency_key": _key()},
         headers=_auth(business_token))
-    holder.join(10)
+    holder.finish()
     assert resp.status_code == 409, resp.text
     assert resp.json()["detail"]["code"] == "run_in_flight"
     assert resp.json()["detail"]["job_id"] == winner_id
