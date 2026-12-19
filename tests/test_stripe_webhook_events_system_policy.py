@@ -90,7 +90,14 @@ def _denied(c, sql: str) -> bool:
     return refused
 
 
+def _system_privileges(c) -> dict[str, bool]:
+    return {verb: c.execute(text(
+        "SELECT has_table_privilege('bridgeleads_system', 'public.stripe_webhook_events', :v)"),
+        {"v": verb}).scalar_one() for verb in DML}
+
+
 def test_upgrade_adds_only_a_deny_policy_for_the_system_role(conn):
+    before = _system_privileges(conn)
     _step(conn, "upgrade")
     policies = _policies(conn)
     assert policies[POLICY] == ("ALL", ["bridgeleads_system"], "false", "false")
@@ -99,9 +106,8 @@ def test_upgrade_adds_only_a_deny_policy_for_the_system_role(conn):
     assert set(policies) == {POLICY, "stripe_webhook_events_app_select",
                              "stripe_webhook_events_app_insert"}
     assert _force_script_accepts(conn)
-    assert not conn.execute(text(
-        "SELECT has_table_privilege('bridgeleads_system', 'public.stripe_webhook_events', "
-        "'SELECT,INSERT,UPDATE,DELETE')")).scalar_one()
+    # The migration grants nothing: the system role's privileges are what they were.
+    assert _system_privileges(conn) == before
 
 
 def test_downgrade_drops_only_it_and_upgrade_is_repeatable(conn):
@@ -140,9 +146,13 @@ def test_system_role_is_locked_out_even_with_grants(conn, verb, granted):
     conn.execute(text(
         "INSERT INTO stripe_webhook_events (event_id, event_type) VALUES (:e, 'invoice.paid')"),
         {"e": f"evt_seen_{uuid.uuid4().hex}"})
+    # Set the grant state explicitly; whatever the database had is rolled back after.
     if granted:  # what a re-run of provision_rls_roles.sql (plus DELETE) would leave
         conn.execute(text(
             "GRANT SELECT, INSERT, UPDATE, DELETE ON public.stripe_webhook_events TO bridgeleads_system"))
+    else:
+        conn.execute(text(
+            "REVOKE SELECT, INSERT, UPDATE, DELETE ON public.stripe_webhook_events FROM bridgeleads_system"))
     conn.execute(text("SET LOCAL ROLE bridgeleads_system"))
     if verb == "SELECT" and granted:
         assert conn.execute(text("SELECT count(*) FROM stripe_webhook_events")).scalar_one() == 0
