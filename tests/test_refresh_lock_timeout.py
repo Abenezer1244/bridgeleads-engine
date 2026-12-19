@@ -109,10 +109,13 @@ async def test_a_parallel_refresh_while_the_winner_waits_is_told_to_retry_not_40
 
 @pytest.mark.asyncio
 async def test_a_parallel_refresh_whose_winner_already_gave_up_is_told_to_retry(
-    client, db, api_lock_timeout, redis_client
+    client, db, api_lock_timeout, redis_client, monkeypatch
 ):
     """The winner times out and releases its claim while the loser is still polling:
     the loser finds neither a pair nor a claim, and the token is usable again."""
+    # Only the released-claim path may answer 503 here: with the young-claim path
+    # on, a winner slowed past the loser's poll would pass this test the other way.
+    monkeypatch.setattr(login, "_ROTATION_IN_FLIGHT_SECONDS", -1)
     tokens = await _registered(client)
     fam = decode_refresh_token(tokens["refresh_token"])["fam"]
     await api_lock_timeout(300)  # well inside the loser's 1.5 s poll
