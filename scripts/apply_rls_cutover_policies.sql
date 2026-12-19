@@ -360,13 +360,20 @@ CREATE POLICY audit_events_app_select_own ON public.audit_events
 
 -- ── stripe_webhook_events (095): app SELECT + INSERT, every row. The webhook
 --    runs with no tenant GUC and the table holds event ids only, no tenant
---    data. Append-only: no UPDATE/DELETE policy (and no grant). No system use.
+--    data. Append-only: no UPDATE/DELETE policy (and no grant). No system use:
+--    the system policy below denies.
 DROP POLICY IF EXISTS stripe_webhook_events_app_select ON public.stripe_webhook_events;
 CREATE POLICY stripe_webhook_events_app_select ON public.stripe_webhook_events
     FOR SELECT TO bridgeleads_app USING (true);
 DROP POLICY IF EXISTS stripe_webhook_events_app_insert ON public.stripe_webhook_events;
 CREATE POLICY stripe_webhook_events_app_insert ON public.stripe_webhook_events
     FOR INSERT TO bridgeleads_app WITH CHECK (true);
+-- System: DENY (migration 188). apply_rls_force.sql needs a system policy on every
+-- forced table; this one admits nothing, so provision_rls_roles.sql's blanket
+-- system grants can never open the ledger to the system role.
+DROP POLICY IF EXISTS stripe_webhook_events_system ON public.stripe_webhook_events;
+CREATE POLICY stripe_webhook_events_system ON public.stripe_webhook_events
+    FOR ALL TO bridgeleads_system USING (false) WITH CHECK (false);
 
 -- ── mfa_challenge_claims (184): app SELECT + INSERT (a redeem claims its
 --    challenge jti with INSERT ... RETURNING), every row: jtis only, no tenant

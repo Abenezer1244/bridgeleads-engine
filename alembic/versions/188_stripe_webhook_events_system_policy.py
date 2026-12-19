@@ -5,10 +5,14 @@ bridgeleads_system policy, so a table missing one would be default-denied for th
 role the moment FORCE lands. Migration 095 gave this ledger only its two
 bridgeleads_app policies (SELECT, INSERT), so the cutover script stopped on it.
 
-Only the policy is added, no grant: the ledger is read and written by the Stripe
-webhook handler as bridgeleads_app, and nothing running as bridgeleads_system
-touches it. Without a grant the policy admits nothing; it exists so the cutover
-can force this table like every other. The app policies and grants are untouched.
+The policy DENIES: USING (false) WITH CHECK (false). The ledger is read and
+written only by the Stripe webhook handler as bridgeleads_app; nothing running as
+bridgeleads_system touches it. A permissive true policy would hand the system
+role the whole ledger as soon as scripts/provision_rls_roles.sql is re-run, which
+grants it SELECT, INSERT, UPDATE on every table. With this policy no grant can
+open the table to it, and the cutover can still force the table like every other.
+scripts/apply_rls_cutover_policies.sql installs the same policy. The app policies
+and grants are untouched; no grant is added.
 
 Idempotent and skipped where the role does not exist (a fresh local database
 before provision_rls_roles.sql), as migration 158 does.
@@ -36,7 +40,7 @@ def upgrade() -> None:
             IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bridgeleads_system') THEN
                 DROP POLICY IF EXISTS {POLICY} ON public.stripe_webhook_events;
                 CREATE POLICY {POLICY} ON public.stripe_webhook_events
-                    FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
+                    FOR ALL TO bridgeleads_system USING (false) WITH CHECK (false);
             END IF;
         END
         $swe_system$;
@@ -45,5 +49,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Re-blocks scripts/apply_rls_force.sql; lift FORCE on this table first if it is on.
+    # The app's access is unaffected; scripts/apply_rls_force.sql refuses again until it returns.
     op.execute(f"DROP POLICY IF EXISTS {POLICY} ON public.stripe_webhook_events")
