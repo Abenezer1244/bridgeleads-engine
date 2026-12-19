@@ -294,11 +294,11 @@ async def test_a_cancelled_request_gives_the_cooldown_back(
         request = asyncio.create_task(_request(client, auth, "cancel@example.com"))
         waiter = None
         try:
-            waiter = await _the_one_waiter(blocker, 10)
+            waiter = await _the_one_waiter(blocker, 10, "%UPDATE pending_email_changes%")
             assert redis_client.exists(gate), "the request claimed the cooldown before its writes"
+        finally:
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)
-        finally:
             await holder.rollback()
             if waiter is not None:
                 await holder.execute(text("SELECT pg_terminate_backend(:p)"), {"p": waiter})

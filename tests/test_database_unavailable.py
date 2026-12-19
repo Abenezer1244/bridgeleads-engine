@@ -289,8 +289,9 @@ def test_cyclic_exception_chain_terminates():
 # waits on a lock held here, and its backend is terminated while it waits, as a
 # database restart would.
 
-async def _the_one_waiter(blocker: int, timeout: float) -> int:
-    """The single backend waiting on ``blocker``'s lock: the request's own."""
+async def _the_one_waiter(blocker: int, timeout: float, statement: str) -> int:
+    """The request's backend: the only one waiting on ``blocker``'s lock, and waiting
+    in the statement the request runs (``statement`` is a LIKE pattern for it)."""
     from sqlalchemy import text
 
     from src.db import session as dbs
@@ -299,28 +300,31 @@ async def _the_one_waiter(blocker: int, timeout: float) -> int:
     async with dbs.AsyncSessionLocal() as s:
         while asyncio.get_running_loop().time() < deadline:
             waiters = (await s.execute(text(
-                "SELECT pid FROM pg_stat_activity WHERE :b = ANY(pg_blocking_pids(pid))"),
-                {"b": blocker})).scalars().all()
+                "SELECT pid, query ILIKE :q FROM pg_stat_activity "
+                "WHERE :b = ANY(pg_blocking_pids(pid))"), {"b": blocker, "q": statement})).all()
             await s.rollback()
             if waiters:
                 assert len(waiters) == 1, f"expected only the request waiting, saw {len(waiters)}"
-                return waiters[0]
+                (pid, is_the_request), = waiters
+                assert is_the_request, "the backend waiting is not running the request's statement"
+                return pid
             await asyncio.sleep(0.02)
     raise AssertionError("no request waited on the held lock")
 
 
-async def _while_cut_off(lock_sql: str, params: dict, send, timeout: float = 10.0):
+async def _while_cut_off(lock_sql: str, params: dict, statement: str, send, timeout: float = 10.0):
     """Run ``send()`` while a lock it needs is held here; terminate only its backend."""
     from sqlalchemy import text
 
     from src.db import session as dbs
 
     async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(text("SET LOCAL lock_timeout = '5s'"))  # taking it is bounded too
         await holder.execute(text(lock_sql), params)
         blocker = (await holder.execute(text("SELECT pg_backend_pid()"))).scalar_one()
         request = asyncio.create_task(send())
         try:
-            waiter = await _the_one_waiter(blocker, timeout)
+            waiter = await _the_one_waiter(blocker, timeout, statement)
             async with dbs.AsyncSessionLocal() as s:
                 assert (await s.execute(text("SELECT pg_terminate_backend(:p)"),
                                         {"p": waiter})).scalar_one()
@@ -353,6 +357,7 @@ async def test_checkout_losing_its_connection_is_the_outage_503_not_a_502(
     await api_lock_timeout(0)  # wait until cut off, not until the bound
     resp = await _while_cut_off(
         "SELECT pg_advisory_xact_lock(4243, hashtext(:u))", {"u": str(user.id)},
+        "%pg_advisory_xact_lock(4243%",
         lambda: client.post("/billing/checkout", json={"price_id": price},
                             headers={"Authorization": f"Bearer {token}"}))
     _assert_unavailable_503(resp)
@@ -369,7 +374,7 @@ async def test_a_download_losing_its_connection_is_the_outage_503_not_a_500(
     headers = _bearer(session["access_token"])
     await api_lock_timeout(0)
     resp = await _while_cut_off(
-        "LOCK TABLE results IN ACCESS EXCLUSIVE MODE", {},
+        "LOCK TABLE results IN ACCESS EXCLUSIVE MODE", {}, "SELECT results.id, %",  # its FROM is past the 1024-char query preview
         lambda: client.get(f"/jobs/{job_id}/download", headers=headers))
     _assert_unavailable_503(resp)
     ok = await client.get(f"/jobs/{job_id}/download", headers=headers)
