@@ -314,8 +314,9 @@ def test_migration_190_adds_the_check_and_takes_it_back_out():
             _step190(c, "upgrade")
             _step190(c, "upgrade")  # rerun: already there
             assert _purge_checks(c) == with_check and _purge_reads_the_column(c)
-            assert c.execute(text("SELECT count(*) FROM pg_auth_members "
-                                  "WHERE roleid = 'bridgeleads_purge'::regrole")).scalar_one() == 0
+            assert c.execute(text(  # as 113 asserts: no one left able to act as it
+                "SELECT count(*) FROM pg_auth_members WHERE roleid = 'bridgeleads_purge'::regrole "
+                "AND (member <> current_user::regrole OR set_option OR inherit_option)")).scalar_one() == 0
         finally:
             tx.rollback()
 

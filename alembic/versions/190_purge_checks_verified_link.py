@@ -52,8 +52,8 @@ def _definitions(conn, find: str, keep: str) -> list[str]:
 
 def _apply(definitions: list[str], column_grant: str) -> None:
     for d in definitions:
-        if "$m190$" in d:
-            raise RuntimeError("a function body uses this migration's quote tag")
+        if "$m190$" in d or "$purge_check$" in d:
+            raise RuntimeError("a function body uses this migration's quote tags")
     executes = "\n".join(f"EXECUTE $m190${d}$m190$;" for d in definitions)
     op.execute(f"""
         DO $purge_check$
@@ -73,6 +73,13 @@ def _apply(definitions: list[str], column_grant: str) -> None:
             REVOKE CREATE ON SCHEMA public FROM bridgeleads_purge;
             IF NOT v_super THEN
                 EXECUTE format('REVOKE bridgeleads_purge FROM %I', current_user);
+            END IF;
+            -- As 113: nobody may be left able to act as the purge role.
+            IF EXISTS (SELECT 1 FROM pg_auth_members m
+                       WHERE m.roleid = 'bridgeleads_purge'::regrole
+                         AND (m.member <> current_user::regrole
+                              OR m.set_option OR m.inherit_option)) THEN
+                RAISE EXCEPTION 'unexpected membership in bridgeleads_purge';
             END IF;
         END
         $purge_check$;
