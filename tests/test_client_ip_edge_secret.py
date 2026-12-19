@@ -100,7 +100,7 @@ def test_anything_short_of_one_valid_pair_falls_back(secrets_set, headers):
     assert client_ip(_request(headers)) == MESH_PEER
 
 
-def test_fallback_still_reads_xff_behind_a_private_proxy(secrets_set):
+def test_fallback_still_reads_xff_behind_a_private_proxy(secrets_set, one_hop):
     req = _request(
         [(EDGE_SECRET_HEADER, "w" * 40), (EDGE_CLIENT_IP_HEADER, "198.51.100.7"),
          ("X-Forwarded-For", "203.0.113.9")],
@@ -175,7 +175,21 @@ def test_duplicated_bff_headers_are_401(secrets_set, headers):
     assert exc.value.status_code == 401
 
 
-def test_repeated_xff_headers_are_read_as_one_list(secrets_set):
+@pytest.fixture
+def one_hop(monkeypatch):
+    monkeypatch.setattr(rate_limit, "_TRUSTED_PROXY_HOPS", 1)
+
+
+def test_two_hops_count_across_repeated_headers(secrets_set, monkeypatch):
+    monkeypatch.setattr(rate_limit, "_TRUSTED_PROXY_HOPS", 2)
+    req = _request(
+        [("X-Forwarded-For", "6.6.6.6, 203.0.113.9"), ("X-Forwarded-For", "10.9.9.9")],
+        peer="10.0.0.5",
+    )
+    assert client_ip(req) == "203.0.113.9"
+
+
+def test_repeated_xff_headers_are_read_as_one_list(secrets_set, one_hop):
     # A client-written header first, the trusted proxy's own entry last.
     req = _request(
         [("X-Forwarded-For", "6.6.6.6"), ("X-Forwarded-For", "203.0.113.9")], peer="10.0.0.5"
@@ -184,7 +198,7 @@ def test_repeated_xff_headers_are_read_as_one_list(secrets_set):
 
 
 @pytest.mark.parametrize("hop", ["not-an-ip", "203.0.113.9:443", "fe80::1%eth0"])
-def test_malformed_xff_hop_falls_back_to_the_peer(secrets_set, hop):
+def test_malformed_xff_hop_falls_back_to_the_peer(secrets_set, one_hop, hop):
     req = _request([("X-Forwarded-For", f"198.51.100.1, {hop}")], peer="10.0.0.5")
     assert client_ip(req) == "10.0.0.5"
 
