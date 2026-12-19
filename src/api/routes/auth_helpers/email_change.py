@@ -20,6 +20,7 @@ a link works once and an older link can never confirm a newer request.
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -149,12 +150,13 @@ async def request_email_change(
             raise HTTPException(
                 status.HTTP_409_CONFLICT, "Another email change is in progress. Try again."
             ) from None
-    except Exception:
+    except BaseException as exc:  # a cancelled request too: it sent nothing either
         # Nothing committed, so no link goes out: give the address its cooldown back
-        # so the retry the 409/503 asks for can send one. Errors do not depend on the
-        # address, so this adds no oracle. Rolled back first: no row lock held over Redis.
+        # so the retry the 409/503 asks for can send one. Rolled back first: no row
+        # lock held over Redis.
         if fresh:
-            await db.rollback()
+            if not isinstance(exc, asyncio.CancelledError):  # a cancelled session cleans up itself
+                await db.rollback()
             await release_once(gate)
         raise
 

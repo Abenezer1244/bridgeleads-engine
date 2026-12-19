@@ -167,12 +167,10 @@ async def test_losing_the_race_at_the_index_is_a_clean_409_every_time(
     lazy-loaded outside the async context)."""
     config_id = await _config(db, business_user)
     winner_id = str(uuid.uuid4())
-    holder = InsertHolder(Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
-                              status="queued", trigger="scheduled"))
-    holder.begin()
-    resp = await client.post("/jobs", json={"scraper_config_id": config_id, "trigger": "manual"},
-                             headers=_auth(business_token))
-    holder.finish()
+    with InsertHolder(Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
+                              status="queued", trigger="scheduled")):
+        resp = await client.post("/jobs", json={"scraper_config_id": config_id, "trigger": "manual"},
+                                 headers=_auth(business_token))
     assert resp.status_code == 409, resp.text
     assert resp.json()["detail"]["job_id"] == winner_id
     assert (await client.get("/jobs", headers=_auth(business_token))).status_code == 200

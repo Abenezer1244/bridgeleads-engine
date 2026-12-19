@@ -2,9 +2,9 @@
 so a request started meanwhile cannot see it, and commit as soon as that request is
 seen waiting on the insert (well inside the API's lock_timeout).
 
-    holder = InsertHolder(job); holder.begin()
-    resp = await client.post(...)
-    holder.finish()  # before asserting on resp: re-raises whatever the holder hit
+    with InsertHolder(job):  # finished on the way out, also when the request raises
+        resp = await client.post(...)
+    # then assert on resp: anything the holder hit was re-raised first
 """
 import threading
 import time
@@ -58,3 +58,10 @@ class InsertHolder(threading.Thread):
         assert not self.is_alive(), f"the holder was still running after {timeout} s"
         if self._error is not None:
             raise self._error
+
+    def __enter__(self) -> "InsertHolder":
+        self.begin()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.finish()

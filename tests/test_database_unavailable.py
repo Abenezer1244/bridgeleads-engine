@@ -289,40 +289,47 @@ def test_cyclic_exception_chain_terminates():
 # waits on a lock held here, and its backend is terminated while it waits, as a
 # database restart would.
 
-async def _cut_off_the_waiter(holder, timeout: float = 6.0) -> None:
+async def _the_one_waiter(blocker: int, timeout: float) -> int:
+    """The single backend waiting on ``blocker``'s lock: the request's own."""
     from sqlalchemy import text
 
     from src.db import session as dbs
 
-    blocker = (await holder.execute(text("SELECT pg_backend_pid()"))).scalar_one()
     deadline = asyncio.get_running_loop().time() + timeout
     async with dbs.AsyncSessionLocal() as s:
         while asyncio.get_running_loop().time() < deadline:
-            killed = (await s.execute(text(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                "WHERE :b = ANY(pg_blocking_pids(pid))"), {"b": blocker})).scalars().all()
+            waiters = (await s.execute(text(
+                "SELECT pid FROM pg_stat_activity WHERE :b = ANY(pg_blocking_pids(pid))"),
+                {"b": blocker})).scalars().all()
             await s.rollback()
-            if killed:
-                return
+            if waiters:
+                assert len(waiters) == 1, f"expected only the request waiting, saw {len(waiters)}"
+                return waiters[0]
             await asyncio.sleep(0.02)
-    await holder.rollback()  # free the request so the run fails here, never hangs
     raise AssertionError("no request waited on the held lock")
 
 
-async def _while_cut_off(lock_sql: str, params: dict, send):
+async def _while_cut_off(lock_sql: str, params: dict, send, timeout: float = 10.0):
+    """Run ``send()`` while a lock it needs is held here; terminate only its backend."""
     from sqlalchemy import text
 
     from src.db import session as dbs
 
     async with dbs.AsyncSessionLocal() as holder:
         await holder.execute(text(lock_sql), params)
-        cutter = asyncio.create_task(_cut_off_the_waiter(holder))
+        blocker = (await holder.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        request = asyncio.create_task(send())
         try:
-            resp = await send()
+            waiter = await _the_one_waiter(blocker, timeout)
+            async with dbs.AsyncSessionLocal() as s:
+                assert (await s.execute(text("SELECT pg_terminate_backend(:p)"),
+                                        {"p": waiter})).scalar_one()
+            return await asyncio.wait_for(request, timeout)
         finally:
-            await holder.rollback()
-        await cutter
-    return resp
+            await holder.rollback()  # the request is never left waiting on it
+            if not request.done():
+                request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
 
 
 def _assert_unavailable_503(resp) -> None:

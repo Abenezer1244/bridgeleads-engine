@@ -258,13 +258,11 @@ async def test_a_concurrent_create_with_the_same_key_is_replayed(
     config_id = await _config(db, business_user)
     key = _key()
     winner_id = str(uuid.uuid4())
-    holder = InsertHolder(Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
-                              status="done", trigger="manual", idempotency_key=key))
-    holder.begin()
-    resp = await client.post(
-        "/jobs", json={"scraper_config_id": config_id, "trigger": "manual", "idempotency_key": key},
-        headers=_auth(business_token))
-    holder.finish()
+    with InsertHolder(Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
+                              status="done", trigger="manual", idempotency_key=key)):
+        resp = await client.post(
+            "/jobs", json={"scraper_config_id": config_id, "trigger": "manual", "idempotency_key": key},
+            headers=_auth(business_token))
     assert resp.status_code == 201, resp.text
     assert resp.json()["id"] == winner_id
     assert await _jobs_for(db, config_id) == [winner_id]
@@ -279,13 +277,11 @@ async def test_an_active_run_under_another_key_still_refuses_with_its_id(
     that holds the slot, never a replay of someone else's job."""
     config_id = await _config(db, business_user)
     winner_id = str(uuid.uuid4())
-    holder = InsertHolder(Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
-                              status="queued", trigger="manual", idempotency_key=_key()))
-    holder.begin()
-    resp = await client.post(
-        "/jobs", json={"scraper_config_id": config_id, "trigger": "manual", "idempotency_key": _key()},
-        headers=_auth(business_token))
-    holder.finish()
+    with InsertHolder(Job(id=winner_id, user_id=business_user.id, scraper_config_id=config_id,
+                              status="queued", trigger="manual", idempotency_key=_key())):
+        resp = await client.post(
+            "/jobs", json={"scraper_config_id": config_id, "trigger": "manual", "idempotency_key": _key()},
+            headers=_auth(business_token))
     assert resp.status_code == 409, resp.text
     assert resp.json()["detail"]["code"] == "run_in_flight"
     assert resp.json()["detail"]["job_id"] == winner_id

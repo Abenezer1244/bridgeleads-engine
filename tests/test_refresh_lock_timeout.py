@@ -116,6 +116,16 @@ async def test_a_parallel_refresh_whose_winner_already_gave_up_is_told_to_retry(
     # Only the released-claim path may answer 503 here: with the young-claim path
     # on, a winner slowed past the loser's poll would pass this test the other way.
     monkeypatch.setattr(login, "_ROTATION_IN_FLIGHT_SECONDS", -1)
+    # And the loser must really have lost its claim, not taken the token itself after
+    # the winner let go (it would then meet the held row and 503 the same way).
+    claims: list = []
+    real_consume = TokenBlacklist.consume_once
+
+    async def _recorded(jti, ttl):
+        claims.append(await real_consume(jti, ttl))
+        return claims[-1]
+
+    monkeypatch.setattr(TokenBlacklist, "consume_once", staticmethod(_recorded))
     tokens = await _registered(client)
     fam = decode_refresh_token(tokens["refresh_token"])["fam"]
     await api_lock_timeout(300)  # well inside the loser's 1.5 s poll
@@ -137,6 +147,7 @@ async def test_a_parallel_refresh_whose_winner_already_gave_up_is_told_to_retry(
     assert loser.headers["retry-after"] == "3"
     retry = await _refresh(client, tokens["refresh_token"])
     assert retry.status_code == 200, retry.text
+    assert [bool(c) for c in claims] == [True, False, True], "winner, loser, retry"
 
 
 @pytest.mark.asyncio
