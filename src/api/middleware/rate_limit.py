@@ -179,11 +179,14 @@ def _canonical_ip(value: str) -> str | None:
 
 def _asserted_client_ip(request: Request, presented: str) -> str:
     """The canonical client IP from a BFF assertion, or 401."""
-    trusted = any(
+    # Exactly one secret and one IP header: a repeated header is ambiguous, and
+    # Starlette's .get() would silently pick the first copy.
+    trusted = len(request.headers.getlist(BFF_SECRET_HEADER)) == 1 and any(
         secrets.compare_digest(presented.encode(), s.encode()) for s in _bff_secrets()
     )
-    if trusted:
-        ip = _canonical_ip(request.headers.get(BFF_CLIENT_IP_HEADER, ""))
+    ips = request.headers.getlist(BFF_CLIENT_IP_HEADER)
+    if trusted and len(ips) == 1:
+        ip = _canonical_ip(ips[0])
         if ip is not None:
             return ip
     _logger.warning("Rejected BFF client-IP assertion (trusted_secret=%s)", trusted)
@@ -296,12 +299,14 @@ def client_ip(request: Request) -> str:
     direct_ip = request.client.host if request.client else "unknown"
 
     if _is_trusted_proxy(direct_ip):
-        forwarded = request.headers.get("X-Forwarded-For")
-        if forwarded:
-            parts = [p.strip() for p in forwarded.split(",") if p.strip()]
-            if parts:
-                hops = min(len(parts), _TRUSTED_PROXY_HOPS)
-                return parts[-hops]
+        # Repeated X-Forwarded-For headers are one list in order (RFC 9110 5.3);
+        # the trusted proxy's own entry is the LAST, so join before counting.
+        forwarded = ",".join(request.headers.getlist("X-Forwarded-For"))
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        if parts:
+            hop = _canonical_ip(parts[-min(len(parts), _TRUSTED_PROXY_HOPS)])
+            if hop is not None:
+                return hop
 
     return direct_ip
 
