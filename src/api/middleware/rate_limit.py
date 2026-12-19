@@ -158,18 +158,88 @@ def _bff_secrets() -> list[str]:
     ]
 
 
+def _canonical_ip(value: str) -> str | None:
+    """One IP address in canonical form, or None.
+
+    A scoped IPv6 address (``fe80::1%eth0``) names a local interface, never a
+    remote client, so it is refused; an IPv4-mapped IPv6 address becomes its
+    IPv4 form so one client always gets one rate-limit key.
+    """
+    try:
+        addr = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.scope_id:
+            return None
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+    return str(addr)
+
+
 def _asserted_client_ip(request: Request, presented: str) -> str:
     """The canonical client IP from a BFF assertion, or 401."""
     trusted = any(
         secrets.compare_digest(presented.encode(), s.encode()) for s in _bff_secrets()
     )
     if trusted:
-        try:
-            return str(ipaddress.ip_address(request.headers.get(BFF_CLIENT_IP_HEADER, "").strip()))
-        except ValueError:
-            pass
+        ip = _canonical_ip(request.headers.get(BFF_CLIENT_IP_HEADER, ""))
+        if ip is not None:
+            return ip
     _logger.warning("Rejected BFF client-IP assertion (trusted_secret=%s)", trusted)
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid client assertion")
+
+
+# K1: Cloudflare sits in front of the API. A Cloudflare Transform Rule SETS
+# X-BL-Edge-Secret on every request for the API hostname (overwriting anything a
+# client sent), so a matching value proves the request came through our zone and
+# its CF-Connecting-IP is the real client. Without it the header is client input.
+EDGE_SECRET_HEADER = "X-BL-Edge-Secret"
+EDGE_CLIENT_IP_HEADER = "CF-Connecting-IP"
+_EDGE_WARN_INTERVAL_S = 60.0
+_edge_last_warn = 0.0
+
+
+def _edge_secrets() -> list[str]:
+    # Same rules as the BFF secret: "new,old" during a rotation, short entries ignored.
+    return [
+        s.strip()
+        for s in settings.EDGE_SHARED_SECRET.split(",")
+        if len(s.strip()) >= _BFF_SECRET_MIN_LEN
+    ]
+
+
+def _warn_edge(reason: str) -> None:
+    # Bounded: a direct-to-origin flood must not flood the log. Never logs values.
+    global _edge_last_warn
+    now = time.monotonic()
+    if now - _edge_last_warn >= _EDGE_WARN_INTERVAL_S:
+        _edge_last_warn = now
+        _logger.warning("Cloudflare edge client IP not used: %s", reason)
+
+
+def _edge_client_ip(request: Request) -> str | None:
+    """The client IP Cloudflare vouches for, or None to fall back.
+
+    Ignoring (not 401) a wrong or missing secret keeps today's behaviour for a
+    direct-to-origin caller or a half-done rotation; it can never pick the key.
+    Exactly one secret header and one IP header: a repeated or comma-joined
+    value is ambiguous and refused.
+    """
+    presented = request.headers.getlist(EDGE_SECRET_HEADER)
+    if not presented:
+        return None
+    configured = _edge_secrets()
+    if len(presented) != 1 or not configured or not any(
+        secrets.compare_digest(presented[0].encode(), s.encode()) for s in configured
+    ):
+        _warn_edge("edge secret presented but not accepted")
+        return None
+    values = request.headers.getlist(EDGE_CLIENT_IP_HEADER)
+    ip = _canonical_ip(values[0]) if len(values) == 1 else None
+    if ip is None:
+        _warn_edge("valid edge secret but missing or malformed CF-Connecting-IP")
+    return ip
 
 
 def require_valid_bff_assertion(request: Request) -> None:
@@ -201,9 +271,9 @@ def client_ip(request: Request) -> str:
     specific vendor's edge; on Railway (the deploy target) an attacker can set
     them and the proxy passes them through, which would reintroduce the bypass.
     The only non-forgeable value behind a known proxy is the hop the proxy
-    itself appended to X-Forwarded-For. If a CDN like Cloudflare is added in
-    front later, validate the immediate peer or strip/normalize the header at
-    the edge before trusting its vendor header.
+    itself appended to X-Forwarded-For. CF-Connecting-IP is trusted ONLY with
+    the edge secret Cloudflare sets (_edge_client_ip, K1); the BFF assertion
+    still wins, because the web app's server calls the API through Cloudflare.
 
     BFF assertion: the web app's server-side auth route (bridgeleads-web
     /api/session/login) calls the API from Vercel, so the peer is Vercel, not
@@ -218,6 +288,10 @@ def client_ip(request: Request) -> str:
     if presented is not None:
         cached = getattr(request.state, "bff_client_ip", None)
         return cached if cached is not None else _asserted_client_ip(request, presented)
+
+    edge_ip = _edge_client_ip(request)
+    if edge_ip is not None:
+        return edge_ip
 
     direct_ip = request.client.host if request.client else "unknown"
 
