@@ -1091,6 +1091,9 @@ class Job(Base):
             "scheduled_for",
             unique=True,
         ),
+        # Migration 191, CONCURRENTLY: fair scrape admission reads each waiting
+        # account's newest started_at (admit_next_scrape).
+        Index("ix_jobs_user_started", "user_id", "started_at"),
         # Migration 181, built CONCURRENTLY (alembic/env.py CONCURRENT_INDEXES).
         Index(
             "uq_jobs_user_idempotency_key",
