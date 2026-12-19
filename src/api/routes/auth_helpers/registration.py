@@ -150,12 +150,13 @@ def _send_welcome_email(email: str) -> None:
     the Resend call both block): a slow send can no longer hold the answer that
     carries a new account's tokens until the client times out. A failure never
     affects the account; it is logged."""
-    from src.workers.onboarding_emails import send_welcome_email
-
     try:
+        from src.workers.onboarding_emails import send_welcome_email
+
         send_welcome_email(email)
-    except Exception:
-        _logger.exception("welcome email failed (fp=%s)", email_fingerprint(email))
+    except Exception as exc:  # the type only: a provider message can echo the address
+        _logger.error("welcome email failed (fp=%s, error=%s)",
+                      email_fingerprint(email), type(exc).__name__)
 
 
 async def _generate_referral_code(db: AsyncSession) -> str:
@@ -607,7 +608,10 @@ async def verify_user_email(
     except IntegrityError as exc:
         await db.rollback()
         fields = _integrity_error_fields(exc)
-        if not _is_duplicate_email_violation(fields):
+        # Two redeems of THIS link at once: either unique index may fire first.
+        same_link = (fields.get("sqlstate") == "23505"
+                     and "verified_from_pending_id" in (fields.get("constraint_name") or ""))
+        if not (same_link or _is_duplicate_email_violation(fields)):
             # NOT the users.email_hmac race (e.g. a referral_code unique
             # collision). Do NOT claim the email is verified or drop the pending
             # rows — surface it (the generic 500 handler returns a reference id).
@@ -618,7 +622,8 @@ async def verify_user_email(
             raise
         # A real account for this email already exists (a concurrent verify of a
         # sibling link won, or the user registered another way). Drop ALL pending
-        # rows for the address and send them to login — never two accounts.
+        # rows for the address and send them to login — never two accounts. Any valid
+        # link proves control of the address, so saying it has an account is safe here.
         await db.execute(
             delete(PendingRegistration).where(PendingRegistration.email_hmac == email_hmac)
         )

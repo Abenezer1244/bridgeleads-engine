@@ -129,6 +129,31 @@ async def test_two_simultaneous_verifies_make_one_account_and_tell_the_other_to_
     assert await _sessions(db, user.id) == 1
 
 
+async def test_a_redeem_that_meets_the_link_index_first_is_told_to_sign_in(client, db, link):
+    """Two redeems of one link at once may trip either unique index first. Here the
+    link is already recorded on an account (under another address, so only the link
+    index can fire): the answer is the sign-in one, never a 500."""
+    from src.api.auth import hash_password
+    from src.utils.crypto import encrypt_field
+
+    email, body = link
+    other = f"recon_other_{uuid.uuid4().hex[:8]}@test.bridgeleads.io"
+    uid = str(uuid.uuid4())
+    await db.execute(text(
+        "INSERT INTO users (id, email, email_hmac, password_hash, verified_from_pending_id) "
+        "VALUES (:u, :e, :h, :pw, :p)"),
+        {"u": uid, "e": encrypt_field(other), "h": blind_index(other),
+         "pw": hash_password(_PASSWORD), "p": _pending_id(body)})
+    await db.commit()
+    try:
+        r = await client.post("/auth/verify-email", json=body)
+        assert (r.status_code, r.json()["detail"]) == (400, _ALREADY_VERIFIED)
+        assert await _account(db, email) is None
+    finally:
+        await db.execute(delete(User).where(User.id == uid))
+        await db.commit()
+
+
 async def test_a_sibling_link_after_another_link_won_gets_the_generic_answer(
         client, db, link):
     """Only the link that created the account is answered with sign-in: a sibling
@@ -201,6 +226,9 @@ def test_migration_189_runs_down_and_up_again_and_reruns_cleanly():
         finally:
             mig._add_columns(conn)
             mig._build_index(conn)
+            # Dropping the column took migration 190's grant with it: back to head.
+            conn.execute(text("GRANT SELECT (verified_from_pending_id) ON public.users "
+                              "TO bridgeleads_purge"))
 
 
 def test_migration_189_rebuilds_a_same_named_index_of_another_shape():
@@ -237,3 +265,77 @@ def test_the_model_declares_what_the_migration_builds_and_autogenerate_skips_it(
     env = (pathlib.Path(__file__).resolve().parents[1] / "alembic" / "env.py").read_text(encoding="utf-8")
     block = re.search(r"CONCURRENT_INDEXES = \{(.*?)\}", env, re.S).group(1)
     assert '"uq_users_verified_from_pending_id"' in block
+
+
+# ─── Migration 190: the purge's tombstone checks see the column ──────────────
+
+_PURGE_FUNCTIONS = ("record_deletion_progress", "complete_account_deletion")
+
+
+def _step190(conn, step: str) -> None:
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / (
+        "190_purge_checks_verified_link.py")
+    spec = importlib.util.spec_from_file_location("_mig190", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    with Operations.context(MigrationContext.configure(conn)):  # joins the open transaction
+        getattr(mig, step)()
+
+
+def _purge_checks(conn) -> list:
+    return conn.execute(text(
+        "SELECT p.proname, pg_get_userbyid(p.proowner), p.prosecdef, "
+        "position('OR u.verified_from_pending_id IS NOT NULL' in pg_get_functiondef(p.oid)) > 0 "
+        "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname = 'public' AND p.proname IN ('record_deletion_progress', "
+        "'complete_account_deletion') ORDER BY p.proname")).all()
+
+
+def _purge_reads_the_column(conn) -> bool:
+    return conn.execute(text("SELECT has_column_privilege('bridgeleads_purge', 'public.users', "
+                             "'verified_from_pending_id', 'SELECT')")).scalar_one()
+
+
+def test_migration_190_adds_the_check_and_takes_it_back_out():
+    from src.db.session import sync_engine
+
+    with_check = [(f, "bridgeleads_purge", True, True) for f in sorted(_PURGE_FUNCTIONS)]
+    without = [(f, "bridgeleads_purge", True, False) for f in sorted(_PURGE_FUNCTIONS)]
+    with sync_engine.connect() as c:
+        tx = c.begin()
+        try:
+            assert _purge_checks(c) == with_check and _purge_reads_the_column(c)
+            _step190(c, "downgrade")
+            _step190(c, "downgrade")  # rerun: nothing left to take out
+            assert _purge_checks(c) == without and not _purge_reads_the_column(c)
+            _step190(c, "upgrade")
+            _step190(c, "upgrade")  # rerun: already there
+            assert _purge_checks(c) == with_check and _purge_reads_the_column(c)
+            assert c.execute(text("SELECT count(*) FROM pg_auth_members "
+                                  "WHERE roleid = 'bridgeleads_purge'::regrole")).scalar_one() == 0
+        finally:
+            tx.rollback()
+
+
+def test_migration_190_refuses_a_function_it_does_not_know():
+    from src.db.session import sync_engine
+
+    with sync_engine.connect() as c:
+        tx = c.begin()
+        try:
+            _step190(c, "downgrade")
+            d = c.execute(text("SELECT pg_get_functiondef('public.complete_account_deletion(uuid,uuid)'"
+                               "::regprocedure)")).scalar_one()
+            c.execute(text("GRANT CREATE ON SCHEMA public TO bridgeleads_purge"))  # rolled back
+            c.execute(text("SET LOCAL ROLE bridgeleads_purge"))  # its owner
+            # The raw cursor, with no parameters: the body's own % and : stay literal.
+            c.connection.cursor().execute(
+                d.replace("OR u.referral_code IS NOT NULL", "OR u.timezone IS NOT NULL"))
+            c.execute(text("RESET ROLE"))
+            with pytest.raises(RuntimeError, match="not the function this migration knows"):
+                _step190(c, "upgrade")
+        finally:
+            tx.rollback()
