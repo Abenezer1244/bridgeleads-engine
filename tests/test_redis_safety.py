@@ -6,13 +6,13 @@ TEST_REDIS_URL, and never the database REDIS_URL names.
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
-import redis as sync_redis
 
 from src.config import settings
 from tests._redis_safety import CELERY_REDIRECT_VARS, enforce_test_redis
@@ -123,67 +123,60 @@ def test_the_app_and_celery_use_the_test_redis():
     assert app.conf.broker_url == app.conf.result_backend == TEST_REDIS_URL
 
 
-_PROBE = '''\
+_PROBE = """\
+import os
+
 import pytest
 import redis
 
 from src.config import settings
 from tests.conftest import TEST_REDIS_URL
 
-APP_URL = {app_url!r}
+KEY = "redis-safety-probe"
 
 
 @pytest.fixture(autouse=True, scope="module")
 def _seed():
-    # Module scope: set before the per-test flush runs.
-    for url in (APP_URL, TEST_REDIS_URL):
-        with redis.from_url(url) as r:
-            r.set({key!r}, "1", ex=120)
+    with redis.from_url(TEST_REDIS_URL) as r:  # module scope: before the per-test flush
+        r.set(KEY, "1", ex=120)
 
 
 def test_flushed():
-    # Repointing the app must not repoint the next test's flush.
-    settings.REDIS_URL = APP_URL
     with redis.from_url(TEST_REDIS_URL) as r:
-        assert r.get({key!r}) is None
+        assert r.get(KEY) is None
+        r.set(KEY, "1", ex=120)
+    settings.REDIS_URL = os.environ["PROBE_APP_URL"]  # must not repoint the next flush
 
 
-def test_still_not_the_app():
-    with redis.from_url(APP_URL) as r:
-        assert r.get({key!r}) == b"1"
-'''
+def test_flushed_again():
+    with redis.from_url(TEST_REDIS_URL) as r:
+        assert r.get(KEY) is None
+"""
 
 
-def _pytest(target: str, **env: str) -> subprocess.CompletedProcess:
+def _pytest(*args: str, **env: str) -> subprocess.CompletedProcess:
     return subprocess.run(  # noqa: S603 - our own interpreter and arguments
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", target],
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args],
         cwd=REPO, env={**os.environ, **env}, capture_output=True, text=True, timeout=120,
         check=False,
     )
 
 
-def test_a_real_run_flushes_the_test_database_and_not_the_applications():
-    """The whole conftest path in a fresh pytest, on two databases of this Redis."""
-    parts = urlsplit(TEST_REDIS_URL)
-    own = int(parts.path[1:])
-    app_db, run_db = [n for n in range(16) if n != own][-2:]
-    app_url = parts._replace(path=f"/{app_db}").geturl()
-    run_url = parts._replace(path=f"/{run_db}").geturl()
-    for url in (app_url, run_url):
-        with sync_redis.from_url(url) as r:
-            if r.dbsize():
-                pytest.skip(f"database {urlsplit(url).path} is in use")
-    key = f"redis-safety-probe-{os.getpid()}"
-    probe = REPO / "tests" / f"test_zz_redis_probe_{os.getpid()}.py"
-    probe.write_text(_PROBE.format(app_url=app_url, key=key), encoding="utf-8")
-    try:
-        ran = _pytest(str(probe), REDIS_URL=app_url, TEST_REDIS_URL=run_url)
-        assert "2 passed" in ran.stdout, ran.stdout + ran.stderr
-    finally:
-        probe.unlink()
-        for url in (app_url, run_url):
-            with sync_redis.from_url(url) as r:
-                r.delete(key)
+def test_a_real_run_flushes_the_test_database_and_never_contacts_the_applications(tmp_path):
+    """The whole conftest path in a fresh pytest. The application's Redis is a socket
+    that only listens, so a regression here is caught without a database to lose."""
+    probe = tmp_path / "test_probe.py"
+    probe.write_text(_PROBE, encoding="utf-8")
+    other_db = int(urlsplit(TEST_REDIS_URL).path[1:]) + 1
+    with socket.create_server(("127.0.0.1", 0)) as app:
+        app_url = f"redis://127.0.0.1:{app.getsockname()[1]}/{other_db}?socket_timeout=1"
+        ran = _pytest("-p", "tests.conftest", "-c", "pyproject.toml", str(probe),
+                      REDIS_URL=app_url, TEST_REDIS_URL=TEST_REDIS_URL, PROBE_APP_URL=app_url)
+        app.setblocking(False)
+        with pytest.raises(BlockingIOError):  # nobody ever connected
+            app.accept()
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert "2 passed" in ran.stdout
 
 
 def test_a_real_run_on_the_applications_database_stops_before_any_test():
