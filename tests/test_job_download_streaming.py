@@ -1,23 +1,30 @@
-"""The job lead CSV streams from a server-side cursor in partitions.
+"""The job lead CSV is built from a server-side cursor in partitions.
 
 The API used to load every row, build the whole CSV in a StringIO and encode a
 second copy before replying (~3x the export in memory, unbounded on Agency).
-download_export now streams partition by partition; the FILE must be exactly
+download_export now builds it partition by partition into a temporary file and sends it
+after the database connection is released; the FILE must be exactly
 what it was: one header, every row once, nothing lost or repeated at a
 partition boundary. The partition size is shrunk here so a few dozen rows
 cross many boundaries.
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
+import tempfile
 import uuid
 
 import pytest
 from httpx import AsyncClient
+from main import app
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import NullPool
 from starlette.requests import ClientDisconnect
 
 from src.api.routes import jobs as jobs_routes
+from src.config import settings
 from src.db.models import Job, Result, ScraperConfig
 
 _PW = "Download-Stream-Test-2026!"
@@ -103,9 +110,9 @@ async def _drive(response, send):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_on", ["http.response.start", "http.response.body"])
-async def test_the_cursor_closes_even_when_sending_fails(fail_on):
+async def test_the_file_closes_even_when_sending_fails(fail_on):
     # A failed send can leave Starlette's body iterator unclosed, and an iterator
-    # that never started runs no `finally`: the response must close the cursor itself.
+    # that never started runs no `finally`: the response must close the file itself.
     closed = []
 
     async def body():
@@ -127,7 +134,7 @@ async def test_the_cursor_closes_even_when_sending_fails(fail_on):
 
 
 @pytest.mark.asyncio
-async def test_the_cursor_closes_after_a_complete_download():
+async def test_the_file_closes_after_a_complete_download():
     closed = []
 
     async def body():
@@ -143,3 +150,131 @@ async def test_the_cursor_closes_after_a_complete_download():
 
     await _drive(jobs_routes._ClosingStreamingResponse(body(), on_close=on_close), send)
     assert closed == [True] and "http.response.body" in sent
+
+
+def _open_transactions(sync_url: str) -> int:
+    """Connections of this test database that sit inside a transaction, seen from outside."""
+    engine = create_engine(sync_url, poolclass=NullPool)
+    try:
+        with engine.connect() as conn:
+            return conn.execute(text(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'")).scalar()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_stops_reading_holds_no_database_connection(client, db, monkeypatch):
+    # The file is sent after the session is closed.
+    monkeypatch.setattr(jobs_routes, "_DOWNLOAD_STREAM_ROWS", 7)
+    session, job_id = await _session_with_a_large_run(client, db, _ROWS)
+    await db.commit()
+    before = _open_transactions(settings.DATABASE_URL_SYNC)
+    sending, resume, started = asyncio.Event(), asyncio.Event(), {}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            started.update(status=message["status"], headers=dict(message["headers"]))
+        if message["type"] == "http.response.body" and message.get("body"):
+            sending.set()
+            await resume.wait()
+
+    async def receive():
+        await resume.wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+        "scheme": "http", "path": f"/jobs/{job_id}/download", "raw_path": b"", "query_string": b"",
+        "root_path": "", "client": ("127.0.0.1", 1), "server": ("test", 80),
+        "headers": [(b"host", b"test"),
+                    (b"authorization", f"Bearer {session['access_token']}".encode())],
+    }
+    request = asyncio.create_task(app(scope, receive, send))
+    try:
+        await asyncio.wait_for(sending.wait(), 20)
+        during = await asyncio.to_thread(_open_transactions, settings.DATABASE_URL_SYNC)
+    finally:
+        resume.set()
+        await asyncio.wait_for(request, 20)
+    assert started["status"] == 200  # an error body would hold no connection either
+    assert started["headers"][b"content-type"].startswith(b"text/csv")
+    assert during == before
+    assert jobs_routes._DownloadSpool.total == 0
+
+
+def test_a_file_never_sent_or_failing_to_close_gives_its_share_back(monkeypatch):
+    spool = jobs_routes._DownloadSpool()
+    spool.write(b"x" * 10)
+    assert jobs_routes._DownloadSpool.total == 10
+    del spool  # its response never ran
+    assert jobs_routes._DownloadSpool.total == 0
+
+    class FailsToClose(tempfile.SpooledTemporaryFile):
+        def close(self):
+            super().close()
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(jobs_routes.tempfile, "SpooledTemporaryFile", FailsToClose)
+    spool = jobs_routes._DownloadSpool()
+    spool.write(b"x" * 10)
+    with pytest.raises(OSError):
+        spool.close()
+    assert jobs_routes._DownloadSpool.total == 0
+    monkeypatch.undo()
+    spool.file = tempfile.SpooledTemporaryFile()  # so its __del__ has nothing to raise
+
+
+@pytest.mark.asyncio
+async def test_downloads_past_the_disk_budget_are_refused_and_give_their_share_back(
+        client, db, monkeypatch):
+    session, job_id = await _session_with_a_large_run(client, db, _ROWS)
+    auth = {"Authorization": f"Bearer {session['access_token']}"}
+    monkeypatch.setattr(jobs_routes, "_DOWNLOAD_STREAM_ROWS", 7)
+    monkeypatch.setattr(jobs_routes, "_DOWNLOAD_SPOOL_TOTAL_BYTES", 2000)  # filled part-way
+    refused = await client.get(f"/jobs/{job_id}/download", headers=auth)
+    assert refused.status_code == 503 and refused.headers["retry-after"] == "30"
+    assert jobs_routes._DownloadSpool.total == 0
+    monkeypatch.undo()
+    assert (await client.get(f"/jobs/{job_id}/download", headers=auth)).status_code == 200
+    assert jobs_routes._DownloadSpool.total == 0
+
+
+@pytest.mark.asyncio
+async def test_a_build_failure_is_an_error_and_leaves_no_file(client, db, monkeypatch):
+    session, job_id = await _session_with_a_large_run(client, db, 12)
+    monkeypatch.setattr(jobs_routes, "_DOWNLOAD_STREAM_ROWS", 5)
+    made = []
+
+    class FailsOnSecondWrite(tempfile.SpooledTemporaryFile):
+        writes = 0
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+
+        def write(self, data):
+            self.writes += 1
+            if self.writes == 2:
+                raise OSError(28, "No space left on device")
+            return super().write(data)
+
+    monkeypatch.setattr(jobs_routes.tempfile, "SpooledTemporaryFile", FailsOnSecondWrite)
+    dl = await client.get(
+        f"/jobs/{job_id}/download", headers={"Authorization": f"Bearer {session['access_token']}"})
+    assert dl.status_code == 500  # before, the client got a 200 and a cut-off file
+    assert "STREAM OWNER" not in dl.text
+    assert [f.closed for f in made] == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_file_past_the_memory_limit_is_still_complete(client, db, monkeypatch):
+    session, job_id = await _session_with_a_large_run(client, db, _ROWS)
+    auth = {"Authorization": f"Bearer {session['access_token']}"}
+    whole = await client.get(f"/jobs/{job_id}/download", headers=auth)
+    monkeypatch.setattr(jobs_routes, "_DOWNLOAD_SPOOL_BYTES", 100)  # rolls over to disk at once
+    monkeypatch.setattr(jobs_routes, "_DOWNLOAD_SEND_BYTES", 64)
+    spilled = await client.get(f"/jobs/{job_id}/download", headers=auth)
+    assert spilled.status_code == 200
+    assert spilled.content == whole.content

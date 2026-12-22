@@ -6,6 +6,7 @@ import functools
 import html
 import json
 import secrets
+import tempfile
 import threading
 import time
 import uuid
@@ -134,17 +135,56 @@ from src.utils.skip_trace_pause_state import PauseState, read_pause_state
 
 _logger = setup_logger("api.jobs")
 
-# Rows per cursor FETCH when a job's lead CSV streams (download_export): small
+# Rows per cursor FETCH when a job's lead CSV is built (download_export): small
 # enough to keep the API's memory flat, large enough not to round-trip per row.
 _DOWNLOAD_STREAM_ROWS = 500
+# The built CSV waits in a temporary file while it is sent: in memory up to this size, on
+# disk past it.
+_DOWNLOAD_SPOOL_BYTES = 2 * 1024 * 1024
+_DOWNLOAD_SEND_BYTES = 64 * 1024
+# All files waiting in this process together: slow clients may fill this, never the disk.
+_DOWNLOAD_SPOOL_TOTAL_BYTES = 512 * 1024 * 1024
+
+
+class _DownloadSpool:
+    """A temporary file counted against _DOWNLOAD_SPOOL_TOTAL_BYTES until it is closed."""
+
+    _lock = threading.RLock()  # writes run in worker threads; re-entrant for __del__
+    total = 0
+
+    def __init__(self):
+        self.file = tempfile.SpooledTemporaryFile(max_size=_DOWNLOAD_SPOOL_BYTES)
+        self._size = 0
+
+    def write(self, data: bytes) -> None:
+        with self._lock:
+            if _DownloadSpool.total + len(data) > _DOWNLOAD_SPOOL_TOTAL_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Too many downloads in progress. Please try again shortly.",
+                    headers={"Retry-After": "30"},
+                )
+            _DownloadSpool.total += len(data)
+            self._size += len(data)
+        self.file.write(data)
+
+    def close(self) -> None:
+        try:
+            self.file.close()
+        finally:
+            with self._lock:
+                _DownloadSpool.total -= self._size
+                self._size = 0
+
+    __del__ = close  # a response that is built but never sent (the session's commit failed)
 
 
 class _ClosingStreamingResponse(StreamingResponse):
     """A StreamingResponse that always runs `on_close` when the response ends,
     however it ends. Starlette can return without closing the body iterator when
-    a send fails, and an iterator that never started has no `finally` to run; a
-    server-side cursor left to garbage collection would hold its transaction
-    (and a pooled connection) open. `on_close` must be idempotent."""
+    a send fails, and an iterator that never started has no `finally` to run; the
+    temporary file of leads would then wait for garbage collection. `on_close` must
+    be idempotent."""
 
     def __init__(self, *args, on_close, **kwargs):
         super().__init__(*args, **kwargs)
@@ -2806,9 +2846,9 @@ async def download_export(
     job_id: str,
     request: Request,
     token: str = Query(default=""),
-    # request scope on purpose (not scope="function"): the CSV streams from this
-    # session's cursor after the response starts. The route itself writes nothing.
-    db: AsyncSession = Depends(get_db),
+    # Function scope: the pooled connection goes back before the first byte is sent, so a
+    # slow client holds a temporary file, never a database connection.
+    db: AsyncSession = Depends(get_db, scope="function"),
     # Phase 4: same tax view-filters as get_results so the export matches the
     # filtered view exactly. Optional; absent = full export (unchanged behavior).
     min_amount: float | None = Query(None, ge=0, le=100_000_000),
@@ -2992,47 +3032,41 @@ async def download_export(
                 )).one_or_none()
             export_options = config_export_options(cfg)
 
-            # The CSV streams from a server-side cursor in partitions, so the API
-            # never holds the whole export (an Agency job is unbounded). It stays on
-            # THIS session and transaction: the RLS GUC above is transaction-local,
-            # and a cursor survives the Supabase transaction pooler only inside one
-            # transaction. Each FETCH is bounded. There is deliberately no
-            # idle-in-transaction timeout: a slow but reading client leaves the
-            # transaction idle between FETCHes, and that must not cut its download.
+            # The CSV is built from a server-side cursor in partitions, so the API never
+            # holds the whole export in memory (an Agency job is unbounded), into a
+            # temporary file that is sent once the database is done with. Any failure while
+            # building is a clean error, never a 200 with a cut-off file. It stays on THIS
+            # session and transaction: the RLS GUC above is transaction-local, and a cursor
+            # survives the Supabase transaction pooler only inside one transaction.
             await db.execute(text("SET LOCAL statement_timeout = '120s'"))
-            stream = await db.stream_scalars(
-                dl_query.execution_options(yield_per=_DOWNLOAD_STREAM_ROWS)
-            )
-            partitions = stream.partitions()
-            try:
-                # The FIRST partition is fetched here, before any byte is sent, so a
-                # failing query or first FETCH is still the clean 500 below instead
-                # of a 200 with a cut-off body. Later failures can only truncate.
-                first_partition = await anext(partitions, None)
-            except BaseException:
-                await stream.close()
-                raise
             export_now = datetime.now(UTC)  # one "today" for every partition
+            spool = _DownloadSpool()
 
-            async def csv_chunks():
+            def write_rows(rows, header: bool) -> None:
+                buf = io.StringIO()
+                write_lead_csv(rows, buf, write_header=header, now=export_now, **export_options)
+                spool.write(buf.getvalue().encode("utf-8"))
+
+            try:
+                stream = await db.stream_scalars(
+                    dl_query.execution_options(yield_per=_DOWNLOAD_STREAM_ROWS)
+                )
                 try:
-                    buf = io.StringIO()
-                    # A header-only file when no row ships (rows exist, none deliverable).
-                    write_lead_csv(first_partition or [], buf, now=export_now, **export_options)
-                    yield buf.getvalue().encode("utf-8")
-                    async for partition in partitions:
-                        buf = io.StringIO()
-                        write_lead_csv(
-                            partition, buf, write_header=False, now=export_now, **export_options
-                        )
-                        yield buf.getvalue().encode("utf-8")
-                except Exception:
-                    # Headers are already out: the client sees a cut-off download,
-                    # never a 500. Log it; the cursor still closes below.
-                    _logger.exception("Download stream failed for job %s", job_id)
-                    raise
+                    header = True
+                    async for partition in stream.partitions():
+                        await run_in_threadpool(write_rows, partition, header)
+                        header = False
+                    if header:  # rows exist, none deliverable: a header-only file
+                        await run_in_threadpool(write_rows, [], True)
                 finally:
                     await stream.close()
+                spool.file.seek(0)
+            except BaseException:
+                spool.close()
+                raise
+
+            async def close_spool() -> None:
+                spool.close()
 
             # The two files must not be confused once they sit in a downloads folder.
             filename = (
@@ -3046,8 +3080,8 @@ async def download_export(
             from src.api.download_tracking import mark_leads_downloaded
 
             return _ClosingStreamingResponse(
-                csv_chunks(),
-                on_close=stream.close,
+                iter(lambda: spool.file.read(_DOWNLOAD_SEND_BYTES), b""),
+                on_close=close_spool,
                 media_type="text/csv",
                 headers={
                     "Content-Disposition": f'attachment; filename="{filename}"',

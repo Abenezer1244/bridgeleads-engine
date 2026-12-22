@@ -22,9 +22,9 @@ from sqlalchemy.orm import Session
 from src.db import ScraperConfig, get_db
 from src.db import session as db_session
 
-# (path, method) of routes allowed to keep get_db open past the response: streaming
-# from the request's own session. Anything else on this list is a bug.
-_STREAMS_FROM_SESSION = {("/jobs/{job_id}/download", "GET")}
+# (path, method) of routes allowed to keep get_db open past the response. Empty, and meant
+# to stay so: a response is sent after its session is closed.
+_STREAMS_FROM_SESSION: set[tuple[str, str]] = set()
 
 
 def _api_routes(routes) -> list[APIRoute]:
@@ -124,13 +124,3 @@ async def test_a_failed_commit_is_an_error_not_a_success(db, scraper_config, sta
         name = (await other.execute(
             select(ScraperConfig.name).where(ScraperConfig.id == scraper_config.id))).scalar_one()
     assert name == scraper_config.name  # nothing half-saved
-
-
-def test_the_streaming_download_keeps_its_session_open():
-    """The allow-list names real routes, and each of them still keeps get_db open past the
-    response: moving one to scope="function" would close its cursor before the CSV streams."""
-    found = {(r.path, m): _get_db_scopes(r.dependant, set())
-             for r in _api_routes(app.routes) for m in r.methods if (r.path, m) in _STREAMS_FROM_SESSION}
-    assert set(found) == _STREAMS_FROM_SESSION
-    for route, scopes in found.items():
-        assert scopes and "function" not in scopes, f"{route} must keep the request scope: {scopes}"
