@@ -20,7 +20,7 @@ from tests.conftest import TEST_REDIS_URL
 
 REPO = Path(__file__).resolve().parents[1]
 APP = "redis://127.0.0.1:6379/0"
-SECRET = "hunter2-not-a-real-password"
+SECRET = "fake-redis-password-for-leak-checks"
 
 
 @pytest.fixture
