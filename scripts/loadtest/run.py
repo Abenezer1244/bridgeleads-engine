@@ -696,6 +696,7 @@ async def main() -> None:
     lock_conn = psycopg2.connect(tgt.dsn, application_name="bl-loadtest-lock")
     try:
         with lock_conn.cursor() as cur:
+            target.prove_database(cur, tgt.marker)
             if tgt.name == "local":
                 cur.execute("SELECT current_database(), inet_server_port()")  # what libpq really reached
                 if cur.fetchone() != ("bl_loadtest", 5432):

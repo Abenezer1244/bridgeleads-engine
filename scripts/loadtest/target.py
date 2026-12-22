@@ -108,20 +108,21 @@ def local_app_dsn(password: str) -> str:
     return make_dsn(LOCAL_PG_DSN, user="bridgeleads_app", password=password)
 
 
-def prove_database(dsn: str, marker: str) -> None:
-    """Read-only: this is the approved target's database, now."""
-    with psycopg2.connect(dsn) as conn:
-        conn.set_session(readonly=True)
-        with conn.cursor() as cur:
-            cur.execute("SELECT count(*) FROM county_connectors WHERE county = %s", (marker,))
-            if cur.fetchone()[0] != 1:
-                _refuse("the database does not hold the approved target's marker")
+def prove_database(cur, marker: str | None) -> None:
+    """This connection reached the approved target's database. Run it first on every
+    connection that is then used: a host name can lead elsewhere the next time."""
+    if marker is None:  # the local stack
+        return
+    cur.execute("SELECT count(*) FROM county_connectors WHERE county = %s", (marker,))
+    if cur.fetchone()[0] != 1:
+        _refuse("the database does not hold the approved target's marker")
 
 
 async def prove_identity(client: httpx.AsyncClient, dsn: str, marker: str) -> None:
     """Read-only. The marker must be in the database the harness checks AND in what the API
     serves, or the API is not the approved one or uses another database."""
-    prove_database(dsn, marker)
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        prove_database(cur, marker)
     resp = await client.get("/scrapers/connectors")
     rows = resp.json() if resp.status_code == 200 else []
     if [c["county"] for c in rows].count(marker) != 1:

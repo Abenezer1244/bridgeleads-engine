@@ -138,6 +138,22 @@ async def test_a_database_without_the_marker_is_refused(client):
         await target.prove_identity(client, _test_dsn(), MARKER)
 
 
+def test_verify_db_refuses_a_database_that_lost_its_marker(env, tmp_path):
+    """The run was made on staging; the pinned host now leads to another database."""
+    env.setitem(sys.modules, "target", target)
+    spec = importlib.util.spec_from_file_location("loadtest_verify_db", LOADTEST / "verify_db.py")
+    verify_db = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verify_db)
+    env.setattr(target, "resolve", lambda name: target.Target(name, PIN["api"], _test_dsn(), "x", MARKER))
+    now = "2026-01-01T00:00:00+00:00"
+    run = tmp_path / "signup-10.json"
+    run.write_text(json.dumps({"target": "staging", "target_marker": MARKER, "scenario": "signup-10",
+                               "created_user_ids": [], "started_at": now, "ended_at": now}))
+    env.setattr(sys, "argv", ["verify_db.py", "--run", str(run)])
+    with pytest.raises(SystemExit, match="database does not hold"):
+        verify_db.main()
+
+
 async def test_an_api_on_another_database_is_refused(marker_row):
     """The API answers, but from a database without the marker: production behind an alias."""
     async def other(request):
