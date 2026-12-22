@@ -72,7 +72,12 @@ def test_a_production_or_loose_url_is_refused_even_when_pinned(env, api):
 
 
 @pytest.mark.parametrize("change", [
-    {"db": {**PIN["db"], "host": "db.bridgeleads.io"}}, {"marker": "king"}, {"marker": "loadtest-1"},
+    {"db": {**PIN["db"], "host": "db.bridgeleads.io"}},
+    {"db": {**PIN["db"], "host": "db.bridgeleads.io,db.staging.example.test"}},
+    {"db": {**PIN["db"], "host": "db.staging.example.test,db.bridgeleads.io"}},
+    {"db": {**PIN["db"], "host": "/var/run/postgresql"}},
+    {"db": {**PIN["db"], "host": ""}},
+    {"marker": "king"}, {"marker": "loadtest-1"},
 ])
 def test_a_production_database_or_weak_marker_is_refused(env, change):
     env.setattr(target, "STAGING", {**PIN, **change})
@@ -99,6 +104,13 @@ async def test_a_client_sends_nothing_to_another_origin(env, url):
             await client.get(url)
         # httpx treats a scheme-less URL as a path on the target
         assert client.build_request("GET", "//api.bridgeleads.io/x").url.host == "127.0.0.1"
+
+
+def test_a_password_cannot_move_the_local_database():
+    password = "x@db.bridgeleads.io:5432/postgres?host=db.bridgeleads.io#"
+    dsn = parse_dsn(target.local_app_dsn(password))
+    assert (dsn["host"], dsn["port"], dsn["dbname"]) == ("127.0.0.1", "55460", "bl_loadtest")
+    assert (dsn["user"], dsn["password"]) == ("bridgeleads_app", password)
 
 
 @pytest.fixture

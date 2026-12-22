@@ -783,26 +783,28 @@ async def run_all(args, out: Path, tgt: target.Target) -> None:
     limits = httpx.Limits(max_connections=1000, max_keepalive_connections=1000)
     async with tgt.client(timeout=60, limits=limits) as client:
         (await client.get("/health")).raise_for_status()
-        proc = await asyncio.create_subprocess_exec(  # the cap the API really runs with, not what we meant
-            "docker", "exec", "bl-loadtest-api-1", "printenv", "API_DB_CONNECTIONS_PER_PROCESS",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        api_db_conns = (await proc.communicate())[0].decode().strip() or None
-        proc = await asyncio.create_subprocess_exec(  # uvicorn worker processes, as the container runs them
-            "docker", "exec", "bl-loadtest-api-1", "printenv", "LOADTEST_API_WORKERS",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        api_workers = int((await proc.communicate())[0].decode().strip() or 0) or None
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "inspect", "--format", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}", "bl-loadtest-api-1",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        quota = (await proc.communicate())[0].decode().split()
-        api_cpus, api_mem = (int(quota[0]) / 1e9 or None, int(quota[1]) or None) if len(quota) == 2 else (None, None)
-        # telemetry (cap, docker stats, DB) reads the fixed local containers: only trust it when
-        # the API under test is that stack's published port
-        proc = await asyncio.create_subprocess_exec(  # the container we read must be the one serving the URL
-            "docker", "port", "bl-loadtest-api-1", "8000",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        published = (await proc.communicate())[0].decode().split()
-        telemetry = tgt.name == "local" and "127.0.0.1:8100" in published
+        telemetry, api_db_conns, api_workers, api_cpus, api_mem = False, None, None, None, None
+        if tgt.name == "local":
+            proc = await asyncio.create_subprocess_exec(  # the cap the API really runs with, not what we meant
+                "docker", "exec", "bl-loadtest-api-1", "printenv", "API_DB_CONNECTIONS_PER_PROCESS",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            api_db_conns = (await proc.communicate())[0].decode().strip() or None
+            proc = await asyncio.create_subprocess_exec(  # uvicorn worker processes, as the container runs them
+                "docker", "exec", "bl-loadtest-api-1", "printenv", "LOADTEST_API_WORKERS",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            api_workers = int((await proc.communicate())[0].decode().strip() or 0) or None
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "inspect", "--format", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}", "bl-loadtest-api-1",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            quota = (await proc.communicate())[0].decode().split()
+            api_cpus, api_mem = (int(quota[0]) / 1e9 or None, int(quota[1]) or None) if len(quota) == 2 else (None, None)
+            # telemetry (cap, docker stats, DB) reads the fixed local containers: only trust it when
+            # the API under test is that stack's published port
+            proc = await asyncio.create_subprocess_exec(  # the container we read must be the one serving the URL
+                "docker", "port", "bl-loadtest-api-1", "8000",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            published = (await proc.communicate())[0].decode().split()
+            telemetry = "127.0.0.1:8100" in published
         if not telemetry:
             api_db_conns = None
         invocation = uuid.uuid4().hex  # one per run.py call: repeats of a tier must share it
@@ -830,7 +832,7 @@ async def run_all(args, out: Path, tgt: target.Target) -> None:
 
             await api_db_role(telemetry, args.scenario, allow_owner=False)
             app_pw = os.environ.get("LOADTEST_APP_PW") or sys.exit("set LOADTEST_APP_PW (README)")
-            app_dsn = f"postgresql://bridgeleads_app:{app_pw}@127.0.0.1:55460/bl_loadtest"
+            app_dsn = target.local_app_dsn(app_pw)
             run_id, fpool = await failures.seed(client, secret, args.accounts, sys.modules[__name__])
             names = [(args.scenario, args.scenario)]
             runners[args.scenario] = lambda: failures.scenario(
@@ -848,7 +850,7 @@ async def run_all(args, out: Path, tgt: target.Target) -> None:
                 app_pw = os.environ.get("LOADTEST_APP_PW") or sys.exit("set LOADTEST_APP_PW (README)")
                 preflight = await asyncio.to_thread(
                     isolation.preflight,
-                    f"postgresql://bridgeleads_app:{app_pw}@127.0.0.1:55460/bl_loadtest", PG_DSN, pool)
+                    target.local_app_dsn(app_pw), PG_DSN, pool)
                 print(f"isolation preflight: {len(preflight)} checks passed")
             names = [(args.scenario, args.scenario)]
 

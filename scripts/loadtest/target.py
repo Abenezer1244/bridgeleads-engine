@@ -16,6 +16,7 @@ public connector list. Approving a target (see README, "Staging"):
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -34,6 +35,10 @@ STAGING: dict | None = None
 
 # libpq reads these ahead of, or on top of, an explicit DSN
 _PG_REROUTE = ("PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR")
+
+
+# One plain DNS name: libpq would try each host of a comma-separated list
+_HOSTNAME = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
 
 
 @dataclass(frozen=True)
@@ -65,7 +70,6 @@ def _refuse(why: str):
 
 
 def _is_production(host: str) -> bool:
-    host = host.rstrip(".").lower()
     return host == PRODUCTION_DOMAIN or host.endswith("." + PRODUCTION_DOMAIN)
 
 
@@ -82,8 +86,10 @@ def resolve(name: str) -> Target:
         _refuse("no staging target is approved (scripts/loadtest/target.py STAGING is None)")
     api, marker, db = STAGING["api"], STAGING["marker"], STAGING["db"]
     url = urlsplit(api)
-    if not url.hostname or api != f"https://{url.hostname}":
+    if api != f"https://{url.hostname}" or not _HOSTNAME.fullmatch(url.hostname):
         _refuse("the staging API must be pinned as exactly https://<host>")
+    if not _HOSTNAME.fullmatch(db["host"]):
+        _refuse("the staging database must be pinned as one lower-case host name")
     if _is_production(url.hostname) or _is_production(db["host"]):
         _refuse("a production host is pinned as staging")
     if not marker.startswith("loadtest-") or len(marker) < 40:
@@ -96,15 +102,26 @@ def resolve(name: str) -> Target:
     return Target("staging", api, dsn, _need("LOADTEST_STAGING_BFF_SECRET"), marker)
 
 
-async def prove_identity(client: httpx.AsyncClient, dsn: str, marker: str) -> None:
-    """Read-only. The marker must be in the database the harness checks AND in what the API
-    serves, or the API is not the approved one or uses another database."""
+def local_app_dsn(password: str) -> str:
+    """The local stack as bridgeleads_app. Not an f-string: a password with URL delimiters
+    in it would change the host."""
+    return make_dsn(LOCAL_PG_DSN, user="bridgeleads_app", password=password)
+
+
+def prove_database(dsn: str, marker: str) -> None:
+    """Read-only: this is the approved target's database, now."""
     with psycopg2.connect(dsn) as conn:
         conn.set_session(readonly=True)
         with conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM county_connectors WHERE county = %s", (marker,))
             if cur.fetchone()[0] != 1:
                 _refuse("the database does not hold the approved target's marker")
+
+
+async def prove_identity(client: httpx.AsyncClient, dsn: str, marker: str) -> None:
+    """Read-only. The marker must be in the database the harness checks AND in what the API
+    serves, or the API is not the approved one or uses another database."""
+    prove_database(dsn, marker)
     resp = await client.get("/scrapers/connectors")
     rows = resp.json() if resp.status_code == 200 else []
     if [c["county"] for c in rows].count(marker) != 1:

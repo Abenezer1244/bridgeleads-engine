@@ -70,6 +70,8 @@ def main() -> None:
     tgt = target.resolve(data.get("target", "local"))  # runs before the adapter were all local
     if data.get("target_marker") != tgt.marker:
         raise SystemExit("refusing: the run was made against another target")
+    if tgt.marker:
+        target.prove_database(tgt.dsn, tgt.marker)
     created, seeded = data["created_user_ids"], data.get("seeded_user_ids", [])
     start, end = data["started_at"], data["ended_at"]
     # every request of the run has returned by ended_at, so only clock skew between
