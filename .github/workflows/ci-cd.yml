@@ -120,6 +120,9 @@ jobs:
       TEST_DATABASE_URL_SYNC: postgresql+psycopg2://bridgeleads:testpassword@localhost:5432/bridgeleads_test
       DATABASE_URL: postgresql+asyncpg://bridgeleads:testpassword@localhost:5432/bridgeleads_test
       DATABASE_URL_SYNC: postgresql+psycopg2://bridgeleads:testpassword@localhost:5432/bridgeleads_test
+      # The suite FLUSHDBs TEST_REDIS_URL before every test and pins REDIS_URL to it
+      # (tests/_redis_safety.py); the two must name different database numbers.
+      TEST_REDIS_URL: redis://localhost:6379/15
       REDIS_URL: redis://localhost:6379/0
       SECRET_KEY: ci-test-secret-key-minimum-32-characters-long
       R2_ENDPOINT_URL: https://fake.r2.cloudflarestorage.com

@@ -68,7 +68,7 @@ class _Relay:
 def _url(port: int) -> str:
     real = urlparse(settings.REDIS_URL)
     auth = f":{real.password}@" if real.password else ""
-    return f"redis://{auth}127.0.0.1:{port}/0"
+    return f"redis://{auth}127.0.0.1:{port}{real.path}"  # the test database, not /0
 
 
 @pytest.fixture(autouse=True)

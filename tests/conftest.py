@@ -20,6 +20,13 @@ from tests._db_safety import assert_engine_is_test, enforce_test_database
 
 enforce_test_database()
 
+# ─── TEST REDIS SAFETY GUARD (same rule: before ANY src.* / main import) ─────
+# The one Redis this suite may FLUSHDB. Kept as a constant so that no test which
+# repoints settings.REDIS_URL can change what gets flushed.
+from tests._redis_safety import enforce_test_redis
+
+TEST_REDIS_URL = enforce_test_redis()
+
 import uuid
 
 import pytest
@@ -52,6 +59,8 @@ def pytest_configure(config):
     its destructive teardown) runs. enforce_test_database() above already pinned
     the env; this catches any path that rebuilt the engine from another source."""
     assert_engine_is_test(str(_db_session.async_engine.url))
+    if settings.REDIS_URL != TEST_REDIS_URL:
+        raise SystemExit("settings.REDIS_URL is not the validated TEST_REDIS_URL")
 
 
 # ─── Event loop scope ─────────────────────────────────────────────────────────
@@ -123,28 +132,19 @@ async def api_lock_timeout():
 
 @pytest.fixture(autouse=True)
 def _flush_redis():
-    """Clear the test Redis before every test (LOCALHOST ONLY — never a remote DB).
+    """Clear the dedicated test Redis (TEST_REDIS_URL) before every test.
 
     The full suite shares one Redis (rate-limit counters, brute-force lockout
     state). Without flushing, state accumulates across tests in a single CI run —
     the auth-zone rate limiter trips ("Too many requests") and stale lockout keys
     make MFA tests fail. Flushing at setup (before the test body) resets counters.
 
-    SAFETY (Codex P1): FLUSHDB is destructive, so it runs ONLY when REDIS_URL points
-    at localhost (CI's redis service + typical local dev). A shared/staging/prod
-    REDIS_URL (any non-local host) is never flushed — a misconfigured .env can't
-    wipe real rate-limit/lockout/Celery/session state.
+    SAFETY: FLUSHDB is destructive, so it only ever runs on the URL that
+    tests/_redis_safety.py validated, never on settings.REDIS_URL. A failed flush
+    fails the test: running on with stale counters is what this prevents.
     """
-    from urllib.parse import urlparse
-
-    host = (urlparse(settings.REDIS_URL).hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "::1"):
-        try:
-            r = sync_redis.from_url(settings.REDIS_URL)
-            r.flushdb()
-            r.close()
-        except Exception:
-            pass  # Redis optional for pure-unit tests; soft-fail
+    with sync_redis.from_url(TEST_REDIS_URL) as r:
+        r.flushdb()
     yield
 
 
@@ -271,7 +271,7 @@ async def client() -> AsyncClient:
 @pytest.fixture
 def redis_client() -> sync_redis.Redis:
     """Real Redis connection for inspecting/clearing state in tests."""
-    return sync_redis.from_url(settings.REDIS_URL, decode_responses=True)
+    return sync_redis.from_url(TEST_REDIS_URL, decode_responses=True)
 
 
 # ─── User factories ───────────────────────────────────────────────────────────
