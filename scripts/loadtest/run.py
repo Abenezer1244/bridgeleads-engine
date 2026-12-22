@@ -1,8 +1,8 @@
 """Local load harness for BridgeLeads (asyncio + httpx, no extra dependency).
 
-Run ONLY against the local load stack (scripts/loadtest/docker-compose.loadtest.yml).
-The base URL is refused unless it is 127.0.0.1/localhost, so this can never load
-production by accident.
+Runs against the local load stack (scripts/loadtest/docker-compose.loadtest.yml) or the
+one approved staging target. There is no URL argument: scripts/loadtest/target.py decides,
+and refuses staging until a target is pinned there in a reviewed commit.
 
 Every virtual user sends its own client IP through the BFF assertion headers
 (X-BL-BFF-Secret + X-BL-Client-IP), exactly as Vercel-proxied production traffic
@@ -32,13 +32,16 @@ from urllib.parse import urlparse
 
 import httpx
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # shards run with -I
+import target  # noqa: E402
+
 SCENARIOS = ["signup-10", "signup-25", "signup-50", "signup-100", "signup-burst", "mix", "jobs-one-user"]
 TIERS = (100, 150, 250, 300, 500, 1000)  # 150: bracket for one replica; 300 = 100 per process at 3
 TRAFFIC = [f"traffic-{n}" for n in TIERS]
 ISOLATION = ["isolation-100", "isolation-250"]  # tenant isolation under load (isolation.py)
 FAULTS = ["fault-redis", "fault-postgres", "fault-exhaust", "fault-lock"]  # failure recovery (failures.py)
 DASHBOARD_GETS = ["/auth/me", "/jobs", "/scrapers", "/analytics/summary", "/notifications"]
-PG_DSN = os.environ.get("LOADTEST_PG_DSN", "postgresql://bl:bl_loadtest_only@127.0.0.1:55460/bl_loadtest")
+PG_DSN = target.LOCAL_PG_DSN  # the local stack's: docker telemetry, isolation and faults are local only
 # per-run throwaway, never stored; generator shards inherit the parent's through their environment
 PASSWORD = os.environ.get("LOADTEST_SHARD_PASSWORD") or "Lt-" + uuid.uuid4().hex[:20] + "!9"
 
@@ -392,7 +395,7 @@ def _plan_traffic(pool: list[dict], n: int, repeat: int, ramp: float, steady: fl
             "planned_auth_in_window": {k: sum(ramp <= t < end for t in v) for k, v in planned.items()}}
 
 
-async def run_shard(base: str, secret: str, spec: dict, agree_origin) -> dict:
+async def run_shard(tgt: target.Target, spec: dict, agree_origin) -> dict:
     """One generator process's share of a run. `agree_origin()` is awaited once the clients
     exist and returns the perf_counter instant all shards agreed on; every row's t is seconds
     from it. Shard 0 alone sends /health probes; every shard ticks the same 50 ms schedule to
@@ -405,8 +408,9 @@ async def run_shard(base: str, secret: str, spec: dict, agree_origin) -> dict:
     size = len(spec["sessions"]) + 200
     limits = httpx.Limits(max_connections=size, max_keepalive_connections=size, keepalive_expiry=2.0)
     timeout = httpx.Timeout(60, pool=10)
-    async with httpx.AsyncClient(base_url=base, timeout=timeout, limits=limits, trust_env=False) as client, \
-            httpx.AsyncClient(base_url=base, timeout=timeout, trust_env=False) as probe_client:
+    secret = tgt.bff_secret
+    async with tgt.client(timeout=timeout, limits=limits) as client, \
+            tgt.client(timeout=timeout) as probe_client:
 
         async def session(k, u):
             await sleep_until(rec, ramp * k / n)
@@ -458,14 +462,15 @@ async def run_shard(base: str, secret: str, spec: dict, agree_origin) -> dict:
 async def shard_child(spec_path: str) -> None:
     """--shard-child: wait for the parent's start instant on stdin, run, write the result."""
     spec = json.loads(Path(spec_path).read_text())
-    secret = os.environ["LOADTEST_BFF_SECRET"]
+    tgt = target.resolve(spec["target"])  # never a URL from the spec
+    await target.preflight(tgt)
 
     async def agree_origin() -> float:
         print("READY", flush=True)
         start_wall = float((await asyncio.to_thread(sys.stdin.readline)).strip())
         return time.perf_counter() + (start_wall - time.time())
 
-    result = await run_shard(spec["base"], secret, spec, agree_origin)
+    result = await run_shard(tgt, spec, agree_origin)
     Path(spec["out"]).write_text(json.dumps(result))
 
 
@@ -494,7 +499,7 @@ async def _docker_top() -> dict[str, dict]:
     return {p: {"cpu_s": v["cpu_s"], "worker": p in servers} for p, v in procs.items()}
 
 
-async def scenario_traffic(base, secret, pool: list[dict], n: int, repeat: int, ramp: float, steady: float,
+async def scenario_traffic(tgt: target.Target, pool: list[dict], n: int, repeat: int, ramp: float, steady: float,
                            shards: int = 1, telemetry: bool = False) -> dict:
     """n sessions start spread over `ramp` s and loop the dashboard with 2-6 s reading pauses.
     Signups and logins arrive independently (Poisson, each 2% of n per minute). Only requests
@@ -508,8 +513,8 @@ async def scenario_traffic(base, secret, pool: list[dict], n: int, repeat: int, 
     plan = _plan_traffic(pool, n, repeat, ramp, steady)
     end = plan["end"]
     limits = httpx.Limits(max_connections=200, max_keepalive_connections=200, keepalive_expiry=2.0)
-    async with httpx.AsyncClient(base_url=base, timeout=60, limits=limits, trust_env=False) as client:
-        await refresh_pool(client, secret, pool[:n])
+    async with tgt.client(timeout=60, limits=limits) as client:
+        await refresh_pool(client, tgt.bff_secret, pool[:n])
     plan["sessions"] = [[k, u] for k, u in enumerate(pool[:n])]  # with the fresh tokens
     await asyncio.sleep(5)  # let the refresh burst settle before the clock starts
     with tempfile.TemporaryDirectory(prefix="bl-lt-") as tmp:  # holds session tokens: removed after
@@ -517,7 +522,7 @@ async def scenario_traffic(base, secret, pool: list[dict], n: int, repeat: int, 
         env = {**os.environ, "LOADTEST_SHARD_PASSWORD": PASSWORD}
         for g in range(shards):
             spec = {k: v for k, v in plan.items() if k not in ("sessions", "auth")}
-            spec.update(shard=g, base=base, out=str(Path(tmp) / f"out-{g}.json"),
+            spec.update(shard=g, target=tgt.name, out=str(Path(tmp) / f"out-{g}.json"),
                         sessions=[s for s in plan["sessions"] if s[0] % shards == g],
                         auth=[a for a in plan["auth"] if a[2] % shards == g])
             (Path(tmp) / f"spec-{g}.json").write_text(json.dumps(spec))
@@ -644,7 +649,9 @@ def check_artifacts(out: Path) -> None:
 
 async def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default="http://127.0.0.1:8100")
+    ap.add_argument("--target", default="local", choices=["local", "staging"])
+    ap.add_argument("--dry-run", action="store_true",
+                    help="prove the target's identity and print the plan; sends no load, writes nothing")
     ap.add_argument("--scenario", default="all", choices=["all", *SCENARIOS, "traffic", *TRAFFIC, *ISOLATION, *FAULTS])
     ap.add_argument("--repeats", type=int, default=3, help="traffic tiers: runs per tier")
     ap.add_argument("--ramp", type=float, default=10.0, help="traffic tiers: seconds to start all sessions")
@@ -666,44 +673,61 @@ async def main() -> None:
     if args.shard_child:  # a generator shard: the parent holds the locks and did every check
         await shard_child(args.shard_child)
         return
+    if args.dry_run:
+        await dry_run(args)
+        return
     if not args.out:
         ap.error("--out is required")
     out = Path(args.out)
     if args.check_artifacts:
         check_artifacts(out)
         return
-    if urlparse(args.base).hostname not in ("127.0.0.1", "localhost"):
-        raise SystemExit("refusing a non-local base URL: this harness is for the local load stack only")
-    secret = os.environ.get("LOADTEST_BFF_SECRET") or sys.exit("set LOADTEST_BFF_SECRET")
+    tgt = target.resolve(args.target)
+    refuse_local_only(args, tgt)
+    await target.preflight(tgt)
     out.mkdir(parents=True, exist_ok=True)
     import psycopg2
 
-    rerouting = [v for v in ("PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGSERVICE", "PGSERVICEFILE",
-                             "PGSYSCONFDIR") if os.environ.get(v)]
-    if rerouting:  # libpq would let these send the lock and DB sampler somewhere else
-        raise SystemExit(f"refusing: unset {rerouting} (they can reroute the load stack's DB connection)")
-    dsn = urlparse(PG_DSN)
-    # no query string: libpq parameters there (hostaddr, dbname, service) override the authority
-    if (dsn.hostname, dsn.port, dsn.path, dsn.query) != ("127.0.0.1", 55460, "/bl_loadtest", ""):
-        raise SystemExit("refusing: LOADTEST_PG_DSN must be the local load stack's database (127.0.0.1:55460/bl_loadtest)")
     # one harness per load stack: a second one's seeding would load the first's window. The lock
     # lives in the stack's own database (session advisory lock), so any user or shell sees it.
     # fault-postgres stops that database, which drops the advisory lock mid-run: a machine-wide
     # file lock (released by the OS when this process ends) covers the run as well
     host_lock = _host_run_lock()
-    lock_conn = psycopg2.connect(PG_DSN, application_name="bl-loadtest-lock")
+    lock_conn = psycopg2.connect(tgt.dsn, application_name="bl-loadtest-lock")
     try:
         with lock_conn.cursor() as cur:
-            cur.execute("SELECT current_database(), inet_server_port()")  # what libpq really reached
-            if cur.fetchone() != ("bl_loadtest", 5432):
-                raise SystemExit("refusing: LOADTEST_PG_DSN did not reach the load stack's bl_loadtest")
+            if tgt.name == "local":
+                cur.execute("SELECT current_database(), inet_server_port()")  # what libpq really reached
+                if cur.fetchone() != ("bl_loadtest", 5432):
+                    raise SystemExit("refusing: did not reach the load stack's bl_loadtest")
             cur.execute("SELECT pg_try_advisory_lock(hashtext('bl-loadtest-run'))")
             if not cur.fetchone()[0]:
                 raise SystemExit("another load run is using this stack")
-        await run_all(args, out, secret)
+        await run_all(args, out, tgt)
     finally:
         lock_conn.close()  # ends the session, which releases the lock
         host_lock.close()
+
+
+def refuse_local_only(args, tgt: target.Target) -> None:
+    """Isolation and faults stop, start and inspect the local stack's own containers."""
+    if tgt.name != "local" and args.scenario.startswith(("isolation", "fault")):
+        raise SystemExit(f"refusing: {args.scenario} runs on the local stack only")
+
+
+async def dry_run(args) -> None:
+    """Reads only: identity, liveness, readiness and the plan."""
+    tgt = target.resolve(args.target)
+    refuse_local_only(args, tgt)
+    await target.preflight(tgt)
+    async with tgt.client(timeout=30) as client:
+        for path in ("/health", "/ready", "/scrapers/connectors"):
+            resp = await client.get(path)
+            print(f"GET {path} -> {resp.status_code}")
+            resp.raise_for_status()
+    print(f"target={tgt.name} api={tgt.api} identity={'marker proven' if tgt.marker else 'local stack'}")
+    print(f"scenario={args.scenario} repeats={args.repeats} ramp={args.ramp} steady={args.steady} shards={args.shards}")
+    print("DRY RUN OK: no load sent")
 
 
 def _host_run_lock():
@@ -754,9 +778,10 @@ async def api_db_role(telemetry: bool, scenario: str, allow_owner: bool) -> tupl
     return api_role, rls
 
 
-async def run_all(args, out: Path, secret: str) -> None:
+async def run_all(args, out: Path, tgt: target.Target) -> None:
+    secret = tgt.bff_secret
     limits = httpx.Limits(max_connections=1000, max_keepalive_connections=1000)
-    async with httpx.AsyncClient(base_url=args.base, timeout=60, limits=limits, trust_env=False) as client:
+    async with tgt.client(timeout=60, limits=limits) as client:
         (await client.get("/health")).raise_for_status()
         proc = await asyncio.create_subprocess_exec(  # the cap the API really runs with, not what we meant
             "docker", "exec", "bl-loadtest-api-1", "printenv", "API_DB_CONNECTIONS_PER_PROCESS",
@@ -773,13 +798,11 @@ async def run_all(args, out: Path, secret: str) -> None:
         api_cpus, api_mem = (int(quota[0]) / 1e9 or None, int(quota[1]) or None) if len(quota) == 2 else (None, None)
         # telemetry (cap, docker stats, DB) reads the fixed local containers: only trust it when
         # the API under test is that stack's published port
-        target = urlparse(args.base)
         proc = await asyncio.create_subprocess_exec(  # the container we read must be the one serving the URL
             "docker", "port", "bl-loadtest-api-1", "8000",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         published = (await proc.communicate())[0].decode().split()
-        telemetry = (target.hostname in ("127.0.0.1", "localhost") and target.port == 8100
-                     and "127.0.0.1:8100" in published)
+        telemetry = tgt.name == "local" and "127.0.0.1:8100" in published
         if not telemetry:
             api_db_conns = None
         invocation = uuid.uuid4().hex  # one per run.py call: repeats of a tier must share it
@@ -801,7 +824,7 @@ async def run_all(args, out: Path, secret: str) -> None:
             for t in tiers:
                 for k in range(1, args.repeats + 1):
                     runners[f"{t}:{k}"] = lambda n=int(t.split("-")[1]), k=k: scenario_traffic(
-                        args.base, secret, pool, n, k, args.ramp, args.steady, args.shards, telemetry)
+                        tgt, pool, n, k, args.ramp, args.steady, args.shards, telemetry)
         elif args.scenario.startswith("fault"):
             import failures
 
@@ -811,7 +834,7 @@ async def run_all(args, out: Path, secret: str) -> None:
             run_id, fpool = await failures.seed(client, secret, args.accounts, sys.modules[__name__])
             names = [(args.scenario, args.scenario)]
             runners[args.scenario] = lambda: failures.scenario(
-                args.base, secret, args.scenario, fpool, run_id, sys.modules[__name__], PG_DSN, app_dsn,
+                tgt.api, secret, args.scenario, fpool, run_id, sys.modules[__name__], PG_DSN, app_dsn,
                 args.ramp, args.fault_s, args.recovery)
         elif args.scenario.startswith("isolation"):
             import isolation
@@ -830,7 +853,7 @@ async def run_all(args, out: Path, secret: str) -> None:
             names = [(args.scenario, args.scenario)]
 
             async def run_isolation():
-                res = await isolation.scenario(args.base, secret, pool, n, args.ramp, args.steady,
+                res = await isolation.scenario(tgt.api, secret, pool, n, args.ramp, args.steady,
                                                args.cycle, sys.modules[__name__], PG_DSN)
                 res["isolation"].update(preflight=preflight, api_role=api_role,
                                         rls_enforce=rls_enforce, control=args.control)
@@ -854,6 +877,7 @@ async def run_all(args, out: Path, secret: str) -> None:
             await sampler
             result["samples"] = samples
             result["scenario"] = label
+            result["target"], result["target_marker"] = tgt.name, tgt.marker
             result.setdefault("started_at", started)
             result["ended_at"] = datetime.now(UTC).isoformat()
             result["summary"] = summarize(result)

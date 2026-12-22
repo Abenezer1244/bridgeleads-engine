@@ -1,7 +1,26 @@
 # Local load tests
 
-A repeatable, local-only load harness. It never touches production: the harness refuses a
-non-local base URL and the DB checker refuses any database but the load stack's.
+A repeatable load harness for the local stack, and for one approved staging target. It never
+touches production: there is no URL argument, and `target.py` alone decides where it may go.
+
+## Staging (`--target staging`): not approved yet, so it refuses
+`target.py` holds `STAGING = None`. To approve a target, in one reviewed commit:
+1. Create staging with its OWN database, Redis, BFF secret and Stripe TEST keys; no worker or
+   beat; mail, skip trace, captcha, Regrid and ops alerts off, as in the local compose file.
+2. In that database only, insert the marker (it never appears in a scenario: no record types):
+   `INSERT INTO county_connectors (id, county, state, record_types, scraper_class, scraper_mode,
+   render_mode, base_url, health_status, active) VALUES (gen_random_uuid(), 'loadtest-<uuid>',
+   'ZZ', '[]', 'none', 'manual', 'static', 'https://loadtest.invalid', 'healthy', true);`
+3. Pin the API host, the marker and the database host/user in `STAGING` (no secrets).
+4. Set `LOADTEST_STAGING_BFF_SECRET`, `LOADTEST_STAGING_PG_PASSWORD` and `LOADTEST_STAGING_PG_CA`
+   (the database's CA file) in the shell only.
+5. `python scripts/loadtest/run.py --target staging --dry-run`: reads only. It must print
+   `identity=marker proven`. Every real run, and every generator shard, repeats that proof first.
+
+Step 1 cannot be checked from here: the marker proves WHICH deployment answers, not that its
+mail and paid integrations are off. Isolation, fault scenarios and container telemetry stay
+local; `compare.py` therefore calls a staging tier INVALID until the API's CPU, connection and
+process figures are supplied from the host.
 
 ## What it can and cannot tell you
 It runs one API container capped at 1 CPU (one Railway replica: a single uvicorn process)
