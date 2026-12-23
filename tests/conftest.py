@@ -180,7 +180,7 @@ def _no_king_extract_download(monkeypatch):
 # ─── Snohomish Assessor Roll: off unless a test opts in ──────────────────────
 
 @pytest.fixture(autouse=True)
-def _no_snohomish_roll_download(monkeypatch):
+def _no_snohomish_roll_download(monkeypatch, tmp_path_factory):
     """Snohomish mailing now consults a 33 MB county export before answering.
 
     Same contract as the King extract above: no test may reach the network for it,
@@ -199,6 +199,9 @@ def _no_snohomish_roll_download(monkeypatch):
     monkeypatch.setattr(snohomish_assessor_roll, "_ensure_index", lambda: None)
     # The owner index downloads the same export on its own schedule: same contract.
     monkeypatch.setattr(snohomish_owner_roll, "_ensure_index", lambda: None)
+    # Its retry reads the published index without _ensure_index: hide this machine's copy.
+    monkeypatch.setattr(snohomish_assessor_roll, "_CACHE_DIR",
+                        tmp_path_factory.getbasetemp() / "no-snohomish-roll")
     yield
 
 

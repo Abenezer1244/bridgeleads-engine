@@ -28,6 +28,7 @@ from src.api.quota_window import (
 )
 from src.api.run_breakdown import completion_message
 from src.config.constants import (
+    API_TRIGGER,
     RUN_SCRAPE_SOFT_TIME_LIMIT_S,
     RUN_SCRAPE_TIME_LIMIT_S,
     SCRAPE_QUEUE_DEFAULT,
@@ -2807,6 +2808,14 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # ── IN-APP NOTIFICATION (best-effort; gated by CAS already confirmed above) ──
         emit_job_completed(job, config, job_id, display_count)
 
+        # An API run only scrapes (API_TRIGGER): no email, no webhook below, and the
+        # skip-trace enqueue above refused it on its own.
+        _api_run = job.trigger == API_TRIGGER
+        if _api_run:
+            _publish_log(r, job_id, "info",
+                         "Started through the API: leads are not emailed, sent to a "
+                         "webhook or dialer, or looked up.", db=db)
+
         # ── EMAIL DELIVERY ─────────────────────────────────────────────────────
         # Build the tokenized 48h download link here (it needs the worker's
         # exporter + API_BASE_URL), then enqueue the send on Celery so a transient
@@ -2814,7 +2823,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # first failure (Fix 3). Building the URL can still raise in prod when
         # API_BASE_URL is unset — that's a delivery-config failure, kept non-fatal
         # for the (already-done) scrape job and surfaced to ops.
-        if object_key:
+        if object_key and not _api_run:
             try:
                 # Destinations and generation as they stand NOW, in one read; the
                 # export-time config is not consulted (Codex).
@@ -2856,7 +2865,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         from src.config.constants import BUSINESS_FEATURES_PLANS
         # Same single fresh read as the email, and it alone decides (Codex).
         webhook_url, webhook_secret, _wh_cg, _wh_plan = None, None, 0, "starter"
-        if object_key:
+        if object_key and not _api_run:
             try:
                 _deliver_now, _wh_cg, _wh_plan = delivery_snapshot(db, config.id)
                 db.commit()  # end the read before publishing (expire_on_commit=False)

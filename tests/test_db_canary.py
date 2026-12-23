@@ -136,8 +136,8 @@ def test_no_alert_when_the_streak_cannot_be_counted(database_down, monkeypatch):
 def test_a_slow_answer_counts_as_bad(monkeypatch):
     """A database that answers, but slower than the threshold, is degraded: that
     is the six hours before the 2026-10-01 cliff. The threshold is lowered so the
-    real test database is 'slow'."""
-    monkeypatch.setattr(db_canary, "_SLOW_SECONDS", 0.0)
+    real test database is 'slow': below zero, since a coarse clock can measure 0.0 s."""
+    monkeypatch.setattr(db_canary, "_SLOW_SECONDS", -1.0)
     since = datetime.now(UTC)
 
     for _ in range(db_canary._ALERT_AFTER):

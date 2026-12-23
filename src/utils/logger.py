@@ -38,6 +38,9 @@ _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"(?i)\btoken\s*[:=]\s*\"?[A-Za-z0-9._\-]+"), "token=[REDACTED]"),
     (re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}"), "[REDACTED_JWT]"),
     (re.compile(r"(?i)\bsk[_-][A-Za-z0-9_\-]{16,}"), "[REDACTED_KEY]"),  # sk-..., sk_live_..., sk_test_...
+    # Public API keys (src/api/public_keys.py): anywhere in a message, even glued to
+    # a word (no word boundary), and truncated tokens too, since the prefix alone is matched.
+    (re.compile(r"blk_live_[A-Za-z0-9_\-]+"), "[REDACTED_API_KEY]"),
     (re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*).+"), r"\1[REDACTED]"),  # Cookie / Set-Cookie header value
     (re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s:@]+@"), r"\1[REDACTED]@"),  # basic-auth creds in URL
     # PII (M2): mask the local-part of any email so logs can't be used to

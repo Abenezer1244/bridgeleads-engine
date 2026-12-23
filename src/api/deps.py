@@ -31,12 +31,17 @@ async def get_rls_db(
     runtime role no longer bypasses RLS). The explicit set_config below covers
     the current transaction immediately.
     """
+    await bind_rls(db, current_user.id)
+    return db
+
+
+async def bind_rls(db: AsyncSession, user_id) -> None:
+    """Bind the tenant for RLS on this session: now, and on every later transaction."""
     # sync_session.info is the durable per-session store the after_begin
     # listener reads; AsyncSession proxies to it.
-    db.sync_session.info["rls_user_id"] = str(current_user.id)
+    db.sync_session.info["rls_user_id"] = str(user_id)
     # Use set_config() with parameterized binding to prevent SQL injection
     await db.execute(
         text("SELECT set_config('app.current_user_id', :uid, true)"),
-        {"uid": str(current_user.id)},
+        {"uid": str(user_id)},
     )
-    return db

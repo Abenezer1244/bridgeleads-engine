@@ -1,0 +1,529 @@
+"""Customer webhooks: turn recorded events into deliveries and send them (Public API P4b).
+
+``dispatch_webhooks`` (beat, every 15 s) fans events out to the owner's endpoints, returns
+expired leases, and leases due deliveries; ``send_webhook`` makes one attempt. Both do
+nothing while PUBLIC_API_ENABLED is off: that pauses sending, it does not discard events.
+
+At least once, with a bounded number of attempts. A lease is a token: the dispatcher sets
+one, the sender swaps it for its own before the POST, and only that second token can store
+the outcome. So a message delivered twice sends once, and a sender that outlived its lease
+changes nothing. A sender that dies after its POST is retried, so a receiver can see the
+same ``webhook-id`` again and must drop repeats.
+
+Locks: fan-out takes owner, endpoints, events; retention takes owner, events; settling takes
+endpoint, delivery; the dispatcher takes deliveries with SKIP LOCKED. No lock is held across HTTP, so a request
+already on its way still arrives after its endpoint or account is removed.
+
+Never logged or stored: the URL, a secret, the receiver's headers or body. Host and a short
+code only.
+"""
+from __future__ import annotations
+
+import random
+import socket
+import ssl
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+import requests
+from billiard.exceptions import SoftTimeLimitExceeded
+from sqlalchemy import Text, and_, exists, func, not_, or_, select, text, type_coerce, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import load_only
+
+from src.api.public_keys import plan_allows_api
+from src.config import settings
+from src.db.models import User, WebhookDelivery, WebhookEndpoint, WebhookEvent, WebhookRequest
+from src.db.session import system_sync_session
+from src.utils import webhooks as wh
+from src.utils.crypto import decrypt_field
+from src.utils.logger import setup_logger
+from src.utils.pinned_http import (
+    DeadlineGuard,
+    NoRedirectSession,
+    is_blocked_destination,
+    log_host,
+    pinned_session,
+)
+from src.workers import app
+
+_logger = setup_logger("worker.webhooks")
+
+EVENT_SHARE = 100  # events per owner and turn
+TICK_EVENTS = 2000  # events per dispatcher run
+OWNER_BATCH = 200
+FAN_OUT_S = 5  # leasing must still run well inside the 15 s tick
+PURGE_S = 600
+# shortcut: fixed caps sized for one 2-process `webhooks` worker; raise MAX_IN_FLIGHT with
+# that worker's concurrency.
+MAX_IN_FLIGHT = 4
+MAX_IN_FLIGHT_PER_OWNER = 2
+LEASE = timedelta(minutes=5)  # far above the sender's 45 s hard limit
+HTTP_DEADLINE_S = 10
+BACKOFF_S = (30, 120, 600, 3600, 21600, 43200, 86400)  # waits after attempts 1 to 7
+MAX_ATTEMPTS = len(BACKOFF_S) + 1
+TEST_EVENT = "webhook.test"  # one attempt, and no say in the endpoint's health
+DISABLE_AFTER = timedelta(days=3)  # of nothing but failures; checked when one fails
+RETENTION = timedelta(days=30)
+_ADMISSION_LOCK = 7_140_198  # pg advisory key: one dispatcher leases at a time
+
+
+def _owner_ok(user: User | None) -> bool:
+    return (user is not None and user.is_active and user.deletion_state is None
+            and plan_allows_api(user))
+
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+
+def _owner(owner_id: str):
+    """The owner, with only what eligibility reads: an unreadable name or e-mail must not
+    stop anyone's webhooks. Any other column raises instead of loading quietly."""
+    return (select(User).where(User.id == owner_id).execution_options(populate_existing=True)
+            .options(load_only(
+                User.is_active, User.deletion_state, User.plan, User.pending_plan,
+                User.quota_period_end, User.subscription_status, User.entitlement_grace_ends_at,
+                User.entitlement_ends_at, raiseload=True)))
+
+
+def _lock_owner(db, owner_id: str) -> User | None:
+    """FOR KEY SHARE, before any webhook row, as account deletion does; None while that
+    (or anything else holding the account) runs: its turn comes at the next tick."""
+    return db.execute(_owner(owner_id).with_for_update(read=True, key_share=True, skip_locked=True)
+                      ).scalar_one_or_none()
+
+
+def _take_turns(db, owners: list, step, *, share: int, budget: int, seconds: float) -> int:
+    """``step(db, owner, limit)`` for each owner in turn, at most ``share`` rows a turn, until
+    nobody has a full share left or the row or time budget is spent. A large backlog waits
+    for everyone's first turn, and one owner's failure is its own. Returns the rows done."""
+    deadline = time.monotonic() + seconds
+    total = 0
+    while owners:
+        more = []
+        for owner_id in owners:
+            limit = min(share, budget - total)
+            if limit <= 0 or time.monotonic() >= deadline:
+                return total  # the rest next time, oldest first
+            try:
+                db.execute(text("SET LOCAL lock_timeout = '2s'"))
+                done = step(db, owner_id, limit)
+                db.commit()
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception as exc:  # noqa: BLE001 - reported; the others still get theirs
+                db.rollback()
+                _logger.error("webhooks: %s failed for account %s: %s", step.__name__,
+                              str(owner_id)[:8], type(exc).__name__)
+                continue
+            total += done
+            if done == limit:
+                more.append(owner_id)
+        owners = more
+    return total
+
+
+# Owners with events to fan out, longest-waiting first. Each step jumps the index (198) to
+# the next owner's oldest event: one probe per owner, never a scan of the backlog.
+_WAITING_OWNERS = text("""
+    WITH RECURSIVE owners AS (
+        (SELECT user_id, created_at FROM webhook_events WHERE fanned_out_at IS NULL
+          ORDER BY user_id, created_at LIMIT 1)
+        UNION ALL
+        SELECT n.user_id, n.created_at FROM owners o
+         CROSS JOIN LATERAL (SELECT e.user_id, e.created_at FROM webhook_events e
+                              WHERE e.fanned_out_at IS NULL AND e.user_id > o.user_id
+                              ORDER BY e.user_id, e.created_at LIMIT 1) n
+    )
+    SELECT user_id FROM owners ORDER BY created_at, user_id LIMIT :owners
+""")
+
+
+def _fan_out(db) -> int:
+    """Deliveries for the events not yet fanned out, one short transaction per turn.
+
+    Every event is stamped, wanted or not: a later upgrade or subscription never sends
+    what happened before it."""
+    owners = db.execute(_WAITING_OWNERS, {"owners": OWNER_BATCH}).scalars().all()
+    db.rollback()
+    return _take_turns(db, owners, _fan_out_owner, share=EVENT_SHARE, budget=TICK_EVENTS, seconds=FAN_OUT_S)
+
+
+def _fan_out_owner(db, owner_id: str, limit: int) -> int:
+    user = _lock_owner(db, owner_id)
+    if user is None:
+        return 0
+    # Events before endpoints: an endpoint added in between must not miss an event that is
+    # then stamped without it. What happens after this read waits for the next tick.
+    waiting = db.execute(
+        select(WebhookEvent.id)
+        .where(WebhookEvent.user_id == owner_id, WebhookEvent.fanned_out_at.is_(None))
+        .order_by(WebhookEvent.created_at).limit(limit)
+    ).scalars().all()
+    endpoints = db.execute(
+        select(WebhookEndpoint.id, WebhookEndpoint.event_types, WebhookEndpoint.created_at)
+        .where(WebhookEndpoint.user_id == owner_id, WebhookEndpoint.enabled)
+        .order_by(WebhookEndpoint.id).with_for_update(read=True)
+    ).all() if _owner_ok(user) else []
+    events = db.execute(
+        select(WebhookEvent.id, WebhookEvent.type, WebhookEvent.created_at)
+        .where(WebhookEvent.id.in_(waiting), WebhookEvent.fanned_out_at.is_(None))
+        .with_for_update(skip_locked=True)
+    ).all()
+    rows = [{"id": str(uuid.uuid4()), "user_id": owner_id, "event_id": ev.id, "endpoint_id": ep.id}
+            for ev in events for ep in endpoints
+            if ev.type in ep.event_types and ep.created_at <= ev.created_at]
+    if rows:
+        db.execute(pg_insert(WebhookDelivery).values(rows).on_conflict_do_nothing())
+    if events:
+        db.execute(update(WebhookEvent).where(WebhookEvent.id.in_([e.id for e in events]))
+                   .values(fanned_out_at=func.now()).execution_options(synchronize_session=False))
+    return len(events)
+
+
+# One owner's oldest due rows come from its own index range (198), however long its
+# backlog. Everyone's first row goes before anyone's second, in random order, so accounts
+# with a permanent backlog cannot shut the others out.
+_PICK = text("""
+    WITH busy AS (
+        SELECT user_id, count(*) AS n FROM webhook_deliveries WHERE status = 'sending' GROUP BY user_id
+    ), candidates AS (
+        SELECT d.id, coalesce(b.n, 0) + d.nth AS slot
+          FROM (SELECT DISTINCT user_id FROM webhook_endpoints) o
+          LEFT JOIN busy b USING (user_id)
+         CROSS JOIN LATERAL (
+            SELECT q.id, row_number() OVER (ORDER BY q.next_attempt_at, q.id) AS nth
+              FROM (SELECT p.id, p.next_attempt_at FROM webhook_deliveries p
+                     WHERE p.user_id = o.user_id AND p.status = 'pending' AND p.next_attempt_at <= now()
+                     ORDER BY p.next_attempt_at, p.id LIMIT :per_owner) q) d)
+    SELECT id FROM candidates WHERE slot <= :per_owner ORDER BY slot, random()
+     LIMIT greatest(0, :total - (SELECT coalesce(sum(n), 0) FROM busy))
+""")
+
+
+def _lease(db) -> list[tuple[str, str]]:
+    """Return expired leases, then lease due deliveries up to the caps."""
+    if not db.execute(select(func.pg_try_advisory_xact_lock(_ADMISSION_LOCK))).scalar():
+        db.rollback()
+        return []  # another dispatcher is doing it
+    expired = db.execute(
+        select(WebhookDelivery.id)
+        .where(WebhookDelivery.status == "sending", WebhookDelivery.claimed_at < func.now() - LEASE)
+        .with_for_update(skip_locked=True)
+    ).scalars().all()
+    a_test = exists().where(WebhookEvent.id == WebhookDelivery.event_id, WebhookEvent.type == TEST_EVENT)
+    spent = or_(WebhookDelivery.attempts >= MAX_ATTEMPTS, and_(WebhookDelivery.attempts > 0, a_test))
+    for status, tried_all in (("exhausted", spent), ("pending", not_(spent))):
+        # next_attempt_at stays: it is how long the delivery has really been due.
+        db.execute(update(WebhookDelivery).where(WebhookDelivery.id.in_(expired), tried_all)
+                   .values(status=status, claimed_at=None, claim_token=None, last_error="interrupted")
+                   .execution_options(synchronize_session=False))
+    if expired:
+        _logger.warning("webhooks: %d expired lease(s) returned", len(expired))
+    picked = db.execute(_PICK, {"per_owner": MAX_IN_FLIGHT_PER_OWNER, "total": MAX_IN_FLIGHT}).scalars().all()
+    locked = db.execute(select(WebhookDelivery.id).where(
+        WebhookDelivery.id.in_(picked), WebhookDelivery.status == "pending")
+        .with_for_update(skip_locked=True)).scalars().all()
+    leased = [(str(i), str(uuid.uuid4())) for i in locked]
+    for delivery_id, token in leased:
+        db.execute(update(WebhookDelivery).where(WebhookDelivery.id == delivery_id)
+                   .values(status="sending", claim_token=token, claimed_at=func.now())
+                   .execution_options(synchronize_session=False))
+    db.commit()
+    return leased
+
+
+def _lease_and_queue(db) -> int:
+    leased = _lease(db)
+    for i, (delivery_id, token) in enumerate(leased):
+        try:
+            send_webhook.apply_async((delivery_id, token), retry=False,
+                                     expires=int(LEASE.total_seconds()))
+        except SoftTimeLimitExceeded:
+            raise  # the leases expire and are returned
+        except Exception as exc:  # noqa: BLE001 - broker down: hand back what was not queued
+            _logger.error("webhooks: could not queue a delivery: %s", type(exc).__name__)
+            for other_id, other_token in leased[i:]:
+                db.execute(update(WebhookDelivery).where(
+                    WebhookDelivery.id == other_id, WebhookDelivery.status == "sending",
+                    WebhookDelivery.claim_token == other_token)
+                    .values(status="pending", claimed_at=None, claim_token=None)
+                    .execution_options(synchronize_session=False))
+            db.commit()
+            return i
+    return len(leased)
+
+
+@app.task(name="src.workers.webhooks.dispatch_webhooks", ignore_result=True)
+def dispatch_webhooks() -> None:
+    if not settings.PUBLIC_API_ENABLED:
+        return
+    with system_sync_session() as db:
+        try:
+            _fan_out(db)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception as exc:  # noqa: BLE001 - must not stop what is already due
+            db.rollback()
+            _logger.error("webhooks: fan-out failed: %s", type(exc).__name__)
+        _lease_and_queue(db)
+
+
+# ── one attempt ──────────────────────────────────────────────────────────────
+
+@dataclass(repr=False)  # holds the URL and signing secrets
+class _Attempt:
+    delivery_id: str
+    token: str
+    number: int
+    endpoint_id: str
+    url_ciphertext: str
+    url: str | None = None
+    secrets: tuple[str, ...] = ()
+    message_id: str = ""
+    body: bytes = b""
+    test: bool = False
+
+
+def _refusal(event: WebhookEvent, endpoint, user: User | None) -> str | None:
+    if not _owner_ok(user):
+        return "account_not_eligible"
+    if not endpoint.enabled:
+        return "endpoint_disabled"
+    # A test event is addressed to one endpoint, never subscribed to.
+    if event.type != TEST_EVENT and event.type not in endpoint.event_types:
+        return "not_subscribed"
+    return None
+
+
+def _begin(db, delivery_id: str, token: str) -> _Attempt | None:
+    """Swap the dispatcher's token for our own and count the attempt; None: nothing to send.
+
+    The swap is what makes a redelivered message harmless: its token matches nothing."""
+    mine = str(uuid.uuid4())
+    row = db.execute(
+        update(WebhookDelivery).where(
+            WebhookDelivery.id == delivery_id, WebhookDelivery.status == "sending",
+            WebhookDelivery.claim_token == token, WebhookDelivery.attempts < MAX_ATTEMPTS,
+            WebhookDelivery.claimed_at >= func.now() - LEASE)  # expired: recovery's, not ours
+        .values(claim_token=mine, claimed_at=func.now(), attempts=WebhookDelivery.attempts + 1)
+        .returning(WebhookDelivery.attempts, WebhookDelivery.endpoint_id, WebhookDelivery.event_id,
+                   WebhookDelivery.user_id)
+        .execution_options(synchronize_session=False)
+    ).one_or_none()
+    if row is None:
+        db.rollback()
+        return None
+    # Ciphertext, in one read: the URL sent to and the URL compared at the end are the same.
+    endpoint = db.execute(select(
+        WebhookEndpoint.enabled, WebhookEndpoint.event_types, WebhookEndpoint.prev_secret_expires_at,
+        *(type_coerce(getattr(WebhookEndpoint, c), Text).label(c) for c in ("url", "secret", "prev_secret")),
+    ).where(WebhookEndpoint.id == row.endpoint_id)).one()
+    event = db.get(WebhookEvent, row.event_id)
+    user = db.execute(_owner(row.user_id)).scalar_one_or_none()
+    attempt = _Attempt(delivery_id, mine, row.attempts, str(row.endpoint_id), endpoint.url)
+    refusal = _refusal(event, endpoint, user)
+    if refusal:
+        db.execute(update(WebhookDelivery).where(WebhookDelivery.id == delivery_id).values(
+            status="cancelled", claimed_at=None, claim_token=None, last_error=refusal,
+            attempts=WebhookDelivery.attempts - 1).execution_options(synchronize_session=False))
+        db.commit()
+        return None
+    keys = [endpoint.secret]
+    if endpoint.prev_secret and endpoint.prev_secret_expires_at > datetime.now(UTC):
+        keys.append(endpoint.prev_secret)
+    try:
+        attempt.url, attempt.secrets = decrypt_field(endpoint.url), tuple(map(decrypt_field, keys))
+    except Exception as exc:  # noqa: BLE001 - a counted failure, not a crash loop
+        attempt.url = None
+        _logger.error("webhook %s: endpoint unreadable: %s", delivery_id[:8], type(exc).__name__)
+    attempt.test = event.type == TEST_EVENT
+    attempt.message_id = wh.event_public_id(event.id)
+    attempt.body = wh.event_body(event.type, event.created_at, event.data)
+    db.commit()
+    return attempt
+
+
+def _failure_code(exc: BaseException) -> str:
+    """A short code for a request that got no usable answer. Never the exception's text."""
+    if is_blocked_destination(exc):
+        return "blocked_address"
+    seen: set[int] = set()
+    stack: list[object] = [exc]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, BaseException) or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, socket.gaierror):
+            return "dns"
+        if isinstance(cur, (ssl.SSLError, requests.exceptions.SSLError)):
+            return "tls"
+        if isinstance(cur, (TimeoutError, requests.Timeout)):
+            return "timeout"
+        stack.extend((cur.__cause__, cur.__context__, getattr(cur, "reason", None), *cur.args))
+    if isinstance(exc, requests.RequestException):
+        return "connection"
+    return "invalid_url" if isinstance(exc, ValueError) else "error"
+
+
+def _post(attempt: _Attempt) -> tuple[int | None, str | None]:
+    """(status, error code). The answer's body is never read."""
+    deadline = time.monotonic() + HTTP_DEADLINE_S
+    if attempt.url is None:
+        return None, "endpoint_unreadable"
+    timestamp = str(int(time.time()))
+    try:
+        signature = wh.sign(list(attempt.secrets), attempt.message_id, timestamp, attempt.body)
+    except ValueError:
+        _logger.error("webhook %s: malformed signing secret", attempt.delivery_id[:8])
+        return None, "endpoint_unreadable"
+    try:
+        with DeadlineGuard(deadline) as guard:
+            guard.within(wh.check_url, attempt.url)  # policy and DNS, inside the deadline
+            with pinned_session(session_cls=NoRedirectSession) as session, session.post(
+                attempt.url, data=attempt.body, stream=True, allow_redirects=False,
+                timeout=HTTP_DEADLINE_S,
+                headers={"Content-Type": "application/json", "User-Agent": "BridgeLeads-Webhooks/1.0",
+                         "webhook-id": attempt.message_id, "webhook-timestamp": timestamp,
+                         "webhook-signature": signature},
+            ) as response:
+                return response.status_code, None
+    except SoftTimeLimitExceeded:
+        raise  # the lease expires and the delivery is retried
+    except Exception as exc:  # noqa: BLE001 - whatever a receiver can cause is a failed attempt
+        code = _failure_code(exc)
+        # The guard ends a stuck request by closing its socket, which reads as a lost connection.
+        return None, "timeout" if code == "connection" and time.monotonic() >= deadline else code
+
+
+def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str | None:
+    """Store the outcome, if the lease is still ours. Endpoint first, then delivery."""
+    endpoint = db.execute(
+        select(WebhookEndpoint.enabled, WebhookEndpoint.failing_since,
+               type_coerce(WebhookEndpoint.url, Text).label("url"))
+        .where(WebhookEndpoint.id == attempt.endpoint_id).with_for_update(key_share=True)
+    ).one_or_none()
+    if endpoint is None:  # deleted while the request was out, its deliveries with it
+        db.rollback()
+        return None
+    now = datetime.now(UTC)
+    ok = status is not None and 200 <= status < 300
+    gone = status == 410
+    # An answer from the old address says nothing about a new one, and nothing here ever
+    # turns a disabled endpoint back on. Neither does a test's answer: passing tests must not
+    # keep an endpoint alive that fails every real event.
+    current = not attempt.test and endpoint.enabled and endpoint.url == attempt.url_ciphertext
+    since = endpoint.failing_since or now
+    disable = None
+    if current and not ok:
+        disable = "gone" if gone else "failing" if now - since >= DISABLE_AFTER else None
+    values: dict = {"claimed_at": None, "claim_token": None, "last_status_code": status,
+                    "last_error": None if ok else code or ("redirect" if 300 <= status < 400 else "http_status")}
+    if ok:
+        values |= {"status": "delivered", "delivered_at": now}
+    elif gone or attempt.test or attempt.number >= MAX_ATTEMPTS:
+        values |= {"status": "exhausted"}
+    elif disable:
+        values |= {"status": "cancelled"}  # with the rest of what it owes (199's trigger)
+    else:
+        wait = BACKOFF_S[attempt.number - 1] * random.uniform(0.8, 1.2)  # noqa: S311 - jitter
+        values |= {"status": "pending", "next_attempt_at": now + timedelta(seconds=wait)}
+    stored = db.execute(
+        update(WebhookDelivery).where(
+            WebhookDelivery.id == attempt.delivery_id, WebhookDelivery.status == "sending",
+            WebhookDelivery.claim_token == attempt.token)
+        .values(**values).execution_options(synchronize_session=False)
+    ).rowcount
+    if not stored:
+        db.rollback()
+        _logger.warning("webhook %s: outcome not stored; the delivery moved on", attempt.delivery_id[:8])
+        return None
+    if disable:
+        _logger.warning("webhook endpoint %s disabled: %s", attempt.endpoint_id[:8], disable)
+    failing_since = None if ok else since
+    if current and (disable or failing_since != endpoint.failing_since):
+        off = {"enabled": False, "disabled_reason": disable} if disable else {}
+        db.execute(update(WebhookEndpoint).where(WebhookEndpoint.id == attempt.endpoint_id)
+                   .values(failing_since=failing_since, **off).execution_options(synchronize_session=False))
+    db.commit()
+    return values["status"]
+
+
+@app.task(name="src.workers.webhooks.send_webhook", ignore_result=True,
+          soft_time_limit=30, time_limit=45)
+def send_webhook(delivery_id: str, token: str) -> None:
+    """One attempt. Retries are the database's (next_attempt_at), never Celery's."""
+    if not settings.PUBLIC_API_ENABLED:
+        return
+    with system_sync_session() as db:
+        attempt = _begin(db, delivery_id, token)
+        if attempt is not None:
+            status, code = _post(attempt)
+            outcome = _settle(db, attempt, status, code)
+            _logger.info("webhook %s attempt %d to %s: %s %s", delivery_id[:8], attempt.number,
+                         log_host(attempt.url), status or code, outcome or "not stored")
+        _lease_and_queue(db)  # fill the freed slot now, not at the next tick
+
+
+# ── retention and monitoring ─────────────────────────────────────────────────
+
+def _expired(owner_id: str | None = None):
+    """Events past retention with nothing left to deliver."""
+    active = exists().where(WebhookDelivery.event_id == WebhookEvent.id,
+                            WebhookDelivery.status.in_(("pending", "sending")))
+    return [WebhookEvent.created_at < func.now() - RETENTION, WebhookEvent.fanned_out_at.is_not(None),
+            ~active, *([WebhookEvent.user_id == owner_id] if owner_id else [])]
+
+
+def _purge_owner(db, owner_id: str, batch: int) -> int:
+    """One batch. The account first: deleting an event locks its deliveries, which account
+    deletion reaches from the other side."""
+    if _lock_owner(db, owner_id) is None:
+        return 0
+    ids = db.execute(select(WebhookEvent.id).where(*_expired(owner_id))
+                     .order_by(WebhookEvent.created_at).limit(batch).with_for_update(skip_locked=True)
+                     ).scalars().all()
+    if ids:
+        db.execute(WebhookEvent.__table__.delete().where(WebhookEvent.id.in_(ids)))
+    return len(ids)
+
+
+def _purge_owner_requests(db, owner_id: str, _batch: int) -> int:
+    """The account's expired Idempotency-Key records. All of them: they are few."""
+    if _lock_owner(db, owner_id) is None:
+        return 0
+    db.execute(WebhookRequest.__table__.delete().where(
+        WebhookRequest.user_id == owner_id, WebhookRequest.created_at < func.now() - RETENTION))
+    return 0  # nothing left for a second turn
+
+
+@app.task(name="src.workers.webhooks.purge_webhook_history", ignore_result=True)
+def purge_webhook_history(batch: int = 1000, budget: int = 500_000) -> int:
+    """Delete events over 30 days old and their deliveries, never one still being delivered."""
+    with system_sync_session() as db:
+        owners = db.execute(
+            select(WebhookEvent.user_id).where(*_expired()).group_by(WebhookEvent.user_id)
+            .order_by(func.min(WebhookEvent.created_at), WebhookEvent.user_id)).scalars().all()
+        db.rollback()
+        deleted = _take_turns(db, owners, _purge_owner, share=batch, budget=budget, seconds=PURGE_S)
+        owners = db.execute(select(WebhookRequest.user_id).distinct().where(
+            WebhookRequest.created_at < func.now() - RETENTION)).scalars().all()
+        db.rollback()
+        _take_turns(db, owners, _purge_owner_requests, share=1, budget=1, seconds=60)
+    _logger.info("webhooks: %d event(s) past retention deleted", deleted)
+    return deleted
+
+
+def backlog_ages() -> dict[str, float]:
+    """Seconds the oldest event has waited for fan-out, and the oldest delivery since due."""
+    with system_sync_session() as db:
+        row = db.execute(text("""
+            SELECT extract(epoch FROM now() - (SELECT min(created_at) FROM webhook_events
+                                                WHERE fanned_out_at IS NULL)) AS event,
+                   extract(epoch FROM now() - least(
+                       (SELECT min(next_attempt_at) FROM webhook_deliveries WHERE status = 'pending'),
+                       (SELECT min(next_attempt_at) FROM webhook_deliveries WHERE status = 'sending'))) AS delivery
+        """)).one()
+    return {k: float(v or 0) for k, v in row._mapping.items()}

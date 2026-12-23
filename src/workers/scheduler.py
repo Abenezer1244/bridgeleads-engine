@@ -88,6 +88,17 @@ app.conf.beat_schedule = {
         "task": "src.workers.scheduler.dispatch_scheduled_batches",
         "schedule": 60.0,  # every 1 minute
     },
+    "dispatch-webhooks": {
+        # Public API: fan recorded events out and lease due deliveries. No-op while
+        # PUBLIC_API_ENABLED is off. expires: a late tick only repeats the next one.
+        "task": "src.workers.webhooks.dispatch_webhooks",
+        "schedule": 15.0,
+        "options": {"expires": 15},
+    },
+    "purge-webhook-history": {
+        "task": "src.workers.webhooks.purge_webhook_history",
+        "schedule": crontab(hour=9, minute=55),  # 09:55 UTC daily
+    },
     "watchdog-stuck-jobs": {
         "task": "src.workers.scheduler.watchdog_stuck_jobs",
         "schedule": 300.0,  # every 5 minutes

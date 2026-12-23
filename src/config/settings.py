@@ -105,6 +105,20 @@ class Settings(BaseSettings):
     #   python -c "import secrets; print(secrets.token_urlsafe(32))"
     PRIVACY_HMAC_KEYS: str = ""
     PRIVACY_HMAC_CURRENT_VERSION: str = "v1"
+    # Public API keys (src/api/public_keys.py). Server-side pepper for the HMAC each
+    # key is stored as, so a leaked api_keys table cannot be checked offline.
+    # VERSIONED like PRIVACY_HMAC_KEYS: "v1:<secret>[,v2:<secret>...]"; new keys use
+    # the current version, every listed version still verifies (rotate by adding v2,
+    # switching the current version, and dropping v1 once v1 keys are revoked).
+    # Blank = derived from SECRET_KEY, allowed only in development/test without
+    # PII_ENCRYPTION_STRICT; anywhere else key minting and key checks fail closed.
+    # Generate: python -c "import secrets; print(secrets.token_urlsafe(32))"
+    API_KEY_PEPPERS: str = Field(default="", repr=False)
+    API_KEY_PEPPER_CURRENT_VERSION: str = "v1"
+    # The public API (/api/v1). Off: every /api/v1 path answers 404 before any auth or
+    # SQL. On: the boot refuses to start without a valid API key pepper keyring. Owner
+    # decision: stays off until counsel clears API lead access (tasks/todo.md).
+    PUBLIC_API_ENABLED: bool = False
     # The operator half of the privacy-suppression activation guard (Phase 6 design,
     # section 8; src/privacy/activation.py). A rule can be activated only when this
     # AND the enforcement version the code implements both reach the required

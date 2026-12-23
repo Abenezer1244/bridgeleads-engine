@@ -391,6 +391,73 @@ DROP POLICY IF EXISTS mfa_challenge_claims_system_delete ON public.mfa_challenge
 CREATE POLICY mfa_challenge_claims_system_delete ON public.mfa_challenge_claims
     FOR DELETE TO bridgeleads_system USING (true);
 
+-- ── api_keys (192): public API keys. The app reads and writes only its own
+--    tenant's keys (pre-tenant lookup is api_key_for_auth, SECURITY DEFINER);
+--    the system role reads and revokes (its grant is UPDATE (revoked_at) only).
+--    Same policies as migration 192, which creates them only when the roles
+--    already exist: this installs them when the roles come later.
+DROP POLICY IF EXISTS api_keys_app_select ON public.api_keys;
+CREATE POLICY api_keys_app_select ON public.api_keys
+    FOR SELECT TO bridgeleads_app
+    USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS api_keys_app_insert ON public.api_keys;
+CREATE POLICY api_keys_app_insert ON public.api_keys
+    FOR INSERT TO bridgeleads_app
+    WITH CHECK (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS api_keys_app_update ON public.api_keys;
+CREATE POLICY api_keys_app_update ON public.api_keys
+    FOR UPDATE TO bridgeleads_app
+    USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid)
+    WITH CHECK (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS api_keys_system_select ON public.api_keys;
+CREATE POLICY api_keys_system_select ON public.api_keys
+    FOR SELECT TO bridgeleads_system USING (true);
+DROP POLICY IF EXISTS api_keys_system_update ON public.api_keys;
+CREATE POLICY api_keys_system_update ON public.api_keys
+    FOR UPDATE TO bridgeleads_system USING (true) WITH CHECK (true);
+-- end api_keys (192)
+
+-- ── webhook_* (196): the worker reads all tenants; its grants limit what it may write.
+DROP POLICY IF EXISTS webhook_endpoints_system ON public.webhook_endpoints;
+CREATE POLICY webhook_endpoints_system ON public.webhook_endpoints
+    FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS webhook_events_system ON public.webhook_events;
+CREATE POLICY webhook_events_system ON public.webhook_events
+    FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS webhook_deliveries_system ON public.webhook_deliveries;
+CREATE POLICY webhook_deliveries_system ON public.webhook_deliveries
+    FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
+-- The app: its own endpoints (199).
+DROP POLICY IF EXISTS webhook_endpoints_app_select ON public.webhook_endpoints;
+CREATE POLICY webhook_endpoints_app_select ON public.webhook_endpoints
+    FOR SELECT TO bridgeleads_app USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS webhook_endpoints_app_insert ON public.webhook_endpoints;
+CREATE POLICY webhook_endpoints_app_insert ON public.webhook_endpoints
+    FOR INSERT TO bridgeleads_app WITH CHECK (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS webhook_endpoints_app_update ON public.webhook_endpoints;
+CREATE POLICY webhook_endpoints_app_update ON public.webhook_endpoints
+    FOR UPDATE TO bridgeleads_app USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid) WITH CHECK (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS webhook_endpoints_app_delete ON public.webhook_endpoints;
+CREATE POLICY webhook_endpoints_app_delete ON public.webhook_endpoints
+    FOR DELETE TO bridgeleads_app USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+-- The app: its own history and retry records (200).
+DROP POLICY IF EXISTS webhook_events_app_select ON public.webhook_events;
+CREATE POLICY webhook_events_app_select ON public.webhook_events
+    FOR SELECT TO bridgeleads_app USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS webhook_deliveries_app_select ON public.webhook_deliveries;
+CREATE POLICY webhook_deliveries_app_select ON public.webhook_deliveries
+    FOR SELECT TO bridgeleads_app USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS webhook_requests_app_select ON public.webhook_requests;
+CREATE POLICY webhook_requests_app_select ON public.webhook_requests
+    FOR SELECT TO bridgeleads_app USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS webhook_requests_app_insert ON public.webhook_requests;
+CREATE POLICY webhook_requests_app_insert ON public.webhook_requests
+    FOR INSERT TO bridgeleads_app WITH CHECK (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+DROP POLICY IF EXISTS webhook_requests_system ON public.webhook_requests;
+CREATE POLICY webhook_requests_system ON public.webhook_requests
+    FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
+-- end webhook_* (196)
+
 -- ── contact_lookup_* (101): the "look up contacts" action ledger ───────────
 --    Tenant tables the app reads and creates but never transitions. Explicit
 --    per-verb policies, never FOR ALL: the app's UPDATE right exists only on the

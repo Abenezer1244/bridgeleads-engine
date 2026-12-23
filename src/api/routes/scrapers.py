@@ -60,15 +60,25 @@ router = APIRouter(prefix="/scrapers", tags=["scrapers"])
 _TOD_TOGGLE_RECORD_TYPE = "probate"
 
 
+class ScraperCreateRefusal(HTTPException):
+    """A create-time refusal: the dashboard's own status and sentence, plus a stable
+    ``code``. The public API maps the code to fixed text and never forwards the
+    sentence, which quotes the request (county, record types, doc types)."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+        self.code = code
+
+
 def _validate_tod_toggle(record_type: str, include_living_owner_tod: bool | None) -> None:
     """422 if include_living_owner_tod is explicitly set on a non-probate config.
 
     Mirrors _validate_doc_types: the flag only governs probate output, so an explicit
     value on any other record type is a client error, not a silent no-op."""
     if include_living_owner_tod is not None and record_type != _TOD_TOGGLE_RECORD_TYPE:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="include_living_owner_tod is only valid for the probate record type",
+        raise ScraperCreateRefusal(
+            "invalid_tod_toggle",
+            "include_living_owner_tod is only valid for the probate record type",
         )
 
 
@@ -228,18 +238,17 @@ async def _validate_connector_supports(
     )
     connectors = result.scalars().all()
     if not connectors:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"No active connector found for {county}, {state}",
+        raise ScraperCreateRefusal(
+            "connector_unavailable", f"No active connector found for {county}, {state}"
         )
     supported_types = []
     for c in connectors:
         supported_types.extend(c.record_types)
     if record_type not in supported_types:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Record type '{record_type}' not supported for {county}, {state}. "
-                   f"Supported: {list(set(supported_types))}",
+        raise ScraperCreateRefusal(
+            "record_type_unsupported",
+            f"Record type '{record_type}' not supported for {county}, {state}. "
+            f"Supported: {list(set(supported_types))}",
         )
 
 
@@ -254,18 +263,18 @@ def _validate_doc_types(
     """
     from src.scrapers.doc_types import validate_selection
     if record_type != "pre_foreclosure":
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="doc_types is only valid for the pre_foreclosure record type",
+        raise ScraperCreateRefusal(
+            "invalid_doc_types", "doc_types is only valid for the pre_foreclosure record type"
         )
     ok, err = validate_selection(county, state, doc_types)
     if not ok:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=err)
+        raise ScraperCreateRefusal("invalid_doc_types", err)
 
 
 def _enforce_plan_feature_gates(
     current_user,
     *,
+    plan: str | None = None,
     has_webhook: bool = False,
     has_dialer: bool = False,
     skip_tracing: bool = False,
@@ -289,7 +298,8 @@ def _enforce_plan_feature_gates(
     other thing that arrives unstructured is a failed payment. These refusals are
     plan limits and have to offer "Upgrade plan".
     """
-    plan = normalize_plan(current_user.plan)
+    # ``plan`` overrides the stored plan (the public API passes the plan in force).
+    plan = normalize_plan(plan if plan is not None else current_user.plan)
     problems: list[Violation] = []
 
     # Phase 5: the dialer push is a second outbound destination that POSTs lead
@@ -329,6 +339,11 @@ async def _build_scraper_config(
     current_user,
     body: ScraperConfigCreate,
     request: Request,
+    *,
+    plan: str | None = None,
+    require_enforcement: bool = False,
+    idempotency_key: str | None = None,
+    request_fingerprint: str | None = None,
 ) -> ScraperConfig:
     """Validate the payload (connector/record-type, entitlements, doc-types, plan
     gates) via the shared helpers and persist a ScraperConfig, then return it
@@ -340,6 +355,13 @@ async def _build_scraper_config(
     ``frequency == "manual"`` (see scheduler_helpers/dispatch.py), so a manual config
     is visible but never fires on the beat. "active" = visible/usable; "frequency" =
     recurrence — the two are independent.
+
+    The keyword options are the public API's (POST /api/v1/scrapers): ``plan`` is the
+    plan in force at the request, ``require_enforcement`` refuses entitlement
+    violations even in audit mode, and the idempotency pair is stored on the row
+    (migration 194), so a concurrent twin with the same key fails its insert on
+    uq_scraper_configs_user_idempotency_key; the caller replays it. The dashboard
+    passes none of them.
     """
     await _validate_connector_supports(db, body.county, body.state, body.record_type)
 
@@ -352,6 +374,8 @@ async def _build_scraper_config(
         counties={body.county},
         record_types={body.record_type},
         context="create_scraper",
+        plan=plan,
+        require_enforcement=require_enforcement,
     )
 
     # None = legacy/full output (no validation needed).
@@ -367,6 +391,7 @@ async def _build_scraper_config(
 
     _enforce_plan_feature_gates(
         current_user,
+        plan=plan,
         # A native dialer connector (dialer_type, e.g. phoneburner) pushes lead PII
         # even without a dialer_webhook_url, so it is gated like the webhooks (Codex)
         # — otherwise a non-Business user could save a config the worker then refuses
@@ -414,6 +439,8 @@ async def _build_scraper_config(
         doc_types=body.doc_types,  # Phase 2b: None = legacy/full output
         include_living_owner_tod=eff_include_living_owner_tod,  # Phase 3
         active=True,  # visible/usable; recurrence is governed by schedule.frequency
+        idempotency_key=idempotency_key,
+        request_fingerprint=request_fingerprint,
     )
     db.add(config)
     await db.flush()

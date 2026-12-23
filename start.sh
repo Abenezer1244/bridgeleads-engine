@@ -24,7 +24,12 @@ CONCURRENCY="${WORKER_CONCURRENCY:-2}"
 # always list it.
 # "scrape" = scrape jobs only
 # "enrichment" = enrichment jobs only
+# "webhooks" = customer webhook sends only. Never in the default list: a customer's slow
+# server would hold the slots that beat tasks and scrapes need. Give it its own service.
 QUEUES="${WORKER_QUEUES:-celery,scrape-priority,scrape,enrichment}"
+# Children are replaced after this many tasks (Chromium leaks). A webhooks-only worker
+# starts no browser and can use a few hundred.
+MAX_TASKS="${WORKER_MAX_TASKS_PER_CHILD:-3}"
 
 # ─── Schema gate (all services) ──────────────────────────────────────────────
 # Every service must agree not to run against a stale schema. The API has always
@@ -88,7 +93,7 @@ if [ "$ROLE" = "worker" ]; then
     --concurrency="$CONCURRENCY" \
     --queues="$QUEUES" \
     --hostname="worker-${RAILWAY_REPLICA_ID:-0}@%h" \
-    --max-tasks-per-child=3
+    --max-tasks-per-child="$MAX_TASKS"
 elif [ "$ROLE" = "beat" ]; then
   wait_for_schema beat
   echo "Starting Celery beat scheduler..."

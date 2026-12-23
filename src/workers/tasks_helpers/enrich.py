@@ -3110,6 +3110,7 @@ def _enqueue_skip_trace_rows(
     from sqlalchemy import select as sa_select
     from sqlalchemy import text as sa_text
 
+    from src.config.constants import API_TRIGGER
     from src.db.models import Result
     from src.scrapers.enrichment.skip_trace import (
         build_pending_row_payload,
@@ -3117,6 +3118,10 @@ def _enqueue_skip_trace_rows(
     )
     from src.utils.address_intel import street_is_placeholder
 
+    if getattr(job, "trigger", None) == API_TRIGGER:
+        # An API run never buys lookups automatically, whatever its scraper says
+        # (run completion, late delivery, degradation repair all come through here).
+        return "config_off"
     if not settings.SKIP_TRACE_ENABLED:
         return "disabled"
     if not settings.TRACERFY_API_TOKEN:

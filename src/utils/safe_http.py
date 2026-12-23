@@ -23,6 +23,7 @@ import requests
 from src.api.middleware.security import _normalize_hostname, validate_scraping_target
 from src.utils.pinned_http import (
     DeadlineGuard,
+    NoRedirectSession,
     is_blocked_destination,
     pinned_session,
     run_within,
@@ -34,16 +35,7 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 # approved, resolved in the same step, so a DNS answer that changes between
 # validate_scraping_target and the connect (rebinding) cannot reach an internal
 # host. No proxies, ambient or explicit: a proxy would resolve for us.
-class _NoRedirectSession(requests.Session):
-    """Never prepares a redirect. Every request here passes allow_redirects=False and
-    handles a 3xx itself; requests still prepared ``Response.next`` for one, which
-    reads the redirect's body whole, outside the byte cap."""
-
-    def resolve_redirects(self, *_args, **_kwargs):
-        return iter(())
-
-
-_SESSION = pinned_session(session_cls=_NoRedirectSession)
+_SESSION = pinned_session(session_cls=NoRedirectSession)
 
 
 def _get(url: str, session: requests.Session | None = None, **kwargs) -> requests.Response:
@@ -191,7 +183,7 @@ def _get_by_deadline(url: str, deadline: float, max_bytes: int, kwargs: dict) ->
     through unchanged."""
     if time.monotonic() >= deadline:
         raise _past_deadline()
-    session = pinned_session(session_cls=_NoRedirectSession)
+    session = pinned_session(session_cls=NoRedirectSession)
     try:
         with DeadlineGuard(deadline):
             try:

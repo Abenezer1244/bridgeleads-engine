@@ -652,25 +652,27 @@ def _canonical_uuid(value: str) -> str:
 
 
 async def _keyed_replay(
-    db: AsyncSession, user_id: str, body: JobCreate
-) -> JobResponse | None:
-    """The job this user already created with ``body.idempotency_key``, as the
-    response a replay returns; None when there is none.
+    db: AsyncSession, user_id: str, config_id: str, trigger: str, key: str
+) -> tuple[Job, ScraperConfig | None] | None:
+    """The job this user already created with idempotency ``key`` and its scraper, as
+    a replay answers it; None when there is none.
 
     Owner-scoped on every read (RLS is the belt). The original job comes back
     whatever happened since: finished, failed or cancelled, and even after the
     plan, quota or connector changed or the scraper was deactivated, because the
     request it answers was already accepted. A different request under the same
     key (another scraper or trigger) is a client bug: 422, never a silent replay.
+    Keys are one namespace per account: the dashboard (manual/test) and the public
+    API (api) never replay each other's runs.
     """
     job = (await db.execute(
-        select(Job).where(Job.user_id == user_id, Job.idempotency_key == body.idempotency_key)
+        select(Job).where(Job.user_id == user_id, Job.idempotency_key == key)
     )).scalar_one_or_none()
     if job is None:
         return None
     if (
-        _canonical_uuid(str(job.scraper_config_id)) != _canonical_uuid(body.scraper_config_id)
-        or job.trigger != body.trigger
+        _canonical_uuid(str(job.scraper_config_id)) != _canonical_uuid(config_id)
+        or job.trigger != trigger
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -685,7 +687,101 @@ async def _keyed_replay(
             ScraperConfig.user_id == user_id,  # active or not: the job exists either way
         )
     )).scalar_one_or_none()
-    return _job_response(job, config)
+    return job, config
+
+
+async def start_run(
+    db: AsyncSession,
+    current_user,
+    config_id: str,
+    trigger: str,
+    request: Request,
+    idempotency_key: str | None = None,
+    require=None,
+) -> tuple[Job, ScraperConfig | None, bool]:
+    """Start a run of one of the user's active scrapers: (job, its scraper, replayed).
+
+    The one run-start path of POST /jobs (dashboard) and POST /api/v1/scrapers/{id}/runs.
+    ``require(config)`` is the caller's own refusal for a scraper it may not run (the API
+    raises for one with side effects); it runs after the replay, so a request already
+    accepted always gets its run back. Raises the dashboard's HTTPExceptions; the API maps
+    them. After a refusal or race the session was rolled back: callers read ``user_id``
+    and the returned objects, never ORM objects they held before (they are expired).
+    """
+    user_id = str(current_user.id)
+    key = idempotency_key
+
+    async def replay() -> tuple[Job, ScraperConfig | None, bool] | None:
+        found = await _keyed_replay(db, user_id, config_id, trigger, key)
+        if found is None:
+            return None
+        audit_log(request, "job_create_replayed", user_id, f"job_id={found[0].id}")
+        return found[0], found[1], True
+
+    # Auth ran SQL, so a transaction is open. End it before every wait on Redis;
+    # the after_begin listener re-binds RLS on the next one.
+    await db.commit()
+    # Every request, replays included, spends the per-user request budget; only
+    # a create spends `jobs` below.
+    await rate_limit(request, zone="job_requests", identifier=user_id)
+
+    # Idempotent replay (migration 181) BEFORE the create limit and every gate: a
+    # client retrying a create whose response was lost gets the job it already
+    # has, even at the create limit or after its run finished.
+    if key:
+        if (found := await replay()) is not None:
+            return found
+        await db.commit()
+    try:
+        await rate_limit(request, zone="jobs", identifier=user_id)
+    except HTTPException as exc:
+        # The same request's twin may have committed while this one waited: a 429
+        # must not hide the job this key already has.
+        if key and exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            if (found := await replay()) is not None:
+                return found
+        raise
+
+    # Verify scraper config belongs to user AND is active (a manual "Run now"
+    # only targets a real, non-soft-deleted scraper).
+    config_result = await db.execute(
+        select(ScraperConfig).where(
+            ScraperConfig.id == config_id,
+            ScraperConfig.user_id == user_id,
+            ScraperConfig.active,
+        )
+    )
+    config = config_result.scalar_one_or_none()
+    if config is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scraper not found")
+    if require is not None:
+        require(config)
+
+    try:
+        job = await enqueue_scrape_job(
+            db, current_user, config, trigger, request, idempotency_key=key
+        )
+    except IdempotencyRaceError:
+        # A concurrent create with this key won the insert: replay it.
+        found = await replay()
+        if found is None:
+            raise RuntimeError("idempotency key index fired but no keyed job is visible") from None
+        return found
+    except HTTPException as exc:
+        # The run-in-flight refusal can be this same request's concurrent twin
+        # having committed between the replay read above and the run gate: with a
+        # key, check again and replay it rather than refuse it.
+        if (
+            key
+            and exc.status_code == status.HTTP_409_CONFLICT
+            and isinstance(exc.detail, dict)
+            and exc.detail.get("code") == "run_in_flight"
+        ):
+            await db.rollback()
+            if (found := await replay()) is not None:
+                return found
+        raise
+    return job, config, False
 
 
 @router.post(
@@ -718,77 +814,8 @@ async def create_job(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_rls_db),
 ) -> JobResponse:
-    user_id = str(current_user.id)
-    key = body.idempotency_key
-
-    # Auth ran SQL, so a transaction is open. End it before every wait on Redis;
-    # the after_begin listener re-binds RLS on the next one.
-    await db.commit()
-    # Every request, replays included, spends the per-user request budget; only
-    # a create spends `jobs` below.
-    await rate_limit(request, zone="job_requests", identifier=user_id)
-
-    # Idempotent replay (migration 181) BEFORE the create limit and every gate: a
-    # client retrying a create whose response was lost gets the job it already
-    # has, even at the create limit or after its run finished.
-    if key:
-        replay = await _keyed_replay(db, user_id, body)
-        if replay is not None:
-            audit_log(request, "job_create_replayed", user_id, f"job_id={replay.id}")
-            return replay
-        await db.commit()
-    try:
-        await rate_limit(request, zone="jobs", identifier=user_id)
-    except HTTPException as exc:
-        # The same request's twin may have committed while this one waited: a 429
-        # must not hide the job this key already has.
-        if key and exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
-            replay = await _keyed_replay(db, user_id, body)
-            if replay is not None:
-                audit_log(request, "job_create_replayed", user_id, f"job_id={replay.id}")
-                return replay
-        raise
-
-    # Verify scraper config belongs to user AND is active (a manual "Run now"
-    # only targets a real, non-soft-deleted scraper).
-    config_result = await db.execute(
-        select(ScraperConfig).where(
-            ScraperConfig.id == body.scraper_config_id,
-            ScraperConfig.user_id == user_id,
-            ScraperConfig.active,
-        )
-    )
-    config = config_result.scalar_one_or_none()
-    if config is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scraper not found")
-
-    try:
-        job = await enqueue_scrape_job(
-            db, current_user, config, body.trigger, request, idempotency_key=key
-        )
-    except IdempotencyRaceError:
-        # A concurrent create with this key won the insert: replay it.
-        replay = await _keyed_replay(db, user_id, body)
-        if replay is None:
-            raise RuntimeError("idempotency key index fired but no keyed job is visible") from None
-        audit_log(request, "job_create_replayed", user_id, f"job_id={replay.id}")
-        return replay
-    except HTTPException as exc:
-        # The run-in-flight refusal can be this same request's concurrent twin
-        # having committed between the replay read above and the run gate: with a
-        # key, check again and replay it rather than refuse it.
-        if (
-            key
-            and exc.status_code == status.HTTP_409_CONFLICT
-            and isinstance(exc.detail, dict)
-            and exc.detail.get("code") == "run_in_flight"
-        ):
-            await db.rollback()
-            replay = await _keyed_replay(db, user_id, body)
-            if replay is not None:
-                audit_log(request, "job_create_replayed", user_id, f"job_id={replay.id}")
-                return replay
-        raise
+    job, config, _replayed = await start_run(
+        db, current_user, body.scraper_config_id, body.trigger, request, body.idempotency_key)
     return _job_response(job, config)
 
 
