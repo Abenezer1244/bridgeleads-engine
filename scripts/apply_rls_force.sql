@@ -26,6 +26,11 @@ DECLARE
     grc regprocedure := to_regprocedure('public.grant_referral_credit(uuid)');
     af  regprocedure := to_regprocedure('public.activation_funnel(integer)');
     af2 regprocedure := to_regprocedure('public.activation_funnel_v2(integer)');
+    akfa regprocedure := to_regprocedure('public.api_key_for_auth(text)');
+    pwe regprocedure := to_regprocedure('public.publish_webhook_event()');
+    cwd regprocedure := to_regprocedure('public.cancel_webhook_deliveries()');
+    cwt regprocedure := to_regprocedure('public.create_webhook_test(uuid)');
+    rwd regprocedure := to_regprocedure('public.retry_webhook_delivery(uuid, uuid)');
     owners_bypass boolean;
     t text;
     tbls text[] := ARRAY[
@@ -54,7 +59,11 @@ DECLARE
         -- Profile & account (111): own avatar / sessions / email change
         'user_avatars', 'user_sessions', 'pending_email_changes',
         -- NTS recorder staging (158): OCR'd notices awaiting review, system-only
-        'nts_recorder_documents'
+        'nts_recorder_documents',
+        -- Public API keys (192): own keys only; pre-tenant lookup is api_key_for_auth
+        'api_keys',
+        -- Customer webhooks (196): the app manages its own endpoints (199)
+        'webhook_endpoints', 'webhook_events', 'webhook_deliveries', 'webhook_requests'
     ];
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bridgeleads_app')
@@ -67,14 +76,29 @@ BEGIN
             'apply migration 029 first';
     END IF;
 
+    -- A missing helper would drop out of the IN list below and pass silently.
+    IF akfa IS NULL THEN
+        RAISE EXCEPTION 'apply_rls_force: api_key_for_auth missing — apply migration 192 first';
+    END IF;
+    IF pwe IS NULL THEN
+        RAISE EXCEPTION 'apply_rls_force: publish_webhook_event missing — apply migration 197 first';
+    END IF;
+    IF cwd IS NULL THEN
+        RAISE EXCEPTION 'apply_rls_force: cancel_webhook_deliveries missing — apply migration 199 first';
+    END IF;
+    IF cwt IS NULL OR rwd IS NULL THEN
+        RAISE EXCEPTION 'apply_rls_force: create_webhook_test / retry_webhook_delivery missing — apply migration 201 first';
+    END IF;
+
     SELECT bool_and(r.rolbypassrls) INTO owners_bypass
     FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner
-    WHERE p.oid IN (grc, af, af2);
+    WHERE p.oid IN (grc, af, af2, akfa, pwe, cwd, cwt, rwd);
 
     IF owners_bypass IS NOT TRUE THEN
         RAISE EXCEPTION 'apply_rls_force: a SECURITY DEFINER function owner lacks '
             'BYPASSRLS — FORCE would break grant_referral_credit / activation_funnel '
-            '(and _v2). '
+            '(and _v2) / api_key_for_auth (192) / publish_webhook_event (197) / '
+            'cancel_webhook_deliveries (199) / create_webhook_test, retry_webhook_delivery (201). '
             'Make the function owner a BYPASSRLS role before forcing RLS.';
     END IF;
 
@@ -113,6 +137,7 @@ $guard$;
 --     'notifications','pending_registrations','stripe_webhook_events',
 --     'contact_lookup_actions','contact_lookup_action_results',
 --     'contact_lookup_action_events','user_avatars','user_sessions',
---     'pending_email_changes','nts_recorder_documents']
+--     'pending_email_changes','nts_recorder_documents','api_keys','webhook_endpoints',
+--     'webhook_events','webhook_deliveries','webhook_requests']
 --   LOOP EXECUTE format('ALTER TABLE IF EXISTS public.%I NO FORCE ROW LEVEL SECURITY', t);
 --   END LOOP; END $$;

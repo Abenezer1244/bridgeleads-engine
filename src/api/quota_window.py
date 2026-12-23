@@ -222,6 +222,16 @@ def should_roll(user, now: datetime | None = None) -> bool:
     return True
 
 
+def effective_plan(user, now: datetime | None = None) -> str:
+    """The plan in force at ``now``, normalized: a pending downgrade counts once its
+    window has ended, even before the lazy rollover writes it (as usage_view reports)."""
+    from src.config.constants import normalize_plan
+
+    pending = getattr(user, "pending_plan", None)
+    plan = pending if pending is not None and should_roll(user, now) else user.plan
+    return normalize_plan(plan)
+
+
 def effective_window(user, now: datetime | None = None) -> tuple[datetime, datetime]:
     """The window this user is effectively in RIGHT NOW, without writing.
 

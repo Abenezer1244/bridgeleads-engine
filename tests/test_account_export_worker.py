@@ -109,6 +109,10 @@ def _account(made, *, party: str = "=HYPERLINK(\"http://evil\")") -> dict:
             "(gen_random_uuid(), :job, :user, 'Dup Person', '2 Main St', 'P-2', true), "
             "(gen_random_uuid(), :running, :user, 'Running Person', '3 Main St', 'P-3', false)"),
             a | {"p": party})
+        c.execute(text(
+            "INSERT INTO webhook_endpoints (id, user_id, url, event_types, secret) VALUES "
+            "(gen_random_uuid(), :user, :w, '[\"run.failed\"]', :s)"),
+            a | {"w": encrypt_field(f"https://hooks.x.test/{_SECRETS[0]}"), "s": encrypt_field(_SECRETS[1])})
         c.execute(text("INSERT INTO account_exports (id, user_id) VALUES (:export, :user)"), a)
     return a
 
@@ -163,7 +167,7 @@ def test_the_zip_holds_every_downloadable_lead_and_no_secret(made) -> None:
     lead_file = f"leads/{a['job']}.csv"
     assert set(zf.namelist()) == {"README.txt", "profile.json", "scrapers.json",
                                   "batches.json", "runs.json", "legal_acceptances.json",
-                                  lead_file}
+                                  "webhooks.json", lead_file}
     everything = b"".join(zf.read(n) for n in zf.namelist()).decode()
     for secret in _SECRETS:
         assert secret not in everything
@@ -176,6 +180,9 @@ def test_the_zip_holds_every_downloadable_lead_and_no_secret(made) -> None:
     assert [s["name"] for s in scrapers] == ["My Pierce"]
     assert scrapers[0]["deliver"]["webhook_secret_set"] is True
     assert json.loads(zf.read("batches.json"))[0]["deliver"] == {"emails": ["me@x.test"]}
+    [hook] = json.loads(zf.read("webhooks.json"))  # one: the other account's is not here
+    assert (hook["url_origin"], hook["event_types"], hook["enabled"]) == (
+        "https://hooks.x.test", ["run.failed"], True)
     runs = {r["id"]: r for r in json.loads(zf.read("runs.json"))["runs"]}
     assert runs[a["job"]]["lead_file"] == lead_file
     assert runs[a["running"]]["lead_file"] is None  # not finished: no file to download

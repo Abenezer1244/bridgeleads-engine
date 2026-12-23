@@ -344,6 +344,8 @@ def test_migration_181_runs_down_and_up_again_and_reruns_cleanly():
         finally:
             mig._add_column(conn)
             mig._build_index(conn)
+            # Migration 195's column grant went with the column.
+            conn.execute(text("GRANT UPDATE (idempotency_key) ON public.jobs TO bridgeleads_purge"))
 
 
 def test_migration_181_rebuilds_a_same_named_index_of_another_shape():

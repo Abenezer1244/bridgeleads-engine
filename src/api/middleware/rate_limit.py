@@ -60,6 +60,9 @@ _ZONES: dict[str, tuple[int, int]] = {
     # Job cancel and the scraper write routes (create, edit, csv-layout, delete).
     # Own zone so a burst of edits cannot starve the user's reads in `general`.
     "writes": (30, 60),
+    # Webhook test sends and manual retries, per account: the dashboard and every API key
+    # spend from the same bucket. Refuses (503) while Redis is down, like api_key_write.
+    "webhook_sends": (5, 60),
     # POST /jobs/{id}/contact-lookups/quote (contact lookup 1b-1c). Each call walks up
     # to 20,000 of a tab's leads and writes one Redis key. Its own bucket, so quoting
     # never spends the customer's CSV download budget (`export`) and downloads never
@@ -105,10 +108,25 @@ _ZONES: dict[str, tuple[int, int]] = {
     # GET /jobs/{id}/logs, per user: how often live log streams may be started (the
     # lease store separately caps how many stay open at once, 5).
     "sse_start": (15, 60),
+    # The public API (/api/v1, src/api/v1/auth.py). Per client IP before the key lookup
+    # (bounds lookup floods), then per key. Reads fail open like `general`; writes refuse
+    # (503) while Redis is down (_HARD_FAIL_ZONES): a per-process count would multiply
+    # the limit by the number of API processes. Every key request also spends `account`.
+    "api_preauth_ip": (600, 60),
+    "api_key_read": (120, 60),
+    "api_key_write": (10, 60),
 }
 for _zone, (_limit, _window) in _ZONES.items():
     if _limit <= 0 or _window <= 0:
         raise RuntimeError(f"rate limit zone {_zone!r} needs a positive limit and window")
+
+
+
+def zone_limit(zone: str) -> tuple[int, int]:
+    """(max_requests, window_seconds) of a configured zone; KeyError for an unknown one
+    (rate_limit() itself would silently fall back to `general`)."""
+    return _ZONES[zone]
+
 
 _redis_client: aioredis.Redis | None = None
 
@@ -320,15 +338,17 @@ def client_ip(request: Request) -> str:
 # open unlimited CSV rebuilds or scraper churn either; nor unlimited tab scans
 # (`lookup_quote`).
 _FALLBACK_ZONES = frozenset(
-    {"auth", "webhook", "stripe", "export", "writes", "lookup_quote", "avatar", "job_requests"}
+    {"auth", "webhook", "stripe", "export", "writes", "lookup_quote", "avatar", "job_requests",
+     "api_preauth_ip"}
 )
 # Zones that refuse outright while Redis is down: their limit is global (one shared send
 # budget), which a per-process fallback cannot enforce (Codex review of Phase 6 P8).
 _HARD_FAIL_ZONES = frozenset(
-    {"privacy_ip", "privacy_net", "privacy_address", "privacy_domain", "privacy_budget",
+    {"privacy_ip", "privacy_net", "privacy_address", "privacy_domain", "privacy_budget", "webhook_sends",
      # Live log streams start only on a confirmed admission (Codex R1 review 2): a terminal
      # replay takes no stream lease, so nothing else bounds it during an outage.
-     "sse_start"}
+     "sse_start",
+     "api_key_write"}
 )
 # Per-account ceilings (R1a): while Redis cannot answer, each process enforces its share, so
 # reads still proceed (the recorded Q1/AO4 decisions: a stalled limiter must not turn reads
@@ -463,9 +483,12 @@ async def rate_limit(
         # /auth/login started returning Internal Server Error to users.
         # The log + audit trail here is enough for ops to notice and
         # investigate without taking real users offline.
+        policy = ("refusing (503)" if zone in _HARD_FAIL_ZONES
+                  else "local fallback" if zone in _FALLBACK_ZONES | _SHARED_FALLBACK_ZONES
+                  else "fail-open")
         _logger.warning(
-            "rate_limit fail-open: Redis error while checking zone=%s key=%s: %s",
-            zone, redis_key, exc,
+            "rate_limit %s: Redis error while checking zone=%s key=%s: %s",
+            policy, zone, redis_key, exc,
         )
         if zone in _HARD_FAIL_ZONES:
             raise HTTPException(

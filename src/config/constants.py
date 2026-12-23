@@ -30,6 +30,20 @@ class JobStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+# jobs.trigger of a run started through the public API (/api/v1). Such a run only
+# scrapes: no worker path may email, webhook or dialer-push its leads or buy contact
+# lookups for them automatically, whatever its scraper's settings say then or later
+# (run completion, late delivery, the dialer sweep, skip-trace enqueue and backfill).
+# The owner can still act on the leads from the dashboard.
+API_TRIGGER = "api"
+
+# What a webhook endpoint can subscribe to. Recorded by publish_webhook_event()
+# (migration 197); migration 196's CHECKs hold the same list plus "webhook.test".
+WEBHOOK_EVENT_TYPES = (
+    "run.completed", "run.failed", "run.cancelled", "batch.completed", "batch.failed",
+)
+
+
 class NotificationType(str, Enum):
     """In-app notification kinds (Phase 2b). Mirrors the notification_prefs
     allowlist keys so one preference toggle governs both email and in-app."""

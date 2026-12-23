@@ -43,6 +43,13 @@ _GRANTS = [
     # mfa_challenge_claims (184): redeem claims a challenge jti; append-only for the app.
     "GRANT SELECT, INSERT ON mfa_challenge_claims TO bridgeleads_app",
     "REVOKE UPDATE, DELETE ON mfa_challenge_claims FROM bridgeleads_app",
+    # api_keys (192): tenant-bound by policy; column UPDATE only (revoke, last-used
+    # stamp). The table-wide REVOKE comes first: it would also strip the column grant.
+    "REVOKE UPDATE, DELETE ON api_keys FROM bridgeleads_app",
+    "GRANT SELECT, INSERT ON api_keys TO bridgeleads_app",
+    "GRANT UPDATE (last_used_at, revoked_at) ON api_keys TO bridgeleads_app",
+    "REVOKE ALL ON FUNCTION public.api_key_for_auth(text) FROM PUBLIC",
+    "GRANT EXECUTE ON FUNCTION public.api_key_for_auth(text) TO bridgeleads_app",
     "REVOKE DELETE ON users, scraper_configs, jobs FROM bridgeleads_app",
     "REVOKE UPDATE, DELETE ON county_connectors, password_history FROM bridgeleads_app",
     "REVOKE INSERT, UPDATE, DELETE ON results, job_logs, referral_events, "
@@ -142,6 +149,36 @@ _GRANTS = [
     "GRANT DELETE ON mfa_challenge_claims TO bridgeleads_system",
     # ...and nothing the ALL TABLES grant above handed it: the claims are the API's.
     "REVOKE INSERT, UPDATE ON mfa_challenge_claims FROM bridgeleads_system",
+    # api_keys (192): revocation sweeps read keys and stamp revoked_at only.
+    "REVOKE INSERT, UPDATE, DELETE ON api_keys FROM bridgeleads_system",
+    "GRANT SELECT ON api_keys TO bridgeleads_system",
+    "GRANT UPDATE (revoked_at) ON api_keys TO bridgeleads_system",
+    # webhook_* (196): fan-out, delivery and retention only; the app manages its own endpoints (199) and reads its history (200).
+    "REVOKE ALL ON webhook_endpoints, webhook_events, webhook_deliveries, webhook_requests "
+    "FROM bridgeleads_app, bridgeleads_system",
+    "GRANT SELECT, DELETE ON webhook_endpoints TO bridgeleads_app",
+    "GRANT INSERT (id, user_id, url, description, event_types, secret)"
+    " ON webhook_endpoints TO bridgeleads_app",
+    "GRANT UPDATE (description, event_types, enabled, disabled_reason, failing_since, secret, prev_secret, prev_secret_expires_at)"
+    " ON webhook_endpoints TO bridgeleads_app",
+    "GRANT SELECT (id, user_id, type, data, created_at) ON webhook_events TO bridgeleads_app",
+    "GRANT SELECT (id, user_id, event_id, endpoint_id, status, attempts, next_attempt_at, last_status_code, last_error, created_at, delivered_at, retried_at)"
+    " ON webhook_deliveries TO bridgeleads_app",
+    "GRANT SELECT, INSERT ON webhook_requests TO bridgeleads_app",
+    # Test sends and the one manual retry (201).
+    "REVOKE ALL ON FUNCTION public.create_webhook_test(uuid), public.retry_webhook_delivery(uuid, uuid)"
+    " FROM PUBLIC",
+    "GRANT EXECUTE ON FUNCTION public.create_webhook_test(uuid), public.retry_webhook_delivery(uuid, uuid)"
+    " TO bridgeleads_app",
+    "GRANT SELECT ON webhook_endpoints, webhook_events, webhook_deliveries TO bridgeleads_system",
+    "GRANT UPDATE (enabled, disabled_reason, failing_since) ON webhook_endpoints "
+    "TO bridgeleads_system",
+    "GRANT UPDATE (fanned_out_at) ON webhook_events TO bridgeleads_system",
+    "GRANT DELETE ON webhook_events TO bridgeleads_system",
+    "GRANT SELECT ON webhook_requests TO bridgeleads_system",
+    "GRANT DELETE ON webhook_requests TO bridgeleads_system",
+    "GRANT INSERT, UPDATE (status, attempts, next_attempt_at, claimed_at, claim_token, "
+    "last_status_code, last_error, delivered_at) ON webhook_deliveries TO bridgeleads_system",
     # skip_trace_cache: the §7 retention sweep deletes aged rows. NULLing the PII
     # on `results` needs no new grant (the ALL TABLES UPDATE above covers it);
     # this is the only new privilege the retention task requires.
@@ -158,7 +195,8 @@ _VERIFY_APP_GRANTS = """
     WHERE grantee = 'bridgeleads_app'
       AND (
         (privilege_type = 'DELETE'
-            AND table_name NOT IN ('mfa_backup_codes','pending_registrations'))
+            AND table_name NOT IN ('mfa_backup_codes','pending_registrations',
+                                   'webhook_endpoints'))
         OR (privilege_type IN ('INSERT','UPDATE')
             AND table_name IN ('results','job_logs','referral_events',
                                'property_list_membership'))
@@ -219,6 +257,8 @@ _VERIFY_APP_ACTION_COLUMNS = """
 #   mfa_challenge_claims     hourly expired-claim purge (scheduler_helpers/registration.py)
 #   skip_trace_cache         daily §7 retention purge (scheduler_helpers/retention.py)
 #   pending_skip_trace_rows  the claim's lost-race withdrawal (skip_trace_claim.py), O-D
+#   webhook_events           daily 30-day history purge (P4b); deliveries cascade
+#   webhook_requests         the same purge, 30-day Idempotency-Key records (P4c)
 _SYSTEM_DELETE_TABLES = (
     "delivered_records",
     "county_records",
@@ -229,6 +269,8 @@ _SYSTEM_DELETE_TABLES = (
     "mfa_challenge_claims",
     "skip_trace_cache",
     "pending_skip_trace_rows",
+    "webhook_events",
+    "webhook_requests",
 )
 
 _VERIFY_SYSTEM_GRANTS = """
@@ -256,6 +298,38 @@ def _policy_sql_without_psql_meta() -> str:
         return "".join(line for line in f if not line.lstrip().startswith("\\"))
 
 
+def _apply_grants(conn) -> None:
+    """Part A in one transaction, committed only once every verification passes.
+
+    The blanket GRANT hands the system role more than it may keep until the REVOKEs after
+    it run. Statement by statement, an interruption between them left it that way."""
+    with conn, conn.cursor() as cur:  # one transaction, even in autocommit mode
+        for stmt in _GRANTS:
+            cur.execute(stmt)
+        cur.execute(_VERIFY_APP_GRANTS)
+        bad = cur.fetchone()[0]
+        if bad:
+            raise SystemExit(f"app role holds {bad} disallowed privilege(s) — convergence failed")
+        cur.execute(_VERIFY_APP_ACTION_COLUMNS)
+        wrong = [r[0] for r in cur.fetchall()]
+        if wrong:
+            raise SystemExit(
+                "app role's UPDATE on contact_lookup_actions is wrong: "
+                + ", ".join(wrong) + " (expected exactly dispatched_at)"
+            )
+        cur.execute(_VERIFY_SYSTEM_GRANTS, (list(_SYSTEM_DELETE_TABLES),))
+        missing = [r[0] for r in cur.fetchall()]
+        if missing:
+            raise SystemExit(
+                "system role is MISSING DELETE on: " + ", ".join(missing)
+                + " — the worker's cleanup paths would fail with InsufficientPrivilege"
+            )
+    print(
+        f"  grants applied; app least-privilege verified (0 disallowed); "
+        f"system DELETE verified on {len(_SYSTEM_DELETE_TABLES)} table(s)"
+    )
+
+
 def main() -> None:
     dsn = _admin_dsn()
     conn = psycopg2.connect(dsn, connect_timeout=20)
@@ -268,30 +342,7 @@ def main() -> None:
             cur.execute("SET lock_timeout = '5s'")
             cur.execute("SET statement_timeout = '120s'")
             print("== Part A: table grants/revokes ==")
-            for stmt in _GRANTS:
-                cur.execute(stmt)
-            cur.execute(_VERIFY_APP_GRANTS)
-            bad = cur.fetchone()[0]
-            if bad:
-                raise SystemExit(f"app role holds {bad} disallowed privilege(s) — convergence failed")
-            cur.execute(_VERIFY_APP_ACTION_COLUMNS)
-            wrong = [r[0] for r in cur.fetchall()]
-            if wrong:
-                raise SystemExit(
-                    "app role's UPDATE on contact_lookup_actions is wrong: "
-                    + ", ".join(wrong) + " (expected exactly dispatched_at)"
-                )
-            cur.execute(_VERIFY_SYSTEM_GRANTS, (list(_SYSTEM_DELETE_TABLES),))
-            missing = [r[0] for r in cur.fetchall()]
-            if missing:
-                raise SystemExit(
-                    "system role is MISSING DELETE on: " + ", ".join(missing)
-                    + " — the worker's cleanup paths would fail with InsufficientPrivilege"
-                )
-            print(
-                f"  grants applied; app least-privilege verified (0 disallowed); "
-                f"system DELETE verified on {len(_SYSTEM_DELETE_TABLES)} table(s)"
-            )
+            _apply_grants(conn)
 
             print("== Part B: role-targeted policies (apply_rls_cutover_policies.sql) ==")
             cur.execute(_policy_sql_without_psql_meta())

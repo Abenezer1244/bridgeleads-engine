@@ -552,6 +552,11 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # HSTS — only add on production HTTPS
         if request.url.scheme == "https":
             response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
+        # Account responses (tokens, API keys, sessions) are never cached, errors
+        # included: an exception's response never carries a route's own headers.
+        # A route that sets its own policy keeps it (the versioned avatar).
+        if request.url.path.startswith("/auth/") and "cache-control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
         return response
 
 

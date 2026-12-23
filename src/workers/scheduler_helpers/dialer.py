@@ -226,7 +226,7 @@ def _dialer_push_sweep_impl() -> None:
     from src.api.dialer_filters import dialer_ready_conditions
     from src.api.lead_actionability import actionable_condition
     from src.api.tax_filters import tax_cap_condition
-    from src.config.constants import BUSINESS_FEATURES_PLANS
+    from src.config.constants import API_TRIGGER, BUSINESS_FEATURES_PLANS
     from src.db.models import Job, Result, ScraperConfig, User
     from src.db.session import system_sync_session
     from src.privacy.authorize import RuleSnapshotError, authorize, load_rule_snapshot
@@ -279,6 +279,7 @@ def _dialer_push_sweep_impl() -> None:
             .where(
                 Job.status == "done",
                 Job.dialer_pushed_at.is_(None),
+                Job.trigger != API_TRIGGER,  # an API run never pushes to a dialer
                 # lower(trim(...)), matching constants.normalize_plan: a plan set
                 # by hand as "Business" would otherwise drop out of the candidate
                 # set and silently stop the customer's dialer pushes.

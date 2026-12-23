@@ -73,6 +73,7 @@ from src.api.lead_qualification import (
 )
 from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 from src.config import settings
+from src.config.constants import API_TRIGGER
 from src.utils.logger import setup_logger
 from src.workers.tasks_helpers import claim_scope
 
@@ -209,7 +210,7 @@ _CANDIDATES_SQL = f"""
     LIMIT :batch
 """  # noqa: S608 -- splices only module constants; every value is bound
 
-_LOCK_JOB_SQL = ("SELECT sc.skip_trace_enabled, sc.deliver, sc.record_type "
+_LOCK_JOB_SQL = ("SELECT sc.skip_trace_enabled, sc.deliver, sc.record_type, j.trigger "
                  "FROM jobs j JOIN scraper_configs sc ON sc.id = j.scraper_config_id "
                  "WHERE j.id = CAST(:jid AS uuid) AND j.user_id = CAST(:uid AS uuid) "
                  "AND sc.user_id = j.user_id AND j.status = 'done' FOR UPDATE OF j")
@@ -363,7 +364,7 @@ _CONTACTS_PENDING_SQL = f"""
     FROM results r
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
-    WHERE r.is_duplicate = false
+    WHERE r.is_duplicate = false AND j.trigger <> '{API_TRIGGER}'
       AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'", LATE_KEY)}
       AND {not_privacy_suppressed_sql('r')}
     GROUP BY r.job_id, r.user_id
@@ -443,7 +444,7 @@ _DIALER_PENDING_SQL = f"""
     FROM results r
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
-    WHERE r.is_duplicate = false
+    WHERE r.is_duplicate = false AND j.trigger <> '{API_TRIGGER}'
       AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'", LATE_KEY)}
     ORDER BY r.enrichment_data->'{LATE_KEY}'->>'delivered_at', r.id
     LIMIT :limit
@@ -719,15 +720,19 @@ def _deliver_one(db, row, privacy, switches) -> str:
                                       else POLICY_CODE_VIOLATION),
                            # Announced by notify_late_deliveries, exactly once.
                            "notified": False}}
-        if run.skip_trace_enabled and not locked.has_situs:
+        # An API run releases its lead like any run, but asks for no contacts and pushes
+        # to no dialer, whatever its scraper's settings say now (API_TRIGGER).
+        api_run = run.trigger == API_TRIGGER
+        traced = run.skip_trace_enabled and not api_run
+        if traced and not locked.has_situs:
             # Skip trace looks a lead up by its property address: a row delivered on a
             # mailing address alone is never asked.
             late[LATE_KEY][CONTACTS_KEY] = "not_requested"
-        elif run.skip_trace_enabled:
+        elif traced:
             # The run would have traced it: request_late_contacts asks the same enqueue,
             # for this row only, once (late delivery D1).
             late[LATE_KEY][CONTACTS_KEY] = CONTACTS_PENDING
-        if has_dialer_destination(run.deliver):
+        if not api_run and has_dialer_destination(run.deliver):
             # The run pushes to a dialer: push_late_dialer decides, once (late delivery D2).
             late[LATE_KEY][DIALER_KEY] = DIALER_PENDING
         written = db.execute(sa_text(_DELIVER_SQL), {**params, "late": json.dumps(late)}).rowcount

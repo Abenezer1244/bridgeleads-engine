@@ -20,6 +20,8 @@ app = Celery(
         "src.workers.scheduler",
         "src.workers.skip_trace_dispatcher",
         "src.workers.webhook_delivery",
+        # Customer webhooks (Public API): two BEAT tasks and the sender.
+        "src.workers.webhooks",
         "src.workers.tracerfy_ingest",
         # Piece 2 batch scrape: the worker MUST import this or `dispatch_batch_run`
         # (enqueued by POST /batches) is an unregistered task and gets dropped —
@@ -127,6 +129,9 @@ app.conf.task_queues = (
     Queue("scrape-priority", _default, routing_key="scrape-priority"),
     Queue("scrape", _default, routing_key="scrape"),
     Queue("enrichment", _default, routing_key="enrichment"),
+    # Customer endpoints decide how long these take, so they never share a worker with the
+    # beat tasks: run one with WORKER_QUEUES=webhooks before enabling PUBLIC_API_ENABLED.
+    Queue("webhooks", _default, routing_key="webhooks"),
 )
 app.conf.task_default_queue = "celery"
 
@@ -137,6 +142,7 @@ app.conf.task_routes = {
     "src.workers.skip_trace_dispatcher.*": {"queue": "celery"},
     "src.workers.webhook_delivery.*": {"queue": "celery"},
     "src.workers.tracerfy_ingest.*": {"queue": "enrichment"},
+    "src.workers.webhooks.send_webhook": {"queue": "webhooks"},
 }
 
 app.conf.update(

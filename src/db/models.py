@@ -537,6 +537,124 @@ class UserSession(Base):
     credential_generation = Column(BigInteger, nullable=True)
 
 
+class ApiKey(Base):
+    """A named, scoped public API key (migration 192; src/api/public_keys.py).
+
+    Works only on /api/v1, never on the dashboard routes (the legacy single key is
+    users.api_key_hash). `key_id` is the public half of the token and the lookup key;
+    `secret_hash` is an HMAC of the whole token under the server pepper version
+    `pepper_version`, so the table alone cannot verify a guess. A key is dead once
+    revoked, expired, or minted under an older `credential_generation` than the
+    user's: every sign-out-everywhere, password change and deletion bumps it."""
+    __tablename__ = "api_keys"
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name = Column(String(64), nullable=False)
+    key_id = Column(String(16), nullable=False, unique=True)
+    secret_hash = Column(String(64), nullable=False)
+    pepper_version = Column(String(8), nullable=False)
+    scopes = Column(JSONB, nullable=False)
+    credential_generation = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+
+
+class WebhookEndpoint(Base):
+    """Where an account wants its events sent (migration 196). The URL can carry a
+    credential, so it is encrypted like the signing secrets; never log either."""
+    __tablename__ = "webhook_endpoints"
+    __table_args__ = (UniqueConstraint("id", "user_id", name="uq_webhook_endpoints_id_user"),)
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+    )
+    url = Column(EncryptedString, nullable=False)
+    description = Column(String(120), nullable=True)
+    event_types = Column(JSONB, nullable=False)  # constants.WEBHOOK_EVENT_TYPES, never empty
+    secret = Column(EncryptedString, nullable=False)
+    # After a rotation, deliveries are signed with both until this expires.
+    prev_secret = Column(EncryptedString, nullable=True)
+    prev_secret_expires_at = Column(DateTime(timezone=True), nullable=True)
+    # No Python default: it would join every INSERT, and the app role may not set it (199).
+    enabled = Column(Boolean, nullable=False, server_default=text("true"))
+    disabled_reason = Column(String(32), nullable=True)
+    failing_since = Column(DateTime(timezone=True), nullable=True)  # cleared by a success
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class WebhookEvent(Base):
+    """One thing that happened, recorded with it by publish_webhook_event() (migration
+    197), never by application code. `data` is ids, counts and dates, and never changes:
+    every attempt sends the same body."""
+    __tablename__ = "webhook_events"
+    __table_args__ = (
+        UniqueConstraint("user_id", "type", "source_id", name="uq_webhook_events_source"),
+        UniqueConstraint("id", "user_id", name="uq_webhook_events_id_user"),
+    )
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+    )
+    type = Column(String(32), nullable=False)
+    source_id = Column(UUID(as_uuid=False), nullable=False)  # the job or batch run
+    data = Column(JSONB, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    fanned_out_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class WebhookDelivery(Base):
+    """One event for one endpoint, with its retry state (migration 196)."""
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        UniqueConstraint("event_id", "endpoint_id", name="uq_webhook_deliveries_event_endpoint"),
+        ForeignKeyConstraint(["event_id", "user_id"], ["webhook_events.id", "webhook_events.user_id"],
+                             name="fk_webhook_deliveries_event", ondelete="CASCADE"),
+        ForeignKeyConstraint(["endpoint_id", "user_id"],
+                             ["webhook_endpoints.id", "webhook_endpoints.user_id"],
+                             name="fk_webhook_deliveries_endpoint", ondelete="CASCADE"),
+    )
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+    )
+    event_id = Column(UUID(as_uuid=False), nullable=False)
+    endpoint_id = Column(UUID(as_uuid=False), nullable=False)
+    # pending | sending (leased: claimed_at + claim_token) | delivered | exhausted | cancelled
+    status = Column(String(16), nullable=False, default="pending", server_default="pending")
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    next_attempt_at = Column(DateTime(timezone=True), nullable=True, server_default=func.now())
+    claimed_at = Column(DateTime(timezone=True), nullable=True)
+    claim_token = Column(UUID(as_uuid=False), nullable=True)
+    last_status_code = Column(Integer, nullable=True)
+    last_error = Column(String(64), nullable=True)  # a short code, never the receiver's text
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    delivered_at = Column(DateTime(timezone=True), nullable=True)
+    retried_at = Column(DateTime(timezone=True), nullable=True)  # its one manual retry (201)
+
+
+class WebhookRequest(Base):
+    """An Idempotency-Key an API client added an endpoint or rotated a secret with
+    (migration 200). Outlives the endpoint, so a late retry never restores one."""
+    __tablename__ = "webhook_requests"
+
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True,
+    )
+    idempotency_key = Column(String(64), primary_key=True)
+    fingerprint = Column(String(64), nullable=False)  # keyed: it covers the URL
+    endpoint_id = Column(UUID(as_uuid=False), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
 class PendingEmailChange(Base):
     """A requested email change awaiting proof of the new address (migration 111).
 
@@ -672,6 +790,12 @@ class ScraperConfig(Base):
     # to child configs + their jobs/results. The FK is what nulls/cascades, so the
     # column itself carries no inline ForeignKey.
     batch_id = Column(UUID(as_uuid=False), nullable=True, index=True)
+    # Migration 194: POST /api/v1/scrapers repeat protection, as
+    # scraper_batches.idempotency_key. request_fingerprint (sha256 of the normalized
+    # request, taken at create and never recomputed from later edits) refuses a
+    # different request reusing a key. NULL = created without one (the dashboard).
+    idempotency_key = Column(String(64), nullable=True)
+    request_fingerprint = Column(String(64), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -685,6 +809,14 @@ class ScraperConfig(Base):
             func.lower(county),
             func.upper(state),
             "record_type",
+        ),
+        # Migration 194, built CONCURRENTLY (alembic/env.py CONCURRENT_INDEXES).
+        Index(
+            "uq_scraper_configs_user_idempotency_key",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
         # Tenant-scoped composite FK (Codex P1): a child config's (batch_id,
         # user_id) must match a scraper_batches row owned by the SAME user.
@@ -913,12 +1045,14 @@ class Job(Base):
     user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     scraper_config_id = Column(UUID(as_uuid=False), ForeignKey("scraper_configs.id", ondelete="CASCADE"), nullable=False, index=True)
     status = Column(String(32), nullable=False, default="pending", index=True)
-    # manual | scheduled | batch | test. Free-text on purpose (no CHECK, no enum):
+    # manual | scheduled | batch | test | api. Free-text on purpose (no CHECK, no enum):
     # adding a trigger needs no migration. The two halves of the set live apart:
     # the CLIENT may only send "manual" or "test" (JobCreate.valid_trigger in
     # src/api/schemas.py whitelists exactly those two), while SERVER code sets
-    # "scheduled" (src/workers/scheduler_helpers/dispatch.py) and "batch"
-    # (src/workers/batch_tasks.py). Those four are every value CURRENTLY WRITTEN
+    # "scheduled" (src/workers/scheduler_helpers/dispatch.py), "batch"
+    # (src/workers/batch_tasks.py) and "api" (constants.API_TRIGGER, POST
+    # /api/v1/scrapers/{id}/runs; such a run only scrapes, see the constant). Those five
+    # are every value CURRENTLY WRITTEN
     # -- verified by grepping every trigger= literal. Rows already in the database
     # may carry retired values, so read this as "what the app emits today", NOT as
     # a safe assumption when querying historical jobs. Keep it in sync: it drifted

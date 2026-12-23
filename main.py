@@ -5,7 +5,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from src.api import (
@@ -30,6 +30,10 @@ from src.api.errors import (
 from src.api.middleware import DatabaseUnavailableMiddleware, SecurityHeadersMiddleware
 from src.api.middleware.rate_limit import require_valid_bff_assertion
 from src.api.readiness import database_ready
+from src.api.routes.api_keys import router as api_keys_router
+from src.api.routes.webhook_endpoints import router as webhook_endpoints_router
+from src.api.v1.app import public_api
+from src.api.v1.errors import CorsExceptPublicApi, PublicApiDispatch
 from src.config import settings
 from src.utils.error_tracking import init_error_tracking, tag_request_ref
 from src.utils.ops_counters import OpsCounterMiddleware
@@ -65,6 +69,11 @@ async def lifespan(app: FastAPI):
     # SECRET_KEY-derived fallback in prod/strict (incident 2026-06).
     from src.utils.crypto import _instance
     _instance()
+    # The public API cannot run without its key pepper: refuse to boot, rather than
+    # answer 500 to every key, when it is switched on with a bad keyring.
+    if settings.PUBLIC_API_ENABLED:
+        from src.api.public_keys import validate_keyring
+        validate_keyring()
     from src.api.auth import shutdown_password_pools
 
     # Phase 5: response counters to Redis for the ops alerts (src/utils/ops_counters.py)
@@ -97,13 +106,18 @@ app = FastAPI(
 
 # ─── Middleware ────────────────────────────────────────────────────────────────
 
-# Added first, so it sits innermost: its 503 then gets the security and CORS
+# The public API (/api/v1): its own app (errors, request id, auth), reached before the
+# dashboard router and outside the dashboard schema. Innermost, so v1 responses still
+# get the security headers and the ops counts below (src/api/v1/errors.py).
+app.add_middleware(PublicApiDispatch, public_api=public_api)
+# Added next, so it sits just outside it: its 503 then gets the security and CORS
 # headers below, which the catch-all Exception handler's responses never do.
 app.add_middleware(DatabaseUnavailableMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 
+# CORS for the dashboard only: /api/v1 is server to server (src/api/v1/errors.py).
 app.add_middleware(
-    CORSMiddleware,
+    CorsExceptPublicApi,
     allow_origins=[
         "https://bridgeleads.io",
         "https://app.bridgeleads.io",
@@ -124,6 +138,8 @@ app.add_middleware(OpsCounterMiddleware)
 # ─── Routers ──────────────────────────────────────────────────────────────────
 
 app.include_router(auth_router)
+app.include_router(api_keys_router)
+app.include_router(webhook_endpoints_router)
 app.include_router(scrapers_router)
 app.include_router(jobs_router)
 app.include_router(billing_router)
@@ -159,7 +175,19 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
     _unhandled_logger.exception(
         "Unhandled error ref=%s method=%s route=%s", ref, request.method, _route_template(request)
     )
-    return JSONResponse(status_code=500, content={"detail": "Internal error", "ref": ref})
+    # This handler runs outside the middleware stack, so it sets no-store itself.
+    return JSONResponse(status_code=500, content={"detail": "Internal error", "ref": ref},
+                        headers={"Cache-Control": "no-store"})
+
+
+# FastAPI's default 422 echoes each rejected `input`, and for a missing field that is
+# the whole request body: a password included (login, re-auth, key issuing). Keep the
+# shape the frontend reads (detail[].type/loc/msg) and drop the values.
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    detail = [{"type": e.get("type"), "loc": list(e.get("loc", ())), "msg": e.get("msg")}
+              for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 # A refused run's 402 carries a machine code beside its unchanged sentence

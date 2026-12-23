@@ -34,13 +34,15 @@ _FENCED = (
     "dialer_deliveries", "delivered_records", "pending_skip_trace_rows",
     "user_sessions", "user_avatars", "pending_email_changes",
     "password_history", "mfa_backup_codes", "mfa_break_glass_codes", "job_logs",
+    "api_keys", "webhook_endpoints", "webhook_events", "webhook_deliveries", "webhook_requests",
 )
 # Matrix §2 DELETE tables with their own user_id (job_logs, skip_trace_cache and
 # pending_registrations are checked separately).
 _DELETED = (
     "user_sessions", "user_avatars", "pending_email_changes", "password_history",
     "mfa_backup_codes", "mfa_break_glass_codes", "notifications",
-    "property_list_membership", "dialer_deliveries", "batch_runs",
+    "property_list_membership", "dialer_deliveries", "batch_runs", "api_keys",
+    "webhook_endpoints", "webhook_events", "webhook_deliveries", "webhook_requests",
 )
 # Rows that must survive with an unchanged count: the billing ledgers, delivered_records,
 # audit_events, and the scrubbed skeletons they hang off.
@@ -58,8 +60,10 @@ _SCRUBBED = {
     "pending_skip_trace_rows": ("first_name", "last_name", "mail_address", "mail_city",
                                 "mail_state", "mail_zip"),
     "skip_trace_queues": ("download_url", "error_message"),
-    "jobs": ("export_key", "error_message"),
-    "scraper_configs": ("doc_types", "include_living_owner_tod"),
+    "jobs": ("export_key", "error_message", "idempotency_key"),
+    "scraper_configs": ("doc_types", "include_living_owner_tod", "idempotency_key",
+                        "request_fingerprint"),
+    "scraper_batches": ("idempotency_key", "request_fingerprint"),
     "audit_events": ("detail",),
 }
 
@@ -111,14 +115,18 @@ def _seed(conn, uid: str) -> dict[str, str]:
                                {"u": uid}).scalar()
     for sql in (
         """INSERT INTO scraper_batches (id, user_id, name, state, fields, enrichment, schedule,
-               deliver) VALUES (:batch, :u, 'Spring list', 'WA', '["a"]', '["b"]',
-               '{"cron": "x"}', '{"email": "me@x.test"}')""",
+               deliver, idempotency_key, request_fingerprint)
+           VALUES (:batch, :u, 'Spring list', 'WA', '["a"]', '["b"]',
+               '{"cron": "x"}', '{"email": "me@x.test"}', 'jane-doe-batch', 'f2')""",
         """INSERT INTO scraper_configs (id, user_id, name, county, state, record_type, fields,
-               enrichment, schedule, deliver, doc_types, include_living_owner_tod, batch_id)
+               enrichment, schedule, deliver, doc_types, include_living_owner_tod, batch_id,
+               idempotency_key, request_fingerprint)
            VALUES (:config, :u, 'My Pierce', 'pierce', 'WA', 'probate', '["a"]', '["b"]',
-               '{"cron": "x"}', '{"webhook": "https://hook.test"}', '["will"]', true, :batch)""",
+               '{"cron": "x"}', '{"webhook": "https://hook.test"}', '["will"]', true, :batch,
+               'jane-doe-probate', 'f1')""",
         """INSERT INTO jobs (id, user_id, scraper_config_id, export_key, error_message,
-               billed_count) VALUES (:job, :u, :config, 'exports/x.csv', 'vendor: 1 Main', 3)""",
+               billed_count, idempotency_key)
+           VALUES (:job, :u, :config, 'exports/x.csv', 'vendor: 1 Main', 3, 'jane-doe-run')""",
         """INSERT INTO results (id, job_id, user_id, party_name, heirs, legal_description,
                parcel_id, property_address, mailing_address, enrichment_data, phone,
                phone_type, phone_dnc_flag, email, phones, emails, owner_state,
@@ -157,6 +165,21 @@ def _seed(conn, uid: str) -> dict[str, str]:
                record_type)
            VALUES (gen_random_uuid(), :u, 'd-' || :u, 'P-1', '1 Main St', 'probate')""",
         "INSERT INTO user_sessions (id, user_id) VALUES (left(replace(:u, '-', ''), 32), :u)",
+        # Public API key (193): a base32 key_id derived from the user id, unique per user.
+        """INSERT INTO api_keys (id, user_id, name, key_id, secret_hash, pepper_version, scopes,
+               credential_generation)
+           VALUES (gen_random_uuid(), :u, 'ci', translate(left(md5(:u), 16), '0189', 'abcd'),
+               repeat('a', 64), 'v1', '["leads:read"]', 0)""",
+        # Customer webhooks (196): one endpoint, one event, its delivery.
+        """INSERT INTO webhook_endpoints (id, user_id, url, event_types, secret)
+           VALUES (gen_random_uuid(), :u, 'enc', '["batch.failed"]', 'enc')""",
+        """INSERT INTO webhook_events (id, user_id, type, source_id, data)
+           VALUES (gen_random_uuid(), :u, 'run.failed', gen_random_uuid(), '{}')""",
+        """INSERT INTO webhook_deliveries (id, user_id, event_id, endpoint_id)
+           SELECT gen_random_uuid(), :u, e.id, w.id FROM webhook_events e
+             JOIN webhook_endpoints w USING (user_id) WHERE e.user_id = :u""",
+        """INSERT INTO webhook_requests (user_id, idempotency_key, fingerprint, endpoint_id)
+           VALUES (:u, 'the-clients-own-text', repeat('a', 64), gen_random_uuid())""",
         "INSERT INTO user_avatars (user_id, version) VALUES (:u, 'v1')",
         """INSERT INTO pending_email_changes (id, user_id, new_email, new_email_hmac, expires_at)
            VALUES (gen_random_uuid(), :u, 'enc', 'h-' || :u, now() + interval '1 day')""",
@@ -521,7 +544,10 @@ def test_complete_needs_every_phase_and_the_24_hour_gap(conn) -> None:
     # until the purge has run again.
     for late in ("UPDATE results SET party_name = 'Late Write' WHERE id = :r",
                  "UPDATE scraper_configs SET deliver = '{\"email\": \"x@y.test\"}' "
-                 "WHERE user_id = :u"):
+                 "WHERE user_id = :u",
+                 "UPDATE scraper_configs SET idempotency_key = 'late-key' WHERE user_id = :u",
+                 "UPDATE scraper_batches SET request_fingerprint = 'late' WHERE user_id = :u",
+                 "UPDATE jobs SET idempotency_key = 'late-key' WHERE user_id = :u"):
         _as_purge(conn, late, {"r": ids["r1"], "u": uid})
         assert _sqlstate(conn, "SELECT complete_account_deletion(:d, :t)",
                          {"d": did, "t": token}) == "BLD36", late
@@ -550,8 +576,25 @@ def test_complete_needs_every_phase_and_the_24_hour_gap(conn) -> None:
                         {"u": uid}).scalar() == "deleted"
     assert conn.execute(text("SELECT count(*) FROM audit_events WHERE user_id = :u "
                              "AND detail IS NOT NULL"), {"u": uid}).scalar() == 0
+    # Nothing puts a client's key back on a deleted account's rows.
+    assert _late_keys(conn, uid) == {"jobs": (None,), "scraper_configs": (None, None),
+                                     "scraper_batches": (None, None)}
     # Stripe cleanup continues after completion, once the subscription has ended.
     assert _progress(conn, did, None, "stripe", "cancel_set", "customer_deleted") is True
+
+
+def _late_keys(conn, uid: str) -> dict:
+    """An ordinary (not purge) write of every idempotency column, then what was stored."""
+    out = {}
+    for table, cols in (("jobs", ("idempotency_key",)),
+                        ("scraper_configs", ("idempotency_key", "request_fingerprint")),
+                        ("scraper_batches", ("idempotency_key", "request_fingerprint"))):
+        conn.execute(text(f"UPDATE {table} SET " + ", ".join(f"{c} = 'late'" for c in cols)
+                          + " WHERE user_id = :u"), {"u": uid})
+        row = conn.execute(text(f"SELECT {', '.join(cols)} FROM {table} WHERE user_id = :u"),
+                           {"u": uid}).one()
+        out[table] = tuple(row)
+    return out
 
 
 # ── Fence ────────────────────────────────────────────────────────────────────────
@@ -579,6 +622,13 @@ def test_fence_refuses_inserts_and_pins_scrubbed_columns_once_purging(conn) -> N
                         {"u": uid, "b": bystander}).all()
     assert {(r.user_id, r.phone, r.party_name, r.skip_trace_status) for r in rows} == {
         (uid, "555", "Jane Doe", "errored"), (bystander, "999", "X", "errored")}
+    # Idempotency keys too: pinned for the purging account, written for anyone else.
+    assert _late_keys(conn, uid) == {
+        "jobs": ("jane-doe-run",), "scraper_configs": ("jane-doe-probate", "f1"),
+        "scraper_batches": ("jane-doe-batch", "f2")}
+    assert _late_keys(conn, bystander) == {
+        "jobs": ("late",), "scraper_configs": ("late", "late"),
+        "scraper_batches": ("late", "late")}
     # A row cannot join a Tracerfy batch after the claim (the purge finds batches by it).
     conn.execute(text("UPDATE pending_skip_trace_rows SET tracerfy_queue_id = 42, "
                       "status = 'submitted' WHERE user_id = :u"), {"u": uid})
@@ -607,6 +657,17 @@ def test_fence_refuses_inserts_and_pins_scrubbed_columns_once_purging(conn) -> N
                      {"u": uid}) == "BLD20"
     assert _sqlstate(conn, "INSERT INTO user_sessions (id, user_id) VALUES ('late', :u)",
                      {"u": uid}) == "BLD20"
+    assert _sqlstate(conn, "INSERT INTO api_keys (id, user_id, name, key_id, secret_hash, "
+                           "pepper_version, scopes, credential_generation) VALUES "
+                           "(gen_random_uuid(), :u, 'late', 'latelatelatelate', repeat('a', 64), "
+                           "'v1', '[]', 0)", {"u": uid}) == "BLD20"
+    for table, cols, vals in (
+            ("webhook_endpoints", "url, event_types, secret", "'e', '[\"run.failed\"]', 'e'"),
+            ("webhook_events", "type, source_id, data", "'run.failed', gen_random_uuid(), '{}'")):
+        assert _sqlstate(conn, f"INSERT INTO {table} (id, user_id, {cols}) VALUES "
+                               f"(gen_random_uuid(), :u, {vals})", {"u": uid}) == "BLD20"
+    assert _sqlstate(conn, "INSERT INTO webhook_requests (user_id, idempotency_key, fingerprint, endpoint_id) "
+                           "VALUES (:u, 'late-key', 'f', gen_random_uuid())", {"u": uid}) == "BLD20"
     # job_logs has no user_id: the owner is resolved through jobs.
     assert _sqlstate(conn, "INSERT INTO job_logs (id, job_id, message) "
                            "VALUES (gen_random_uuid(), :j, 'late')", {"j": ids["job"]}) == "BLD20"

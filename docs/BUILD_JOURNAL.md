@@ -19,6 +19,18 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-23 — Public API and customer webhooks, shipped switched off
+
+**Built / Shipped:** `/api/v1` (scoped keys, counties, leads, scrapers, runs, usage) and customer webhooks (signed, retried, with delivery history, test sends and one manual retry), plus the dashboard routes to manage keys and endpoints. Migrations 192–201. `PUBLIC_API_ENABLED` is off: `/api/v1` answers 404, no key or endpoint can be created and nothing is sent. The settings page and developer docs are not built yet.
+
+**Tried / Decided:** events are recorded by a trigger in the same transaction as the run's ending, and recording can never fail the run. Delivery is at least once, so receivers drop repeats by `webhook-id`. Test sends never affect an endpoint's health.
+
+**Facts learned:** the ten migrations were rehearsed on a local Supabase Postgres 17 as the non-superuser owner, with the runtime roles in place: 2.3 s, and the grants match the provisioning scripts.
+
+**Pending / Handoff:** enabling it needs the rollout prerequisites, `API_KEY_PEPPERS`, and a worker service of its own on the `webhooks` queue (`.env.example`).
+
+---
+
 ## 2026-12-22 — Guarded test Redis, load-test target adapter, signup retry + batch key (FE)
 
 **Built / Shipped:** BE branch `fix/prelaunch-items-17-21`, FE branch

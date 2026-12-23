@@ -182,6 +182,35 @@ def test_pending_skip_trace_rows_delete_is_granted_in_both_files():
         )
 
 
+def test_webhook_events_delete_is_granted_in_both_files():
+    """Pinned: without it the 30-day webhook history purge cannot run (196)."""
+    for path in (_SQL, _PY):
+        assert {"webhook_events", "webhook_requests"} <= set(_granted(_executed(path))), path.name
+
+
+def test_an_interrupted_cutover_changes_no_grant(monkeypatch):
+    """The blanket grant and the revokes after it land together or not at all."""
+    import os
+
+    import psycopg2
+    import pytest
+    import scripts._cutover_step2_grants_policies as cutover
+
+    monkeypatch.setattr(cutover, "_GRANTS", [
+        "GRANT INSERT ON webhook_events TO bridgeleads_purge", "SELECT 1/0"])
+    conn = psycopg2.connect(os.environ["TEST_DATABASE_URL_SYNC"].replace("+psycopg2", ""))
+    conn.autocommit = True
+    try:
+        with pytest.raises(psycopg2.errors.DivisionByZero):
+            cutover._apply_grants(conn)
+        assert conn.autocommit is True  # Part B's script manages its own transaction
+        with conn.cursor() as cur:
+            cur.execute("SELECT has_table_privilege('bridgeleads_purge', 'webhook_events', 'INSERT')")
+            assert cur.fetchone()[0] is False
+    finally:
+        conn.close()
+
+
 def test_every_system_delete_list_is_the_same_set():
     """EXACT equality, all four ways (Codex O-D AK4), on executed statements: the SQL
     block, the cutover's grants, its positive verify, and the operator's drift check."""

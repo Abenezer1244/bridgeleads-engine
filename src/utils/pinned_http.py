@@ -20,6 +20,7 @@ its socket stays connected to the address that was checked when it was opened,
 so a later DNS change cannot move it.
 """
 import ipaddress
+import logging
 import socket
 import threading
 import time
@@ -38,6 +39,11 @@ from urllib3.util.connection import _set_socket_options, allowed_gai_family
 from urllib3.util.timeout import _DEFAULT_TIMEOUT
 
 from src.api.middleware.security import _ip_is_blocked
+
+# urllib3 logs the full URL when an answer is malformed (WARNING) and for every request
+# (DEBUG). A webhook's URL can hold the customer's credential; nothing here needs either.
+logging.getLogger("urllib3.connection").setLevel(logging.ERROR)
+logging.getLogger("urllib3.connectionpool").setLevel(logging.INFO)
 
 # The DeadlineGuard active on this thread, if any (requests is synchronous, so the
 # connection is opened on the caller's thread).
@@ -228,6 +234,15 @@ class PinnedAdapter(HTTPAdapter):
     def proxy_manager_for(self, proxy, **proxy_kwargs):
         # Through a proxy the proxy resolves and connects, outside this check.
         raise ValueError("Proxies are not permitted for pinned outbound requests")
+
+
+class NoRedirectSession(requests.Session):
+    """Never prepares a redirect. Its callers pass allow_redirects=False and handle a
+    3xx themselves; requests still prepared ``Response.next`` for one, which
+    reads the redirect's body whole, outside the byte cap."""
+
+    def resolve_redirects(self, *_args, **_kwargs):
+        return iter(())
 
 
 def pinned_session(adapter_cls: type[PinnedAdapter] = PinnedAdapter,

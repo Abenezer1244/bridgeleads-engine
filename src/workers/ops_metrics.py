@@ -48,7 +48,8 @@ BUSY_SIGNUP_RATIO = 0.50  # auth-busy refusals / all signups, with >= SIGNUP_MIN
 SILENT_AFTER_S = 900  # no flush from this API process (or any) for this long
 FORGET_AFTER_S = 7200  # a process silent this long is dropped from the freshness hash
 QUEUE_DEPTH_MAX = 500  # ready messages per Celery queue
-QUEUES = ("celery", "scrape-priority", "scrape", "enrichment")
+QUEUES = ("celery", "scrape-priority", "scrape", "enrichment", "webhooks")
+WEBHOOK_WAIT_MAX_S = {"event": 300, "delivery": 600}  # src/workers/webhooks.backlog_ages
 
 _local_last: dict[tuple[str, str], float] = {}
 
@@ -95,7 +96,8 @@ def _queue_depths(queues=QUEUES) -> dict[str, int]:
 
 def evaluate(now_s: float, short: dict[str, int] | None, long: dict[str, int] | None,
              fresh: dict[str, float] | None, depths: dict[str, int] | None,
-             span: str = "5 min") -> list[tuple[str, str, str, str]]:
+             span: str = "5 min", *,
+             webhooks: dict[str, float] | None = None) -> list[tuple[str, str, str, str]]:
     """The alerts these readings call for, as (severity, kind, subject, body). Pure.
     None for a reading means it was not taken: nothing is judged from it. ``span`` names
     the short window in the text."""
@@ -162,6 +164,11 @@ def evaluate(now_s: float, short: dict[str, int] | None, long: dict[str, int] | 
             alerts.append(("P2", f"queue_depth:{q}", f"Celery queue '{q}' backlog: {depth}",
                            f"{depth} messages are waiting in '{q}' (threshold {QUEUE_DEPTH_MAX}). "
                            "Workers for it may be down or too few."))
+    for what, age in (webhooks or {}).items():
+        if age > WEBHOOK_WAIT_MAX_S[what]:
+            alerts.append(("P2", f"webhook_backlog:{what}", f"Webhook {what} waiting {int(age // 60)} min",
+                           f"The oldest webhook {what} has waited {int(age)} s. Check beat, and that a "
+                           "worker consumes the 'webhooks' queue."))
     return alerts
 
 
@@ -222,8 +229,18 @@ def check_ops_metrics() -> list[tuple[str, str, str, str]]:
         depths = None
         alerts.append(("P2", "queue_depth_unreadable", "Celery queue depth unreadable",
                        f"The ops metrics check could not read the broker ({type(exc).__name__})."))
+    webhooks = None
+    if settings.PUBLIC_API_ENABLED:
+        try:
+            from src.workers.webhooks import backlog_ages
+
+            webhooks = backlog_ages()
+        except Exception as exc:  # noqa: BLE001 - judge the rest anyway
+            _logger.error("ops metrics: webhook backlog unreadable: %s", type(exc).__name__)
+            alerts.append(("P2", "webhook_backlog_unreadable", "Webhook backlog unreadable",
+                           f"The ops metrics check could not read it ({type(exc).__name__})."))
     end = window_end(now_s)
-    found = evaluate(now_s, short, long, fresh, depths, _span(end))
+    found = evaluate(now_s, short, long, fresh, depths, _span(end), webhooks=webhooks)
     if by_minute is not None:
         for e in _past_ends(end):
             found += evaluate(now_s, _sum(by_minute, _window(e)), None, None, None, _span(e))

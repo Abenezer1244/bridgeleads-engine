@@ -3,16 +3,25 @@ import re
 import unicodedata
 import zoneinfo
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from src.config.constants import (
     HEARTBEAT_STALE_MINUTES,
     LEGAL_DOCUMENT_VERSIONS,
     STUCK_CHECK_STATUSES,
     STUCK_STARTED_AT_FALLBACK_MINUTES,
+    WEBHOOK_EVENT_TYPES,
     ZOMBIE_UNSTARTED_MINUTES,
     BatchRunStatus,
     JobStatus,
@@ -593,6 +602,151 @@ class ReauthRequest(BaseModel):
 
 class ApiKeyResponse(BaseModel):
     api_key: str  # Raw key — shown once, then lost
+
+
+# ─── Scoped API keys (src/api/routes/api_keys.py) ────────────────────────────
+# Bounds are the wire limits, checked before the password is; the business rules
+# (allowed scopes, printable name, future expiry) live in src/api/public_keys.py.
+
+class ApiKeyCreateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    name: str = Field(min_length=1, max_length=64)
+    scopes: list[str] = Field(min_length=1, max_length=16)
+    expires_at: datetime | None = None
+    current_password: str = Field(min_length=1, max_length=72)
+
+    @field_validator("scopes")
+    @classmethod
+    def _short_scopes(cls, v: list[str]) -> list[str]:
+        if any(len(x) > 32 for x in v):
+            raise ValueError("unknown scope")
+        return v
+
+
+class ApiKeyItem(BaseModel):
+    id: str
+    name: str
+    prefix: str          # blk_live_<key_id>: enough to recognise a key, useless without the secret
+    scopes: list[str]
+    status: Literal["active", "revoked", "superseded", "expired"]
+    created_at: datetime
+    last_used_at: datetime | None
+    expires_at: datetime | None
+    revoked_at: datetime | None
+
+
+class ApiKeyListResponse(BaseModel):
+    data: list[ApiKeyItem]
+    has_more: bool
+    next_cursor: str | None
+    # False when the plan does not include API access: active keys are then refused.
+    api_access_enabled: bool
+
+
+class ApiKeyIssuedResponse(BaseModel):
+    key: ApiKeyItem
+    token: str  # the whole key, shown once, never stored
+
+
+# ─── Webhook endpoints (src/api/routes/webhook_endpoints.py) ─────────────────
+
+WebhookEventType = Literal[WEBHOOK_EVENT_TYPES]
+WebhookEventTypes = Annotated[
+    list[WebhookEventType], Field(min_length=1, max_length=len(WEBHOOK_EVENT_TYPES)),
+    AfterValidator(lambda v: sorted(set(v)))]
+
+
+def _clean_description(v: str | None) -> str | None:
+    v = " ".join((v or "").split())
+    if not v.isprintable():
+        raise ValueError("must be printable text")
+    return v or None
+
+
+WebhookDescription = Annotated[str | None, Field(max_length=120), AfterValidator(_clean_description)]
+
+
+class WebhookEndpointFields(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    url: str = Field(min_length=1, max_length=2000)
+    event_types: WebhookEventTypes
+    description: WebhookDescription = None
+
+
+class WebhookEndpointCreateRequest(WebhookEndpointFields):
+    current_password: str = Field(min_length=1, max_length=72)
+
+
+class WebhookEndpointUpdateRequest(BaseModel):
+    """Only what is sent changes."""
+    model_config = {"extra": "forbid"}
+
+    event_types: WebhookEventTypes | None = None
+    description: WebhookDescription = None
+    enabled: bool | None = None
+
+    @model_validator(mode="after")
+    def _something_to_change(self):
+        if not self.model_fields_set:
+            raise ValueError("send at least one field")
+        if any(f in self.model_fields_set and getattr(self, f) is None for f in ("event_types", "enabled")):
+            raise ValueError("event_types and enabled cannot be null")
+        return self
+
+
+class WebhookEndpointItem(BaseModel):
+    id: str
+    # Scheme and host only: the path can hold a credential. Null if it cannot be read.
+    url_origin: str | None
+    description: str | None
+    event_types: list[str]
+    enabled: bool
+    disabled_reason: str | None  # user | gone (answered 410) | failing (3 days of failures)
+    failing_since: datetime | None
+    previous_secret_expires_at: datetime | None  # until then both secrets sign
+    created_at: datetime
+
+
+class WebhookEndpointListResponse(BaseModel):
+    data: list[WebhookEndpointItem]
+    max_endpoints: int
+    webhooks_enabled: bool  # false: nothing is sent, and none can be added
+
+
+class WebhookEndpointIssuedResponse(BaseModel):
+    endpoint: WebhookEndpointItem
+    secret: str  # shown once
+
+
+WebhookDeliveryStatus = Literal["pending", "sending", "delivered", "exhausted", "cancelled"]
+
+
+class WebhookDeliveryItem(BaseModel):
+    id: str
+    event_id: str  # the webhook-id header: the same on every attempt
+    event_type: str
+    # sending: being attempted now. exhausted: no attempt left, or answered 410.
+    status: WebhookDeliveryStatus
+    attempts: int  # since the manual retry, if there was one
+    last_status_code: int | None
+    last_error: str | None  # a short code, never the receiver's text
+    next_attempt_at: datetime | None  # pending only
+    delivered_at: datetime | None
+    retried_at: datetime | None  # when it was retried by hand: once per delivery
+    created_at: datetime
+
+
+class WebhookDeliveryListResponse(BaseModel):
+    """Newest first. Kept 30 days, or until the endpoint is deleted."""
+    data: list[WebhookDeliveryItem]
+    has_more: bool
+    next_cursor: str | None
+
+
+class WebhookDeliveryDetail(WebhookDeliveryItem):
+    body: str  # exactly what its requests carry; a cancelled delivery may have sent none
 
 
 # ─── Scraper Configs ──────────────────────────────────────────────────────────

@@ -700,6 +700,7 @@ async def download_account_export(
 SECURITY_EVENTS = (
     "login_success", "password_changed", "password_reset", "mfa_enabled",
     "mfa_disabled", "mfa_breakglass_used", "api_key_created", "api_key_revoked",
+    "api_key_rotated",
     "email_change_requested",
     "email_changed", "session_revoked", "sessions_revoked_others", "logout_all",
     "account_deletion_requested", "account_deletion_restored",

@@ -32,7 +32,7 @@ import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import select, text
+from sqlalchemy import Text, select, text, type_coerce
 
 from src.config import settings
 from src.utils.logger import setup_logger
@@ -55,6 +55,8 @@ scrapers.json   your scrapers: counties, record types, fields, schedules, delive
                 settings (webhook secrets and access tokens are never included)
 batches.json    your batch scrapes
 runs.json       every run, with the lead file it produced (lead_file)
+webhooks.json   your webhook addresses: host, events and status (never the full address
+                or its signing secret)
 legal_acceptances.json  each Terms / Privacy version you accepted, how, and when
 leads/          one CSV per finished run: the same file its Download button gives you
 
@@ -120,7 +122,16 @@ def _build_zip(user_id: str, zip_path: Path) -> None:
     """Write the account's ZIP to zip_path. Raises _TooLargeError over the row cap."""
     from src.api.results_category import download_rows_select
     from src.api.schemas import ScraperConfigResponse
-    from src.db.models import BatchRun, Job, LegalAcceptance, ScraperBatch, ScraperConfig, User
+    from src.api.webhook_endpoints import url_origin
+    from src.db.models import (
+        BatchRun,
+        Job,
+        LegalAcceptance,
+        ScraperBatch,
+        ScraperConfig,
+        User,
+        WebhookEndpoint,
+    )
     from src.db.session import rls_sync_session
     from src.utils.data_exporter import DataExporter
     from src.utils.lead_export import config_export_options
@@ -148,6 +159,14 @@ def _build_zip(user_id: str, zip_path: Path) -> None:
         zf.writestr("scrapers.json", _json(
             [ScraperConfigResponse.model_validate(c).model_dump(mode="json") for c in configs]))
         zf.writestr("batches.json", _json([_batch(b) for b in batches]))
+        zf.writestr("webhooks.json", _json([
+            {"id": w.id, "url_origin": url_origin(w.url), "event_types": w.event_types,
+             "enabled": w.enabled, "disabled_reason": w.disabled_reason, "created_at": w.created_at}
+            for w in db.execute(select(
+                WebhookEndpoint.id, type_coerce(WebhookEndpoint.url, Text).label("url"),
+                WebhookEndpoint.event_types, WebhookEndpoint.enabled, WebhookEndpoint.disabled_reason,
+                WebhookEndpoint.created_at).where(WebhookEndpoint.user_id == user_id)
+                .order_by(WebhookEndpoint.created_at))]))
         acceptances = db.scalars(select(LegalAcceptance)
                                  .where(LegalAcceptance.user_id == user_id)
                                  .order_by(LegalAcceptance.accepted_at)).all()
