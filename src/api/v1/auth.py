@@ -13,7 +13,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,6 +49,9 @@ def require_api_key(scope: str | None = None, *, contacts_param: bool = False):
     if scope is not None and scope not in pk.SCOPES:
         raise ValueError(f"unknown public API scope: {scope}")
     zone = "api_key_write" if scope is not None and scope.endswith(":write") else "api_key_read"
+    # The scope is named here only for the published spec (src/api/v1/openapi.py);
+    # authenticate() below is what enforces it.
+    bearer = Security(_bearer, scopes=[scope] if scope is not None else [])
 
     async def authenticate(request: Request, db: AsyncSession,
                            credentials: HTTPAuthorizationCredentials | None,
@@ -93,7 +96,7 @@ def require_api_key(scope: str | None = None, *, contacts_param: bool = False):
         async def dependency(
             request: Request,
             db: Db,
-            credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+            credentials: HTTPAuthorizationCredentials | None = bearer,
         ) -> pk.AuthenticatedKey:
             return await authenticate(request, db, credentials, None)
         return dependency
@@ -101,7 +104,7 @@ def require_api_key(scope: str | None = None, *, contacts_param: bool = False):
     async def with_contacts(
         request: Request,
         db: Db,
-        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+        credentials: HTTPAuthorizationCredentials | None = bearer,
         include_contacts: bool = False,
     ) -> pk.AuthenticatedKey:
         return await authenticate(request, db, credentials,

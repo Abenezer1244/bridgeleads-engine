@@ -398,3 +398,31 @@ async def connectors(db: AsyncSession):
     yield make
     await db.execute(delete(CountyConnector).where(CountyConnector.id.in_(made)))
     await db.commit()
+
+
+# ─── The published /api/v1 contract ───────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def v1_errors_match_the_spec(request, monkeypatch):
+    """Every error a test_api_v1* test draws from a real route is one its spec lists."""
+    if not request.node.path.name.startswith("test_api_v1"):
+        yield
+        return
+    from src.api.v1 import errors
+    from src.api.v1.openapi import public_openapi
+
+    paths, seen, send = public_openapi()["paths"], set(), errors.envelope
+
+    def recorded(scope, status, code, *args, **kw):
+        path = getattr(scope.get("route"), "path", None)
+        seen.add((path, scope["method"].lower(), status, code))
+        return send(scope, status, code, *args, **kw)
+
+    monkeypatch.setattr(errors, "envelope", recorded)
+    yield
+    for path, method, status, code in seen:
+        if code == "unauthorized":  # a forged website-proxy header, which no customer sends
+            continue
+        if op := paths.get(path, {}).get(method):  # not a probe or an unknown address
+            answer = op["responses"].get(str(status)) or op["responses"].get("default", {})
+            assert code in answer.get("x-error-codes", ()), (method, path, status, code)

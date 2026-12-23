@@ -2,3 +2,4 @@
 # staleness gate (scripts/export_openapi.py --check). Force LF so a Windows
 # checkout (autocrlf) can't introduce CRLF and trip a false STALE.
 schema/openapi.json text eol=lf
+schema/public-openapi.sha256 text eol=lf
