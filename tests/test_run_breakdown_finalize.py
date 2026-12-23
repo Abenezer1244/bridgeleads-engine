@@ -111,7 +111,8 @@ def test_b_reclaims_first_so_stale_a_bills_and_freezes_nothing(finalizing, redis
         seen = _Candidate(id=finalizing["job_id"], status="enriching",
                           retry_count=a.retry_count, started_at=a.started_at,
                           user_id=str(finalizing["user_id"]),
-                          scraper_config_id=str(finalizing["config_id"]))
+                          scraper_config_id=str(finalizing["config_id"]),
+                          last_heartbeat_at=b.get(Job, finalizing["job_id"]).last_heartbeat_at)
         assert _recovery_cas(b, seen, status="pending", started_at=None,
                              records_found=None, retry_count=a.retry_count + 1)
         assert claim_attempt(b, finalizing["job_id"]) is not None
