@@ -19,6 +19,32 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-22 — Guarded test Redis, load-test target adapter, signup retry + batch key (FE)
+
+**Built / Shipped:** BE branch `fix/prelaunch-items-17-21`, FE branch
+`fix/signup-retry-batch-key`. Codex GO on each part.
+- **Tests:** FLUSHDB runs only on a dedicated `TEST_REDIS_URL` (`tests/_redis_safety.py`), which must
+  name a different database number from `REDIS_URL`. CI sets both.
+- **Load harness:** `scripts/loadtest/target.py` replaces the free-form URL. Staging is refused until a
+  target is pinned there in a reviewed commit, and must show a marker row through its API and its database.
+- **FE:** register and verify-email resend a busy refusal; a link whose account exists offers sign-in;
+  each batch launch carries an idempotency key.
+
+**Tried / Decided:** comparing database numbers, not hosts: aliases and forwarded ports cannot defeat it.
+The staging marker is a county_connectors row with no record types, so no product endpoint was needed.
+
+**Failed / Blocked:** a run of the adapter's tests during the long suite, on the same Postgres, deleted
+that suite's users and failed one of its tests: parallel runs need a database each, not only a Redis each.
+
+**Caught & fixed:** (Codex) the guard's own test could flush another database; an edit during a signup retry
+sent the old password; a batch key was lost after an edit or a success; a database password or a
+comma-separated host could send the harness elsewhere.
+
+**Pending / Handoff:** after merge, every local runner needs `TEST_REDIS_URL` and an explicit `REDIS_URL`.
+
+**Facts learned:** with e-mail verification on, the password is hashed at verify-email, so that page, not
+register, gets the "auth-busy" 503.
+
 ## 2026-12-15 → 12-16 — Website compliance audit (delta on 2026-11): legal sub-pages, Terms §3, claims, a11y
 
 **Built / Shipped:** nothing shipped. Local branches `audit/bridgeleads-legal-compliance` in both repos, unpushed.

@@ -21,6 +21,13 @@ globs: tests/**/*.py
   `:5432/`→`:6543/` so a derived one would break sync tests); never point either
   at production. The guard also rejects hostless DSNs and DSNs that smuggle a
   `host`/`dbname`/`service` override in the query string. Never weaken or bypass this guard.
+- **TEST REDIS IS MANDATORY AND GUARDED.** The suite runs FLUSHDB before every test,
+  on `TEST_REDIS_URL` only. `tests/_redis_safety.py::enforce_test_redis()` runs right
+  after the database guard and HARD-ABORTS unless it is `redis://` on a local host with
+  an explicit port and database number, no query string, and a database number that
+  differs from `REDIS_URL`'s (which must also be set in the environment, not only in a
+  `.env`). It then pins `REDIS_URL` to it. Runs that share a Redis server need a
+  database number each, or they flush each other. Never weaken or bypass this guard.
 - **ALEMBIC NEVER READS `.env`.** `alembic/env.py` takes its URL from the process
   environment only, and under `ENVIRONMENT=test` refuses any target that is not the
   validated test DB. A test that needs a migration's `upgrade()`/`downgrade()` drives it

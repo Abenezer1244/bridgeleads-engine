@@ -12,18 +12,16 @@ login session. Across the run window: no users row the run did not get a 201 for
 not exist; a real account hidden from the success list) and passes only if BOTH
 are caught: the positive control that the checker can fail.
 
-Only connects to the local load stack (127.0.0.1:55460); refuses any other host.
+Reads the database of the target the run file names (scripts/loadtest/target.py), read-only.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 from datetime import datetime, timedelta
 
 import psycopg2
-
-DSN = os.environ.get("LOADTEST_PG_DSN", "postgresql://bl:bl_loadtest_only@127.0.0.1:55460/bl_loadtest")
+import target
 
 
 def check(cur, created: list[str], seeded: list[str], start: str, end: str) -> list[str]:
@@ -68,9 +66,10 @@ def main() -> None:
     ap.add_argument("--run", required=True)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
-    if "127.0.0.1:55460" not in DSN:
-        raise SystemExit("refusing: verify_db only reads the local load stack database")
     data = json.loads(open(args.run, encoding="utf-8").read())
+    tgt = target.resolve(data.get("target", "local"))  # runs before the adapter were all local
+    if data.get("target_marker") != tgt.marker:
+        raise SystemExit("refusing: the run was made against another target")
     created, seeded = data["created_user_ids"], data.get("seeded_user_ids", [])
     start, end = data["started_at"], data["ended_at"]
     # every request of the run has returned by ended_at, so only clock skew between
@@ -78,7 +77,10 @@ def main() -> None:
     # scenarios or the window swallows the neighbouring run's accounts
     start = (datetime.fromisoformat(start) - timedelta(seconds=2)).isoformat()
     end = (datetime.fromisoformat(end) + timedelta(seconds=2)).isoformat()
-    with psycopg2.connect(DSN) as conn, conn.cursor() as cur:
+    conn = psycopg2.connect(tgt.dsn)
+    conn.set_session(readonly=True)
+    with conn, conn.cursor() as cur:
+        target.prove_database(cur, tgt.marker)
         if args.self_test:
             if not created:
                 raise SystemExit("self-test needs a run that created accounts")
