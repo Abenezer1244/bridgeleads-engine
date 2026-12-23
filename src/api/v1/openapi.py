@@ -369,6 +369,7 @@ def public_openapi() -> dict:
         "writes_per_minute_per_key": zone_limit("api_key_write")[0],
         "requests_per_minute_per_account": zone_limit("account")[0],
         "requests_per_minute_per_ip": zone_limit("api_preauth_ip")[0],
+        "run_requests_per_minute_per_account": zone_limit("job_requests")[0],
         "run_starts_per_minute_per_account": zone_limit("jobs")[0],
         "creates_per_minute_per_account": zone_limit("writes")[0],
         "webhook_tests_and_retries_per_minute_per_account": zone_limit("webhook_sends")[0],
