@@ -107,6 +107,8 @@ async def test_an_invalid_body_is_refused_without_echoing_it(client, db, busines
 
 @pytest.mark.parametrize("fault", [ValueError("10.0.0.5 S3NTINEL"), OSError("dns S3NTINEL"), "slow"])
 async def test_every_bad_url_gets_the_same_answer(client, db, business_user, monkeypatch, fault):
+    free = we._url_checks._value
+
     def check(_url):
         if fault == "slow":
             time.sleep(1)
@@ -120,6 +122,11 @@ async def test_every_bad_url_gets_the_same_answer(client, db, business_user, mon
     assert (r.status_code, r.json()) == (422, {"detail": (
         "Use a public https:// address on port 443, without a user name, password or fragment.")})
     assert await we.list_endpoints(db, business_user.id) == []
+    for _ in range(500):  # the slow check outlives its answer: it must not free the next test's slot
+        if we._url_checks._value == free:
+            break
+        await asyncio.sleep(0.01)
+    assert we._url_checks._value == free
 
 
 async def test_a_hung_resolver_cannot_pile_up_lookups(client, business_user, monkeypatch):

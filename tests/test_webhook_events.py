@@ -197,7 +197,8 @@ def test_a_webhook_fault_never_undoes_the_run(conn, caplog):
         _set(conn, "jobs", jid, status="done", record_count=5, error_message="JANE DOE")
     row = conn.execute(text("SELECT status, record_count FROM jobs WHERE id = :j"), {"j": jid}).one()
     assert tuple(row) == ("done", 5) and _events(conn, uid) == []
-    [warning] = [r.getMessage() for r in caplog.records if "webhook" in r.getMessage()]
+    [warning] = [r.getMessage() for r in caplog.records  # not the SQL that DEBUG logs
+                 if r.name == "sqlalchemy.dialects.postgresql" and "webhook" in r.getMessage()]
     assert f"webhook event not recorded: jobs.{jid} sqlstate 23514" in warning
     assert "JANE" not in warning and "whsec" not in warning
 
