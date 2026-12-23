@@ -89,8 +89,8 @@ app.conf.beat_schedule = {
         "schedule": 60.0,  # every 1 minute
     },
     "dispatch-webhooks": {
-        # Public API: fan recorded events out and lease due deliveries. No-op while
-        # PUBLIC_API_ENABLED is off. expires: a late tick only repeats the next one.
+        # Public API: fan recorded events out and lease due deliveries. Not scheduled
+        # while the API is off (below). expires: a late tick only repeats the next one.
         "task": "src.workers.webhooks.dispatch_webhooks",
         "schedule": 15.0,
         "options": {"expires": 15},
@@ -542,6 +542,11 @@ app.conf.beat_schedule = {
         "schedule": 120.0,  # every 2 minutes
     },
 }
+
+# Even a no-op tick uses up a worker child's task allowance (start.sh), so while the API
+# is off there is none. The switch must be set on the beat service too.
+if not settings.PUBLIC_API_ENABLED:
+    del app.conf.beat_schedule["dispatch-webhooks"]
 
 
 # ─── Task 1: Dispatch scheduled jobs ─────────────────────────────────────────

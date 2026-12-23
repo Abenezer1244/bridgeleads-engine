@@ -27,7 +27,7 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 **Facts learned:** the ten migrations were rehearsed on a local Supabase Postgres 17 as the non-superuser owner, with the runtime roles in place: 2.3 s, and the grants match the provisioning scripts.
 
-**Pending / Handoff:** enabling it needs legal clearance, `API_KEY_PEPPERS`, and a worker service of its own on the `webhooks` queue (`.env.example`).
+**Pending / Handoff:** enabling it needs the rollout prerequisites, `API_KEY_PEPPERS`, and a worker service of its own on the `webhooks` queue (`.env.example`).
 
 ---
 

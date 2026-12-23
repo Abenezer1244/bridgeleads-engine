@@ -4,3 +4,5 @@
 8a538c82ed427f18659dde54ea30fd04c7b235b3:docs/legal/audit-2026-11/drop/databroker_api-v1.2.0.yaml:curl-auth-header:207
 8a538c82ed427f18659dde54ea30fd04c7b235b3:docs/legal/audit-2026-11/drop/databroker_api-v1.2.0.yaml:curl-auth-header:303
 8a538c82ed427f18659dde54ea30fd04c7b235b3:docs/legal/audit-2026-11/drop/databroker_api-v1.2.0.yaml:curl-auth-header:388
+# The migration file name '195_purge_idempotency_keys', not a key. Reviewed 2026-12-23.
+139aa7b54232b828e95ec18eef39d7a8ec7e6e00:tests/test_public_api_keys.py:generic-api-key:510

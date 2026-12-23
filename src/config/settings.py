@@ -116,8 +116,8 @@ class Settings(BaseSettings):
     API_KEY_PEPPERS: str = Field(default="", repr=False)
     API_KEY_PEPPER_CURRENT_VERSION: str = "v1"
     # The public API (/api/v1). Off: every /api/v1 path answers 404 before any auth or
-    # SQL. On: the boot refuses to start without a valid API key pepper keyring. Owner
-    # decision: stays off until counsel clears API lead access (tasks/todo.md).
+    # SQL. On: the boot refuses to start without a valid API key pepper keyring. Stays
+    # off until the rollout prerequisites are met.
     PUBLIC_API_ENABLED: bool = False
     # The operator half of the privacy-suppression activation guard (Phase 6 design,
     # section 8; src/privacy/activation.py). A rule can be activated only when this

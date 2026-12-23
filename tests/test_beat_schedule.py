@@ -8,6 +8,9 @@ tests replay those boots with a controlled clock against the real schedule objec
 """
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -187,3 +190,14 @@ def test_the_retired_county_cache_writer_stays_retired():
     assert "scrape-county-daily" not in app.conf.beat_schedule
     assert app.conf.beat_schedule["purge-old-records"]["task"] == "src.workers.scheduler.purge_old_records"
     assert importlib.util.find_spec("src.workers.daily_scrape") is None
+
+
+@pytest.mark.parametrize("switch", ["false", "true"])
+def test_webhook_dispatch_is_scheduled_only_while_the_public_api_is_on(switch):
+    """The schedule is built at import, so each case needs a fresh process."""
+    out = subprocess.run(
+        [sys.executable, "-c", "from src.workers.scheduler import app; "
+                               "print('dispatch-webhooks' in app.conf.beat_schedule)"],
+        env={**os.environ, "PUBLIC_API_ENABLED": switch}, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split()[-1] == str(switch == "true")
