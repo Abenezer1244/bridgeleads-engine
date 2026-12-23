@@ -861,9 +861,9 @@ def test_a_backlog_is_measured_and_alerted(accounts, queued):
     _event(uid, created_at=datetime.now(UTC) - timedelta(seconds=400))
     ages = W.backlog_ages()
     assert _get(WebhookDelivery, d).status == "sending" and ages["event"] >= 400 and ages["delivery"] >= 700
-    assert [a[1] for a in evaluate(0, None, None, None, None, ages)] == [
+    assert [a[1] for a in evaluate(0, None, None, None, None, webhooks=ages)] == [
         "webhook_backlog:event", "webhook_backlog:delivery"]
-    assert evaluate(0, None, None, None, None, {"event": 0.0, "delivery": -90.0}) == []
+    assert evaluate(0, None, None, None, None, webhooks={"event": 0.0, "delivery": -90.0}) == []
 
 
 def test_a_lease_is_published_to_the_webhooks_queue(accounts, redis_client):
