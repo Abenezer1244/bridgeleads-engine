@@ -8,6 +8,7 @@ State machine:
 import asyncio
 import json
 import time
+import uuid
 from datetime import datetime
 
 from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
@@ -140,7 +141,7 @@ def _delivery_warning(db, r, job_id: str, message: str) -> None:
                         job_id, type(log_exc).__name__)
 
 
-def _upload_export_with_retry(exporter, local_file, object_key) -> tuple[bool, Exception | None]:
+def _upload_export_with_retry(exporter, local_file, object_key, owned=None) -> tuple[bool, Exception | None]:
     """Upload an export to R2 with bounded retries. Raises only a Celery time limit,
     which belongs to the watchdog's retry path, not to an upload failure.
 
@@ -149,10 +150,18 @@ def _upload_export_with_retry(exporter, local_file, object_key) -> tuple[bool, E
     blips are usually transient, so a few spaced retries recover most of them
     before the caller has to fail the job. Pure (no DB / no file deletion) so it
     can be unit-tested without live R2 or Postgres.
+
+    ``owned()`` is asked before EVERY try: attempts of one job share the object key, so
+    one that lost the job must not write over the winner's file.
     """
+    # shortcut: a process frozen between this check and the end of its PUT can still write
+    # late. Nothing reads the stored file (downloads are built from the database); fence it
+    # in storage, or stop storing it, before anything does.
     last_exc: Exception | None = None
     for attempt in range(1, _R2_UPLOAD_ATTEMPTS + 1):
         try:
+            if owned is not None and not owned():
+                return False, RuntimeError("the attempt no longer owns the job")
             exporter.upload_to_r2(local_file, object_key)
             return True, None
         except Exception as exc:
@@ -246,7 +255,7 @@ def account_charge_block(db, user_id, *, lock: str) -> str | None:
     return account_charge_state(db, user_id, lock=lock)[0]
 
 
-def reserve_job_quota(db, *, job_id: str, user_id, want: int) -> int | None:
+def reserve_job_quota(db, *, job_id: str, user_id, want: int, charge_state=None) -> int | None:
     """RESERVE this job's share of the account's record quota, do not merely read it.
 
     Returns the records granted, or None when this job already holds a
@@ -271,6 +280,7 @@ def reserve_job_quota(db, *, job_id: str, user_id, want: int) -> int | None:
     judged a reservation that waited across ``quota_period_end`` (another job
     reserving, billing settling) against the window that had already ended: the
     old counter, the old limit, and the old window recorded on the job.
+    ``charge_state``: see grant_records.
     """
     # 1. CAS-claim on the JOB. Only the attempt that flips reserved_at from NULL
     #    reserves, so a watchdog re-run of this same job reuses its grant instead
@@ -288,7 +298,8 @@ def reserve_job_quota(db, *, job_id: str, user_id, want: int) -> int | None:
 
     # 1b + 2. The user-locked grant (grant_records below): charge eligibility, lazy
     #    rollover and the atomic grant, judged at one post-lock clock.
-    granted, new_start, reserved_at, block = grant_records(db, user_id=user_id, want=want)
+    granted, new_start, reserved_at, block = grant_records(
+        db, user_id=user_id, want=want, charge_state=charge_state)
     if block:
         _logger.warning(
             "Job %s: account %s froze or ended during the run; granting 0 records",
@@ -317,7 +328,56 @@ def reserve_job_quota(db, *, job_id: str, user_id, want: int) -> int | None:
     return granted
 
 
-def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False):
+def run_grant(db, *, job_id: str, user_id, attempt_token, want: int) -> int:
+    """How many of this run's ``want`` leads the account gets, decided under the job and
+    users row locks (in that order), which the caller holds until it commits the cap.
+
+    Judged on the account as it is NOW: the user the run loaded at its start can be an
+    upgrade, a downgrade or a window end behind. Raises when the attempt lost the job.
+
+    An unlimited account gets everything WITHOUT a reservation and is charged at billing:
+    a retry that finds more leads must not be held to the first attempt's count.
+    """
+    from src.api.quota import effective_records_limit
+    from src.api.quota_window import should_roll
+    from src.db.models import Job, User
+
+    if not attempt_state(db, job_id, user_id, attempt_token).owned:
+        raise RuntimeError("attempt token changed during the plan cap")
+    # One clock for everything below: a second read could cross a grace deadline and freeze
+    # the account after its old reservation was already cleared (Codex).
+    state = block, now = account_charge_state(db, user_id, lock="FOR UPDATE")
+    if block:  # before any reservation an earlier attempt left: billing hands that back
+        _logger.warning(
+            "Job %s: account %s froze or ended during the run; granting 0 records",
+            job_id, user_id,
+        )
+        return 0
+    user = db.get(User, user_id, populate_existing=True)
+    limit = effective_records_limit(user, now)
+    if limit == -1:
+        return want
+    granted = reserve_job_quota(db, job_id=job_id, user_id=user_id, want=want, charge_state=state)
+    if granted is not None:
+        return granted
+    # An earlier attempt of this job reserved. While its window is live the grant is reused, up
+    # to what the plan allows NOW beside the account's other usage (a downgrade may have come
+    # since; billing refunds the rest). One from an ended window was zeroed with it, so this
+    # window's limit decides afresh.
+    job = db.get(Job, job_id, populate_existing=True)
+    if job.quota_period_start is None or (
+        job.quota_period_start == user.quota_period_start and not should_roll(user, now)
+    ):
+        held = int(job.reserved_count or 0)
+        granted = min(held, max(0, limit - (user.records_used - held)))
+        _logger.info("Job %s: quota already reserved (%d) — reusing %d", job_id, held, granted)
+        return granted
+    db.execute(sa_text("UPDATE jobs SET reserved_at = NULL, reserved_count = 0 WHERE id = :j"),
+               {"j": job_id})
+    return reserve_job_quota(db, job_id=job_id, user_id=user_id, want=want, charge_state=state)
+
+
+def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False, charge_state=None):
     """Take up to ``want`` records from the account's quota under the users row lock.
 
     Returns ``(granted, window_start, at, block)``. Shared by reserve_job_quota (a
@@ -330,6 +390,9 @@ def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False):
     and charged for it. A run never reserves on an unlimited plan (it is charged at
     billing), so reserve_job_quota leaves this off and keeps its arithmetic; a late
     delivery is charged here or nowhere, so it turns it on.
+
+    ``charge_state``: the ``account_charge_state`` a caller already read under the users
+    row lock it still holds, so its own decision and the grant share one clock.
     """
     # 1b. The account may still be charged (S4-01, Codex 4a review). The
     #    pre-scrape check is a read, and a freeze or a term end can commit while
@@ -339,7 +402,7 @@ def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False):
     #    every row is capped, so nothing is delivered, billed or traced. `at` is
     #    the clock read under that lock: the decision, the window and the
     #    caller's record all use this one instant.
-    block, at = account_charge_state(db, user_id, lock="FOR UPDATE")
+    block, at = charge_state or account_charge_state(db, user_id, lock="FOR UPDATE")
     if block:
         want = 0
     # 2. Compute the grant and consume it in ONE statement. FOR UPDATE serialises
@@ -864,6 +927,12 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             if decision == "terminalized":
                 _terminal_cleanup(db, job_id, _boot_user_id)
             return False
+
+        def _owns_job() -> bool:
+            """Asked right before an upload; commits, so no lock spans it."""
+            owned = attempt_state(db, job_id, _boot_user_id, attempt_token).owned
+            db.commit()
+            return owned
 
         def _still_ours(landed: bool) -> bool:
             """After a stage write: carry on, or stop this attempt.
@@ -1917,7 +1986,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         }
         exporter = DataExporter()
         local_file = exporter.export(
-            record_dicts, filename=f"job_{job_id[:8]}", fmt=fmt,
+            record_dicts, filename=f"job_{job_id[:8]}_{uuid.uuid4().hex[:8]}", fmt=fmt,
             hidden_fields=hidden_fields, columns=export_columns,
             labels=export_labels, context=export_context,
         )
@@ -1931,7 +2000,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # deliverable" as a job FAILURE instead (see the not-upload_ok branch).
         try:
             upload_ok, upload_exc = _upload_export_with_retry(
-                exporter, local_file, object_key
+                exporter, local_file, object_key, owned=_owns_job
             )
         finally:
             local_file.unlink(missing_ok=True)
@@ -2394,154 +2463,125 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # export would over-deliver. Fail before billing rather than guess —
         # same rule as the enriched re-export below.
         _capped_ids: list[str] = []
-        # EFFECTIVE limit, not the stored one: an Agency subscriber with a
-        # pending downgrade whose window has ended would otherwise skip the cap
-        # block entirely (records_limit == -1), export uncapped, and only then
-        # have settlement roll the window and apply the smaller limit — landing
-        # them at 5000/1000. (Codex)
-        from src.api.quota import effective_records_limit as _eff_limit
+        _cap_error: Exception | None = None
+        if refreshed is None:
+            _cap_error = RuntimeError("post-enrichment refetch failed")
+        else:
+            try:
+                _want = db.execute(
+                    sa_text(
+                        "SELECT count(*) FROM results "
+                        "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
+                        f"  AND is_duplicate = false AND {deliverable_before_cap_sql('results')}"
+                    ),
+                    {"jid": job_id, "uid": str(job.user_id)},
+                ).scalar() or 0
 
-        # An account that froze or ended during the run enters the cap block
-        # whatever its limit (S4-01, Codex 4a review round 2): an unlimited plan
-        # would otherwise skip it and deliver. Inside, the decision is re-made
-        # under the users row lock and grants 0 records. This first read is only
-        # the gate into the block; for an unlimited account that stays live it is
-        # the whole check, so a freeze committed after it and before delivery
-        # (the export that follows) is not caught here.
-        _charge_block = account_charge_block(db, job.user_id, lock="")
-        if _eff_limit(user) != -1 or _charge_block:
-            _cap_error: Exception | None = None
-            if refreshed is None:
-                _cap_error = RuntimeError("post-enrichment refetch failed")
-            else:
-                try:
-                    # RESERVE the quota before capping (reserve_job_quota: lock order,
-                    # window rollover and the watchdog re-run CAS are documented there).
-                    _want = db.execute(
-                        sa_text(
-                            "SELECT count(*) FROM results "
-                            "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
-                            f"  AND is_duplicate = false AND {deliverable_before_cap_sql('results')}"
-                        ),
-                        {"jid": job_id, "uid": str(job.user_id)},
-                    ).scalar() or 0
+                _remaining = run_grant(
+                    db, job_id=job_id, user_id=job.user_id,
+                    attempt_token=attempt_token, want=_want,
+                )
+                # Clear this job's previous marks first: on a watchdog re-run
+                # the ranking must start from the FULL actionable set, or each
+                # pass would renumber the survivors and mark a second batch,
+                # shrinking the delivered set every time.
+                db.execute(
+                    sa_text("UPDATE results SET enrichment_data = (CASE WHEN jsonb_typeof(COALESCE(enrichment_data, '{}')::jsonb) = 'object' THEN COALESCE(enrichment_data, '{}')::jsonb ELSE '{}'::jsonb END - :key)::json WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) AND enrichment_data->>:key = :reason"),
+                    {"jid": job_id, "uid": str(job.user_id),
+                     "key": DELIVERY_EXCLUDED_KEY, "reason": OVER_QUOTA},
+                )
+                # Tax delinquent ranks largest balance first and code violations
+                # open-then-newest (plan_cap.py); others keep party_name, date, id.
+                from src.workers.tasks_helpers.plan_cap import mark_over_quota_rows
 
-                    _remaining = reserve_job_quota(
-                        db, job_id=job_id, user_id=job.user_id, want=_want,
-                    )
-                    if _remaining is None:
-                        # Already reserved (watchdog re-run): reuse the grant.
-                        db.refresh(job)
-                        _remaining = int(job.reserved_count or 0)
-                        _logger.info(
-                            "Job %s: quota already reserved (%d) — reusing",
-                            job_id, _remaining,
-                        )
-                    # Clear this job's previous marks first: on a watchdog re-run
-                    # the ranking must start from the FULL actionable set, or each
-                    # pass would renumber the survivors and mark a second batch,
-                    # shrinking the delivered set every time.
-                    db.execute(
-                        sa_text("UPDATE results SET enrichment_data = (CASE WHEN jsonb_typeof(COALESCE(enrichment_data, '{}')::jsonb) = 'object' THEN COALESCE(enrichment_data, '{}')::jsonb ELSE '{}'::jsonb END - :key)::json WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) AND enrichment_data->>:key = :reason"),
-                        {"jid": job_id, "uid": str(job.user_id),
-                         "key": DELIVERY_EXCLUDED_KEY, "reason": OVER_QUOTA},
-                    )
-                    # Tax delinquent ranks largest balance first and code violations
-                    # open-then-newest (plan_cap.py); others keep party_name, date, id.
-                    from src.workers.tasks_helpers.plan_cap import mark_over_quota_rows
-
+                if _remaining < _want:  # else nothing is past the grant: skip the ranking
                     _capped_ids = mark_over_quota_rows(
                         db, job_id=job_id, user_id=str(job.user_id),
                         remaining=_remaining, record_type=config.record_type,
                     )
-                    if _capped_ids:
-                        # A capped row's SAME-RUN siblings must inherit the
-                        # exclusion (Codex P1). The cap ranks non-duplicates only,
-                        # so a sibling collapsed by collapse_same_run_siblings is
-                        # invisible here — and lists and the batch combined export
-                        # deliberately KEEP duplicates. Without this, a property
-                        # whose survivor was excluded for quota would still be
-                        # delivered through its sibling, unpaid, while the claim
-                        # release below frees the hash for yet another charge.
-                        db.execute(
-                            sa_text(
-                                "UPDATE results sib SET enrichment_data = "
-                                "  (CASE WHEN jsonb_typeof(COALESCE(sib.enrichment_data, '{}')::jsonb) = 'object' "
-                                "        THEN COALESCE(sib.enrichment_data, '{}')::jsonb "
-                                "        ELSE '{}'::jsonb END "
-                                "   || jsonb_build_object(:key, :reason))::json "
-                                "FROM results capped "
-                                "WHERE capped.id = ANY(CAST(:ids AS uuid[])) "
-                                "  AND capped.user_id = CAST(:uid AS uuid) "
-                                "  AND sib.job_id = :jid "
-                                "  AND sib.user_id = CAST(:uid AS uuid) "
-                                "  AND sib.dedup_hash = capped.dedup_hash "
-                                "  AND sib.dedup_hash IS NOT NULL "
-                                "  AND sib.duplicate_reason = 'same_run'"
-                            ),
-                            {"ids": _capped_ids, "uid": str(job.user_id),
-                             "jid": job_id, "key": DELIVERY_EXCLUDED_KEY,
-                             "reason": OVER_QUOTA},
-                        )
-                        # Release the dedup claims of rows we are NOT delivering,
-                        # so a later run (or next month's quota) can still deliver
-                        # them. Keeping the claim would make the lead permanently
-                        # unreachable — the same invariant the re-export failure
-                        # path protects.
-                        # Release what the cap excluded, KEEPING any claim a
-                        # surviving deliverable sibling in this job still needs.
-                        # The statement lives in tasks_helpers/dedup.py so the
-                        # tests can run the real one instead of a copy (Codex).
-                        from src.workers.tasks_helpers.dedup import (
-                            release_capped_dedup_claims,
-                        )
-                        # Only while this attempt still owns the job: the claims are
-                        # keyed by job, which a replacement attempt shares. A lost
-                        # attempt stops here through the cap's own error path.
-                        if not attempt_state(db, job_id, _boot_user_id, attempt_token).owned:
-                            raise RuntimeError("attempt token changed during the plan cap")
-                        release_capped_dedup_claims(
-                            db, str(job.user_id), job_id, _capped_ids
-                        )
-                    db.commit()
-                except Exception as exc:
-                    reraise_time_limit(exc)
-                    db.rollback()
-                    _cap_error = exc
-
-            if _cap_error is not None:
-                _logger.error(
-                    "Job %s: plan cap failed — failing job before billing: %s",
-                    job_id, str(_cap_error)[:200],
-                )
-                try:
-                    db.rollback()
-                    release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
-                    db.commit()
-                except Exception as cleanup_exc:
-                    db.rollback()
-                    _logger.error(
-                        "Job %s: failed to release dedup claims after cap failure: %s",
-                        job_id, str(cleanup_exc)[:200],
+                if _capped_ids:
+                    # A capped row's SAME-RUN siblings must inherit the
+                    # exclusion (Codex P1). The cap ranks non-duplicates only,
+                    # so a sibling collapsed by collapse_same_run_siblings is
+                    # invisible here — and lists and the batch combined export
+                    # deliberately KEEP duplicates. Without this, a property
+                    # whose survivor was excluded for quota would still be
+                    # delivered through its sibling, unpaid, while the claim
+                    # release below frees the hash for yet another charge.
+                    db.execute(
+                        sa_text(
+                            "UPDATE results sib SET enrichment_data = "
+                            "  (CASE WHEN jsonb_typeof(COALESCE(sib.enrichment_data, '{}')::jsonb) = 'object' "
+                            "        THEN COALESCE(sib.enrichment_data, '{}')::jsonb "
+                            "        ELSE '{}'::jsonb END "
+                            "   || jsonb_build_object(:key, :reason))::json "
+                            "FROM results capped "
+                            "WHERE capped.id = ANY(CAST(:ids AS uuid[])) "
+                            "  AND capped.user_id = CAST(:uid AS uuid) "
+                            "  AND sib.job_id = :jid "
+                            "  AND sib.user_id = CAST(:uid AS uuid) "
+                            "  AND sib.dedup_hash = capped.dedup_hash "
+                            "  AND sib.dedup_hash IS NOT NULL "
+                            "  AND sib.duplicate_reason = 'same_run'"
+                        ),
+                        {"ids": _capped_ids, "uid": str(job.user_id),
+                         "jid": job_id, "key": DELIVERY_EXCLUDED_KEY,
+                         "reason": OVER_QUOTA},
                     )
-                    _alert_dedup_release_failed(job_id, _boot_user_id, "plan_cap_failure", cleanup_exc)
-                reason = (
-                    'The lead list could not be re-read after enrichment, so your plan quota could not be applied. No file was delivered and you were not charged. Please run the scraper again; contact support if it keeps failing.' if refreshed is None else 'Your plan quota could not be applied to this run. No file was delivered and you were not charged. Please run the scraper again; contact support if it keeps failing.'
-                )
-                _fail_attempt(reason)
-                return
+                    # Release the dedup claims of rows we are NOT delivering,
+                    # so a later run (or next month's quota) can still deliver
+                    # them. Keeping the claim would make the lead permanently
+                    # unreachable — the same invariant the re-export failure
+                    # path protects.
+                    # Release what the cap excluded, KEEPING any claim a
+                    # surviving deliverable sibling in this job still needs.
+                    # The statement lives in tasks_helpers/dedup.py so the
+                    # tests can run the real one instead of a copy (Codex).
+                    from src.workers.tasks_helpers.dedup import (
+                        release_capped_dedup_claims,
+                    )
+                    release_capped_dedup_claims(
+                        db, str(job.user_id), job_id, _capped_ids
+                    )
+                db.commit()
+            except Exception as exc:
+                reraise_time_limit(exc)
+                db.rollback()
+                _cap_error = exc
 
-            if _capped_ids:
-                _publish_log(
-                    r, job_id, "warning",
-                    f"Plan limit: delivering {_remaining} of "
-                    f"{_remaining + len(_capped_ids)} leads. Upgrade for more.",
-                    db=db,
+        if _cap_error is not None:
+            _logger.error(
+                "Job %s: plan cap failed — failing job before billing: %s",
+                job_id, str(_cap_error)[:200],
+            )
+            try:
+                db.rollback()
+                release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
+                db.commit()
+            except Exception as cleanup_exc:
+                db.rollback()
+                _logger.error(
+                    "Job %s: failed to release dedup claims after cap failure: %s",
+                    job_id, str(cleanup_exc)[:200],
                 )
-                _logger.info(
-                    "Job %s: plan cap excluded %d actionable rows (remaining=%d)",
-                    job_id, len(_capped_ids), _remaining,
-                )
+                _alert_dedup_release_failed(job_id, _boot_user_id, "plan_cap_failure", cleanup_exc)
+            reason = (
+                'The lead list could not be re-read after enrichment, so your plan quota could not be applied. No file was delivered and you were not charged. Please run the scraper again; contact support if it keeps failing.' if refreshed is None else 'Your plan quota could not be applied to this run. No file was delivered and you were not charged. Please run the scraper again; contact support if it keeps failing.'
+            )
+            _fail_attempt(reason)
+            return
+
+        if _capped_ids:
+            _publish_log(
+                r, job_id, "warning",
+                f"Plan limit: delivering {_remaining} of "
+                f"{_remaining + len(_capped_ids)} leads. Upgrade for more.",
+                db=db,
+            )
+            _logger.info(
+                "Job %s: plan cap excluded %d actionable rows (remaining=%d)",
+                job_id, len(_capped_ids), _remaining,
+            )
 
         # ── SKIP TRACE ENQUEUE (once delivery is decided) ────────────────────
         # Only here, after the survivor re-election and the plan cap, which are
@@ -2631,14 +2671,14 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                      if is_actionable(res) and not res.is_duplicate]
                 )
                 enriched_file = exporter.export(
-                    record_dicts, filename=f"job_{job_id[:8]}", fmt=fmt,
+                    record_dicts, filename=f"job_{job_id[:8]}_{uuid.uuid4().hex[:8]}", fmt=fmt,
                     hidden_fields=resolve_hidden_output_fields(config.fields),
                     columns=export_columns,
                     labels=export_labels, context=export_context,
                 )
                 if object_key:
                     upload_ok, upload_exc = _upload_export_with_retry(
-                        exporter, enriched_file, object_key
+                        exporter, enriched_file, object_key, owned=_owns_job
                     )
                     if upload_ok:
                         _logger.info("Re-exported CSV with enriched data")

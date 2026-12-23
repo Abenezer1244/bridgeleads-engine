@@ -476,6 +476,20 @@ def release_quota_reservation(db, job_id: str) -> int:
     keep the row in the beat sweep's result set forever.
     """
     try:
+        # Jobs, then users (every quota writer's order), BEFORE the window is judged: a
+        # rollover that committed while the refund waited for the users row would otherwise
+        # be refunded out of the new window's usage (Codex). NO KEY: the strength of the
+        # refund's own UPDATE, so inserts that reference the user do not wait.
+        held = db.execute(
+            text("SELECT user_id FROM jobs WHERE id = :jid AND reserved_at IS NOT NULL "
+                 "AND billing_applied_at IS NULL AND reserved_count > 0 FOR UPDATE"),
+            {"jid": job_id},
+        ).fetchone()
+        if held is None:
+            db.commit()
+            return 0
+        db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR NO KEY UPDATE"),
+                   {"uid": held.user_id})
         # Exclusive claim. reserved_count is deliberately NOT written here, so
         # RETURNING still yields the original grant.
         row = db.execute(
