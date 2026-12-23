@@ -67,6 +67,7 @@ def _result(job_id: str):
 def test_an_upgrade_to_unlimited_during_the_run_delivers_everything(
         make_job, redis_client, monkeypatch):  # noqa: F811
     job_id = make_job()
+    _set_user(job_id, "records_limit = 1")
     _during_scrape(monkeypatch, lambda: _set_user(job_id, _AGENCY))
     _apply(job_id)
     assert _result(job_id) == ("done", _RECORDS, _RECORDS)
@@ -172,6 +173,7 @@ def test_a_release_that_waits_out_a_rollover_leaves_the_new_window_alone(
             release_quota_reservation(s, job_id)
 
     with SyncSessionLocal() as roll:
+        holder = roll.execute(text("SELECT pg_backend_pid()")).scalar_one()
         roll.execute(text(
             "UPDATE users SET records_used = 7, quota_period_start = quota_period_end, "
             "quota_period_end = quota_period_end + interval '30 days' "
@@ -181,14 +183,18 @@ def test_a_release_that_waits_out_a_rollover_leaves_the_new_window_alone(
         for _ in range(100):  # until the release is blocked on the users row
             time.sleep(0.05)
             with SyncSessionLocal() as s:
-                if s.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = "
-                                  "current_database() AND wait_event_type = 'Lock'")).scalar_one():
+                if s.execute(text("SELECT count(*) FROM pg_stat_activity WHERE "
+                                  ":h = ANY(pg_blocking_pids(pid))"), {"h": holder}).scalar_one():
                     break
         else:
             pytest.fail("the release never waited")
         roll.commit()
         waiting.join(10)
+    assert not waiting.is_alive()
     assert _result(job_id)[2] == 7
+    with SyncSessionLocal() as s:  # the release ran to its end: the ended grant is cleared
+        assert tuple(s.execute(text("SELECT reserved_at, reserved_count FROM jobs WHERE id = :j"),
+                               {"j": job_id}).one()) == (None, 0)
 
 
 def test_a_retry_after_an_upgrade_is_not_held_to_the_old_reservation(
