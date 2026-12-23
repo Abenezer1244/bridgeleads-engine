@@ -13,14 +13,16 @@ optional, so these signals have to come from inside the app.
   before it writes anything, claims the batch id with SET NX (a batch resent after a lost
   reply is never counted twice) and stamps this process's freshness only once the counts
   are in. A failed flush keeps the batch, dropped once its newest minute is older than
-  ``_KEEP_MINUTES``.
+  ``_KEEP_MINUTES``. Drops are remembered until a flush succeeds and written
+  to that minute (field ``lost``), so the checker knows its history has a hole.
 - Freshness: ``FRESH_KEY`` is a hash, one field per API process (host:pid) holding its
   last successful flush. An idle process re-stamps every ``_IDLE_STAMP_S``. A clean
   shutdown removes its field, so the checker can tell a process that stopped flushing
   from one that was deployed away.
 
-Counter fields: total, 5xx, 503, 429, signup (POST /auth/register), signup_5xx, and
-signup_busy (register refused "auth-busy", which the website retries).
+Counter fields: total, 5xx, 503, 429, signup (POST /auth/register), signup_5xx,
+signup_busy (register refused "auth-busy", which the website retries) and lost (batches or
+minutes this process had to drop).
 """
 from __future__ import annotations
 
@@ -44,7 +46,7 @@ _BATCH_KEY = "ops:m:batch:{}"
 _TTL_S = 7200
 _FLUSH_EVERY_S = 15.0
 _IDLE_STAMP_S = 60.0
-_KEEP_MINUTES = 10
+_KEEP_MINUTES = 65  # the hour the checker looks back over, plus its 2-minute lag and a margin
 _SKIP_PATHS = frozenset({"/health", "/ready"})
 _SIGNUP_PATH = "/auth/register"
 PROCESS_ID = f"{socket.gethostname()}:{os.getpid()}"
@@ -52,6 +54,7 @@ PROCESS_ID = f"{socket.gethostname()}:{os.getpid()}"
 _buf: dict[int, dict[str, int]] = {}
 _pending: list[tuple[str, dict[int, dict[str, int]]]] = []  # (batch id, minutes) not yet acked
 _last_stamp = 0.0
+_lost = 0  # batches or minutes dropped and not yet reported to Redis
 # Per request, set by the middleware before the app runs: a mutable dict, so a mark made
 # deeper in the request (even from a task that copied the context) is seen on the way out.
 _marks: contextvars.ContextVar[dict | None] = contextvars.ContextVar("ops_marks", default=None)
@@ -106,11 +109,13 @@ def mark_signup_busy() -> None:
 
 
 def _record(path: str, method: str, status: int, marks: dict) -> None:
+    global _lost
     m = _minute()
     c = _buf.get(m)
     if c is None:
         while len(_buf) >= _KEEP_MINUTES:  # flusher dead: never grow without bound
             del _buf[min(_buf)]
+            _lost += 1
         c = _buf[m] = defaultdict(int)
     c["total"] += 1
     if status >= 500:
@@ -168,7 +173,7 @@ class OpsCounterMiddleware:
 
 def _take() -> None:
     """Move the counters into a new pending batch (no await: atomic on the event loop)."""
-    global _buf
+    global _buf, _lost
     taken, _buf = _buf, {}
     if taken:
         _pending.append((uuid.uuid4().hex, {m: dict(f) for m, f in taken.items()}))
@@ -177,16 +182,21 @@ def _take() -> None:
     for b in stale:
         _pending.remove(b)
     if stale:
+        _lost += len(stale)
         _logger.warning("ops counters: dropped %d unflushed batch(es) older than %d min",
                         len(stale), _KEEP_MINUTES)
 
 
 async def flush_once(client) -> None:
     """One flush: every pending batch, oldest first; stops at the first failure (kept)."""
-    global _last_stamp
+    global _last_stamp, _lost
     _take()
     now = time.time()
     batches = list(_pending)
+    lost = _lost
+    if lost:  # stamped now, not when it was dropped: the checker only looks back an hour. A lost
+        # reply can count it twice, which is harmless: any value means "incomplete"
+        batches.append((uuid.uuid4().hex, {_minute(): {"lost": lost}}))
     if not batches:
         if now - _last_stamp < _IDLE_STAMP_S:
             return
@@ -205,6 +215,7 @@ async def flush_once(client) -> None:
         if _pending and _pending[0][0] == batch_id:
             _pending.pop(0)
         _last_stamp = now
+    _lost -= lost
 
 
 async def run_flusher() -> None:

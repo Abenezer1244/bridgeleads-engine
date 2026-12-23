@@ -9,16 +9,21 @@ Severity: P1 goes to e-mail AND the incident webhook (OPS_ALERT_WEBHOOK_URL, whi
 incident); P2 goes to e-mail only. The severity is the cooldown key, so a P2 never mutes a
 later P1. Each worker process also keeps its own 30-minute minimum per alert, because the
 Redis cooldown sends anyway when Redis is down, which is exactly when this check repeats.
+A failed route starts no such silence: the next check tries it again.
 
-Windows are whole minutes ending at least a minute ago (the API flushes every 15 s). With
-5-minute ticks a minute can fall in two windows or, with beat jitter, in none: accepted for
-rate alerts. Stalled jobs are not checked here: watchdog_stuck_jobs already re-queues
+Windows are whole minutes ending at least a minute ago (the API flushes every 15 s). Every
+check judges every run of 5 minutes in the past hour, so a
+check that expired in the queue, counters that arrived late and an alert that could not be
+delivered are all made good by a later check. Per kind it reports the newest window of the
+worst severity. The look-back is best effort (an hour) and leans on the cooldown being
+longer than that (OPS_ALERT_COOLDOWN_SECONDS, 6 h) not to repeat itself. Stalled jobs are not checked here: watchdog_stuck_jobs already re-queues
 unstarted jobs after 10 minutes and alerts on permanent failure.
 Thresholds are initial values, tuned from real traffic later (docs/loadtest/MONITORING.md).
 """
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
 
 from src.config import settings
 from src.utils import ops_counters
@@ -53,16 +58,29 @@ def window_end(now_s: float) -> int:
     return int(now_s // 60) - 2
 
 
-def _sum(r, minutes: range) -> dict[str, int]:
-    pipe = r.pipeline(transaction=False)
-    for m in minutes:
-        pipe.hgetall(ops_counters.MINUTE_KEY.format(m))
+def _sum(by_minute: dict[int, dict], minutes: range) -> dict[str, int]:
     out: dict[str, int] = {}
-    for h in pipe.execute():
-        for f, v in h.items():
+    for m in minutes:
+        for f, v in by_minute.get(m, {}).items():
             f = f.decode() if isinstance(f, bytes) else f
             out[f] = out.get(f, 0) + int(v)
     return out
+
+
+def _window(end: int) -> range:
+    return range(end - _WINDOW_MIN + 1, end + 1)
+
+
+def _past_ends(end: int) -> range:
+    """The last minute of every earlier 5-minute window in the hour to ``end``, newest first.
+    Every one, not one per 5 minutes: what a check finds must not depend on when it ran, or
+    an alert that failed to send could be gone at the next check."""
+    return range(end - 1, end - _LONG_WINDOW_MIN + _WINDOW_MIN - 1, -1)
+
+
+def _span(end: int) -> str:
+    start, stop = (datetime.fromtimestamp(m * 60, UTC) for m in (end - _WINDOW_MIN + 1, end + 1))
+    return f"{start:%H:%M}-{stop:%H:%M} UTC"
 
 
 def _queue_depths(queues=QUEUES) -> dict[str, int]:
@@ -76,10 +94,11 @@ def _queue_depths(queues=QUEUES) -> dict[str, int]:
 
 
 def evaluate(now_s: float, short: dict[str, int] | None, long: dict[str, int] | None,
-             fresh: dict[str, float] | None,
-             depths: dict[str, int] | None) -> list[tuple[str, str, str, str]]:
+             fresh: dict[str, float] | None, depths: dict[str, int] | None,
+             span: str = "5 min") -> list[tuple[str, str, str, str]]:
     """The alerts these readings call for, as (severity, kind, subject, body). Pure.
-    None for a reading means it could not be taken (that alert is raised by the caller)."""
+    None for a reading means it was not taken: nothing is judged from it. ``span`` names
+    the short window in the text."""
     alerts = []
     if fresh is not None:
         newest = max(fresh.values(), default=None)
@@ -104,26 +123,26 @@ def evaluate(now_s: float, short: dict[str, int] | None, long: dict[str, int] | 
             ratio = five / total
             sev = "P1" if ratio > P1_5XX_RATIO else "P2" if ratio > P2_5XX_RATIO else None
             if sev:
-                alerts.append((sev, "metrics_5xx", f"API 5xx rate {ratio:.1%} over 5 min",
-                               f"{five} of {total} responses were 5xx in the last {_WINDOW_MIN} "
-                               f"min (503: {short.get('503', 0)})."))
+                alerts.append((sev, "metrics_5xx", f"API 5xx rate {ratio:.1%} over {span}",
+                               f"{five} of {total} responses were 5xx over {span} "
+                               f"(503: {short.get('503', 0)})."))
         c429 = short.get("429", 0)
         if c429 >= SPIKE_429_COUNT and total and c429 / total > SPIKE_429_RATIO:
-            alerts.append(("P2", "metrics_429", f"Rate-limit spike: {c429} 429s in 5 min",
-                           f"{c429} of {total} responses were 429 in the last {_WINDOW_MIN} min."))
+            alerts.append(("P2", "metrics_429", f"Rate-limit spike: {c429} 429s in {span}",
+                           f"{c429} of {total} responses were 429 over {span}."))
         signups, busy = short.get("signup", 0), short.get("signup_busy", 0)
         real, fails = signups - busy, short.get("signup_5xx", 0)
         p1_signup = real >= SIGNUP_MIN and fails / real > P1_SIGNUP_FAIL_RATIO
         if p1_signup:
-            alerts.append(("P1", "metrics_signup", f"Signups failing: {fails} of {real} in 5 min",
-                           f"{fails} of {real} signup attempts answered 5xx in the last "
-                           f"{_WINDOW_MIN} min ({busy} auth-busy refusals, which the website "
+            alerts.append(("P1", "metrics_signup", f"Signups failing: {fails} of {real} in {span}",
+                           f"{fails} of {real} signup attempts answered 5xx over "
+                           f"{span} ({busy} auth-busy refusals, which the website "
                            "retries, not counted)."))
         if signups >= SIGNUP_MIN and busy / signups > BUSY_SIGNUP_RATIO:
             alerts.append(("P2", "metrics_signup_busy",
-                           f"Signup capacity: {busy} of {signups} refused busy",
+                           f"Signup capacity: {busy} of {signups} refused busy in {span}",
                            f"{busy} of {signups} signups were refused 'auth-busy' (password-hash "
-                           f"slots full) in the last {_WINDOW_MIN} min. The website retries them; "
+                           f"slots full) over {span}. The website retries them; "
                            "sustained, it means more API capacity (SIGNUP_HASH_SLOTS / replicas)."))
         if long is not None and not p1_signup:  # the hour catches slow failures at any volume
             l_real = long.get("signup", 0) - long.get("signup_busy", 0)
@@ -133,6 +152,11 @@ def evaluate(now_s: float, short: dict[str, int] | None, long: dict[str, int] | 
                                f"Signups failing: {l_fails} of {l_real} in 60 min",
                                f"{l_fails} of {l_real} signup attempts answered 5xx in the last "
                                f"{_LONG_WINDOW_MIN} min (auth-busy refusals not counted)."))
+    if long is not None and long.get("lost"):
+        alerts.append(("P2", "metrics_data_loss", "API metrics incomplete",
+                       f"API processes could not reach Redis for over {ops_counters._KEEP_MINUTES} "
+                       f"min and dropped counters ({long['lost']} batch(es) or minute(s)). "
+                       "Failures from that time may have raised no alert: check the API logs."))
     for q, depth in (depths or {}).items():
         if depth > QUEUE_DEPTH_MAX:
             alerts.append(("P2", f"queue_depth:{q}", f"Celery queue '{q}' backlog: {depth}",
@@ -142,13 +166,17 @@ def evaluate(now_s: float, short: dict[str, int] | None, long: dict[str, int] | 
 
 
 def _read_counters(now_s: float):
+    """(newest 5 min, last hour, freshness, the hour minute by minute)"""
     import redis as sync_redis
 
     end = window_end(now_s)
     r = sync_redis.from_url(settings.REDIS_URL, **settings.redis_kwargs())
     try:
-        short = _sum(r, range(end - _WINDOW_MIN + 1, end + 1))
-        long = _sum(r, range(end - _LONG_WINDOW_MIN + 1, end + 1))
+        hour = range(end - _LONG_WINDOW_MIN + 1, end + 1)
+        pipe = r.pipeline(transaction=False)
+        for m in hour:
+            pipe.hgetall(ops_counters.MINUTE_KEY.format(m))
+        by_minute = dict(zip(hour, pipe.execute(), strict=True))
         fresh = {}
         for p, ts in r.hgetall(ops_counters.FRESH_KEY).items():
             p = p.decode() if isinstance(p, bytes) else p
@@ -158,17 +186,20 @@ def _read_counters(now_s: float):
                 fresh[p] = float(ts)
     finally:
         r.close()
-    return short, long, fresh
+    return _sum(by_minute, _window(end)), _sum(by_minute, hour), fresh, by_minute
 
 
 def _send(sev: str, kind: str, subject: str, body: str, now_s: float) -> None:
-    from src.workers.ops_alerts import send_ops_alert
+    from src.workers.ops_alerts import _send_and_record
 
     last = _local_last.get((kind, sev))
     if last is not None and now_s - last < _LOCAL_MIN_INTERVAL_S:
         return  # this process sent it recently (the Redis cooldown may be down too)
-    _local_last[(kind, sev)] = now_s
-    send_ops_alert(kind, sev, f"[{sev}] {subject}", body, webhook=sev == "P1")
+    results = _send_and_record(kind, sev, f"[{sev}] {subject}", body, webhook=sev == "P1")
+    # shortcut: one silence for both routes, so with the Redis cooldown ALSO failing a P1 whose
+    # webhook keeps failing re-sends its e-mail every check; split it per route if that happens
+    if "fail" not in results.values():
+        _local_last[(kind, sev)] = now_s
 
 
 def check_ops_metrics() -> list[tuple[str, str, str, str]]:
@@ -177,10 +208,10 @@ def check_ops_metrics() -> list[tuple[str, str, str, str]]:
     now_s = time.time()
     alerts: list[tuple[str, str, str, str]] = []
     try:
-        short, long, fresh = _read_counters(now_s)
+        short, long, fresh, by_minute = _read_counters(now_s)
     except Exception as exc:  # noqa: BLE001 - the store itself is the incident
         _logger.error("ops metrics: counters unreadable: %s", type(exc).__name__)
-        short = long = fresh = None
+        short = long = fresh = by_minute = None
         alerts.append(("P2", "metrics_store", "API metrics unreadable",
                        f"The ops metrics check could not read Redis ({type(exc).__name__}). "
                        "Rate alerts are blind until it can."))
@@ -191,11 +222,20 @@ def check_ops_metrics() -> list[tuple[str, str, str, str]]:
         depths = None
         alerts.append(("P2", "queue_depth_unreadable", "Celery queue depth unreadable",
                        f"The ops metrics check could not read the broker ({type(exc).__name__})."))
-    alerts += evaluate(now_s, short, long, fresh, depths)
+    end = window_end(now_s)
+    found = evaluate(now_s, short, long, fresh, depths, _span(end))
+    if by_minute is not None:
+        for e in _past_ends(end):
+            found += evaluate(now_s, _sum(by_minute, _window(e)), None, None, None, _span(e))
+    worst: dict[str, tuple[str, str, str, str]] = {}  # per kind; the newest window comes first
+    for a in found:
+        if a[1] not in worst or a[0] < worst[a[1]][0]:  # "P1" < "P2"
+            worst[a[1]] = a
+    alerts += worst.values()
     for sev, kind, subject, body in alerts:
         try:
             _send(sev, kind, subject, body, now_s)
-        except Exception as exc:  # noqa: BLE001 - send_ops_alert never raises; belt and braces
+        except Exception as exc:  # noqa: BLE001 - it never raises; belt and braces
             _logger.error("ops metrics: send failed [%s]: %s", kind, type(exc).__name__)
     _logger.info("ops metrics: %s, queues %s, %d alert(s)", short, depths, len(alerts))
     return alerts
