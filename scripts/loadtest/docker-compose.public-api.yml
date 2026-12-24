@@ -73,6 +73,7 @@ services:
     <<: *app
     command: python /lt/public_api_worker.py worker ${LT_WORKER_CONCURRENCY:-2}
     environment: {<<: *env, PYTHONPATH: /app}
+    depends_on: [receiver]  # it looks up that address once
     cpus: 1.0
     mem_limit: 1g
 
@@ -84,3 +85,4 @@ services:
     <<: *app
     command: sleep infinity
     environment: {<<: *env, PYTHONPATH: "/app:/lt"}
+    depends_on: [api, worker]

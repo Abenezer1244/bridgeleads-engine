@@ -122,3 +122,16 @@ faults stop and start the stack's own containers: run them on the local stack on
 Every scenario except the isolation ones also runs a `health-probe` (GET /health every 50 ms): its latency is how long the
 API's event loop is blocked for everyone. Each virtual user gets its own client IP through the
 BFF assertion headers, the way Vercel-proxied traffic is keyed in production.
+
+## Public API and customer webhooks (`public_api.py`)
+A second, separate stack (`bl-v1load`): no internet, no published port, a real webhook sender and
+a stand-in customer server. `up` starts with a fresh database and `down` deletes it.
+```bash
+docker build -t bl-v1load:latest .
+python scripts/loadtest/public_api.py up --pool 5 --concurrency 4
+python scripts/loadtest/public_api.py run hooks-slow --out result.json
+python scripts/loadtest/public_api.py down
+```
+Scenarios: `reads-<clients>`, `creates`, `limits`, `hooks-burst`, `hooks-slow` (some servers never
+answer), `hooks-backlog`, `hooks-retry`. A run exits 1 if a check fails. The limits above apply:
+compare two versions with it, do not read production capacity from it.
