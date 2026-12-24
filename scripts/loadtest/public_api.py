@@ -78,7 +78,9 @@ def _ours() -> None:
     def ask(*args: str) -> str:
         return subprocess.run(["docker", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
 
-    host = os.environ.get("DOCKER_HOST") or ask("context", "inspect", "-f", "{{.Endpoints.docker.Host}}").strip()
+    chosen = os.environ.get("DOCKER_CONTEXT")  # wins over DOCKER_HOST, as in docker itself
+    host = (not chosen and os.environ.get("DOCKER_HOST")) or ask(
+        "context", "inspect", "-f", "{{.Endpoints.docker.Host}}", *([chosen] if chosen else [])).strip()
     if not host.startswith(("npipe://", "unix://")):
         sys.exit("refusing: Docker is not on this machine")
     started_by = ask("ps", "-a", "--filter", "label=com.docker.compose.project=bl-v1load",
@@ -500,7 +502,7 @@ def _seen() -> list[dict]:
     return httpx.get("http://receiver:9000/seen", trust_env=False, timeout=30).json()
 
 
-def _hooks(cohorts: list[tuple[int, int, str]], watch: str, limit_s: float) -> tuple[dict, list[dict]]:
+def _hooks(cohorts: list[tuple[int, int, str]], watch: str, limit_s: float) -> tuple[dict, list[dict], list[dict]]:
     """End every run at once, then wait until the `watch` cohort is delivered."""
     from run import pct
 
@@ -534,36 +536,40 @@ def _hooks(cohorts: list[tuple[int, int, str]], watch: str, limit_s: float) -> t
               "checks": {"every ended run recorded an event": events == sum(n * e for n, e, _ in cohorts),
                          "all delivered": got == want,
                          "each event reached its own customer once": sorted(ok) == _owed(watched, watch)}}
-    return result, seen
+    return result, seen, accounts
 
 
 def hooks_burst() -> dict:
-    result, _ = _hooks([(50, 10, "fast")], "fast", 180)
+    result, _, _ = _hooks([(50, 10, "fast")], "fast", 180)
     result["checks"]["95% within a minute"] = result["wait_s"][95] <= 60
     return result
 
 
 def hooks_slow() -> dict:
-    result, _ = _hooks([(50, 10, "fast"), (5, 10, "hang")], "fast", 180)
+    result, _, accounts = _hooks([(50, 10, "fast"), (5, 10, "hang")], "fast", 180)
     result["checks"]["95% within a minute"] = result["wait_s"][95] <= 60
     time.sleep(35)  # each finished send starts the next: the slow ones go on alone
-    first, sent = {}, sorted((s["at"], s["path"]) for s in _seen() if s["status"] is None)
+    # only this run's five; the receiver remembers earlier runs
+    hanging = dict(_sql("SELECT '/hang/' || user_id, id::text FROM webhook_endpoints "
+                        "WHERE user_id::text = ANY(:u)", u=[a["uid"] for a in accounts if a["mode"] == "hang"]))
+    first, sent = {}, sorted((s["at"], s["path"]) for s in _seen() if s["path"] in hanging)
     for at, path in sent:
         first.setdefault(path, at)
-    known = max(first.values()) + 11  # the last first attempt has timed out: all are marked
+    known = max(first.values(), default=0) + 11  # the last first attempt has timed out: all are marked
     alone = [at for at, _ in sent if at > known]
     gaps = [b - a for a, b in zip(alone, alone[1:], strict=False)]
     result["slow"] = {"attempts": len(sent), "after_all_were_marked": len(alone),
                       "gaps_s": [round(g, 1) for g in gaps]}
-    marked = _sql("SELECT count(*) FROM webhook_endpoints WHERE slow_until > now()")[0][0]
-    late = _sql("SELECT count(*) FROM webhook_deliveries WHERE last_error = 'timeout'")[0][0]
-    result["checks"] |= {"all 5 were tried, timed out and were marked": len(first) == 5 == marked and late >= 5,
+    late = {r[0] for r in _sql("SELECT DISTINCT e.id::text FROM webhook_endpoints e JOIN webhook_deliveries d "
+                               "ON d.endpoint_id = e.id AND d.last_error = 'timeout' WHERE e.slow_until > now()")}
+    result["checks"] |= {"each of the 5 was tried, timed out and was marked":
+                             len(hanging) == 5 and set(first) == set(hanging) and late == set(hanging.values()),
                          "then one slow delivery at a time, and never none": len(gaps) >= 2 and all(9 < g < 16 for g in gaps)}
     return result
 
 
 def hooks_retry() -> dict:
-    result, seen = _hooks([(50, 4, "flaky")], "flaky", 180)
+    result, seen, _ = _hooks([(50, 4, "flaky")], "flaky", 180)
     tries: dict[tuple[str, str], list[float]] = {}
     for s in seen:
         tries.setdefault((s["path"], s["event"]), []).append(s["at"])
