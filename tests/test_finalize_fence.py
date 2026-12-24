@@ -74,9 +74,11 @@ def run(starter_user, scraper_config):
 def _requeue(run, observed: AttemptToken, observed_status="enriching") -> bool:
     """The watchdog's own guarded re-queue of the attempt it observed."""
     with SyncSessionLocal() as b:
+        beat = b.get(Job, run["job_id"]).last_heartbeat_at
         seen = _Candidate(id=run["job_id"], status=observed_status,
                           retry_count=observed.retry_count, started_at=observed.started_at,
-                          user_id=str(run["user_id"]), scraper_config_id=str(run["config_id"]))
+                          user_id=str(run["user_id"]), scraper_config_id=str(run["config_id"]),
+                          last_heartbeat_at=beat)
         return _recovery_cas(b, seen, status="pending", started_at=None,
                              retry_count=observed.retry_count + 1, records_found=None,
                              last_heartbeat_at=None)
@@ -612,8 +614,11 @@ def test_every_status_and_fail_write_in_run_scrape_job_carries_the_token():
     # hold, 2026-10-25; the sixth: the post-enrichment privacy check, Phase 6 P5f; the
     # seventh: the Snohomish strict-qualification prep, phase 2b, 2026-11-30).
     assert body.count("release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)") == 7
-    cap = body[body.index("release_capped_dedup_claims(") - 400:body.index("release_capped_dedup_claims(")]
-    assert "attempt_state(db, job_id, _boot_user_id, attempt_token).owned" in cap
+    # The cap opens with run_grant, which checks the token under the job row lock and holds
+    # it to the commit (test_run_plan_change: a replaced attempt changes no quota mark).
+    grant = body.index("run_grant(")
+    assert "attempt_token=attempt_token" in body[grant:grant + 200]
+    assert "db.commit()" not in body[grant:body.index("release_capped_dedup_claims(")]
 
 
 def test_an_unexplained_done_cas_miss_raises_and_releases_nothing(run, redis_client, monkeypatch):

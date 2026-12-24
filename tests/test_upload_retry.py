@@ -6,6 +6,8 @@ run_scrape_job can fail the job loudly instead. Real R2 is an external paid API,
 so the exporter is a hand-rolled stub (no network) — the rule's external-API
 exception to the no-mocks policy.
 """
+import pytest
+
 import src.workers.tasks as tasks
 
 
@@ -48,3 +50,14 @@ def test_upload_gives_up_after_all_attempts(monkeypatch):
     assert ok is False
     assert isinstance(exc, RuntimeError)
     assert exp.calls == tasks._R2_UPLOAD_ATTEMPTS  # bounded, no infinite loop
+
+
+@pytest.mark.parametrize("owned_until", [0, 1], ids=["before_the_first_try", "between_tries"])
+def test_an_attempt_that_lost_the_job_stops_uploading(monkeypatch, owned_until):
+    monkeypatch.setattr(tasks.time, "sleep", lambda *_: None)
+    exp = _FlakyExporter(fail_times=1)
+    ok, exc = tasks._upload_export_with_retry(
+        exp, "leads.csv", "exports/u/j/leads.csv", owned=lambda: exp.calls < owned_until)
+    assert ok is False
+    assert "no longer owns" in str(exc)
+    assert exp.calls == owned_until
