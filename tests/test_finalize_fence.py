@@ -878,6 +878,11 @@ def test_an_early_return_on_a_cancelled_job_hands_back_its_reservation_and_claim
 
 
 def test_an_early_return_on_a_lost_job_releases_nothing(rerun, monkeypatch):
+    from src.workers import tasks
+
+    # The loser is silent, as when the watchdog takes a job: a beat landing between the
+    # re-queue's read and its write rightly keeps the job, and this test is about losing it.
+    monkeypatch.setattr(tasks.HeartbeatThread, "start", lambda self, _started_at: self)
     box = {}
     _run_scrape_job_racing(rerun, monkeypatch, lambda: _requeue_live_claim(rerun, box))
 

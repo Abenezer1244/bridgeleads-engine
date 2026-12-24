@@ -23,6 +23,10 @@ optional, so these signals have to come from inside the app.
 Counter fields: total, 5xx, 503, 429, signup (POST /auth/register), signup_5xx,
 signup_busy (register refused "auth-busy", which the website retries) and lost (batches or
 minutes this process had to drop).
+Public API (/api/v1), also in the totals above: v1, v1_5xx, v1_401, v1_429, v1_slow,
+v1_query_timeout, and per operation (a route's function name, never a path)
+v1:<operation>:n / :ms / :4xx / :5xx.
+Customer webhooks, added by the worker (``add``): see src/workers/webhooks.py.
 """
 from __future__ import annotations
 
@@ -34,6 +38,10 @@ import socket
 import time
 import uuid
 from collections import defaultdict
+
+import redis as sync_redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from src.config import settings
 from src.utils.logger import setup_logger
@@ -49,11 +57,16 @@ _IDLE_STAMP_S = 60.0
 _KEEP_MINUTES = 65  # the hour the checker looks back over, plus its 2-minute lag and a margin
 _SKIP_PATHS = frozenset({"/health", "/ready"})
 _SIGNUP_PATH = "/auth/register"
+_WORKER_TIMEOUT_S = 0.5  # per socket step: counting must not hold up a webhook
+_WORKER_PAUSE_S = 60.0  # after a failure, count nothing for this long
+SLOW_MS = 2000  # a public API request this long counts as slow
 PROCESS_ID = f"{socket.gethostname()}:{os.getpid()}"
 
 _buf: dict[int, dict[str, int]] = {}
 _pending: list[tuple[str, dict[int, dict[str, int]]]] = []  # (batch id, minutes) not yet acked
 _last_stamp = 0.0
+_worker_client: sync_redis.Redis | None = None
+_worker_paused_until = 0.0
 _lost = 0  # batches or minutes dropped and not yet reported to Redis
 # Per request, set by the middleware before the app runs: a mutable dict, so a mark made
 # deeper in the request (even from a task that copied the context) is seen on the way out.
@@ -108,6 +121,37 @@ def mark_signup_busy() -> None:
         marks["busy"] = True
 
 
+def mark(**values) -> None:
+    """Notes about this request for its counters. Never raises."""
+    marks = _marks.get()
+    if marks is not None:
+        marks.update(values)
+
+
+def add(fields: dict[str, int]) -> None:
+    """Add to the current minute from a worker. Best effort: a count that cannot be stored is
+    dropped, never retried (it may have been applied), and never fails the caller. After a
+    failure nothing is counted for a minute, so a stalled Redis costs one short wait."""
+    global _worker_client, _worker_paused_until
+    fields = {f: int(v) for f, v in fields.items() if v}
+    if not fields or time.monotonic() < _worker_paused_until:
+        return
+    try:
+        if _worker_client is None:
+            _worker_client = sync_redis.from_url(
+                settings.REDIS_URL, **settings.redis_kwargs(), socket_timeout=_WORKER_TIMEOUT_S,
+                socket_connect_timeout=_WORKER_TIMEOUT_S, retry=Retry(NoBackoff(), 0))
+        key = MINUTE_KEY.format(_minute())
+        pipe = _worker_client.pipeline(transaction=True)
+        for f, v in fields.items():
+            pipe.hincrby(key, f, v)
+        pipe.expire(key, _TTL_S)
+        pipe.execute()
+    except (sync_redis.RedisError, OSError, ValueError) as exc:  # ValueError: a bad URL
+        _worker_paused_until = time.monotonic() + _WORKER_PAUSE_S
+        _logger.warning("ops counters: %s not counted: %s", ", ".join(fields), type(exc).__name__)
+
+
 def _record(path: str, method: str, status: int, marks: dict) -> None:
     global _lost
     m = _minute()
@@ -130,6 +174,22 @@ def _record(path: str, method: str, status: int, marks: dict) -> None:
             c["signup_busy"] += 1
         elif status >= 500:
             c["signup_5xx"] += 1
+    op = marks.get("v1_op")
+    if op is not None:
+        ms = marks["v1_ms"]
+        c["v1"] += 1
+        c[f"v1:{op}:n"] += 1
+        c[f"v1:{op}:ms"] += ms
+        if ms >= SLOW_MS:
+            c["v1_slow"] += 1
+        if marks.get("query_timeout"):
+            c["v1_query_timeout"] += 1
+        if status in (401, 429):
+            c[f"v1_{status}"] += 1
+        if status >= 500:
+            c["v1_5xx"] += 1
+        if status >= 400:
+            c[f"v1:{op}:{'5xx' if status >= 500 else '4xx'}"] += 1
 
 
 class OpsCounterMiddleware:
