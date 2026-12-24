@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from fastapi import HTTPException
 from sqlalchemy import text
 
@@ -16,6 +17,7 @@ from src.api.v1 import errors, scraper_create, scrapers, webhooks
 from src.api.v1.openapi import ERRORS, EVENTS, OPERATIONS, Error, public_openapi
 from src.config.constants import WEBHOOK_EVENT_TYPES
 from src.utils.webhooks import event_body
+from tests.conftest import _mismatch
 from tests.test_api_v1 import _bearer, _key, enabled  # noqa: F401 (enabled is a fixture)
 from tests.test_webhook_events import (  # noqa: F401 (conn is a fixture)
     _batch_run,
@@ -139,3 +141,36 @@ def test_recorded_events_have_the_published_shape(conn):  # noqa: F811
     assert {e.type for e in recorded} == set(EVENTS)
     for e in recorded:
         _published(e.type, e.data)
+
+
+def test_the_spec_is_a_valid_openapi_document():
+    from fastapi.openapi.models import OpenAPI, PathItem
+    from pydantic import ValidationError
+
+    spec = public_openapi()
+    OpenAPI.model_validate(spec)
+    for item in spec["paths"].values():  # which the whole model takes as anything
+        PathItem.model_validate(item)
+    leads = spec["paths"]["/leads"]
+    leads["get"]["parameters"].append({"name": "x", "schema": {"type": "string"}})
+    with pytest.raises(ValidationError) as broken:
+        PathItem.model_validate(leads)
+    assert any("parameters" in e["loc"] and "in" in e["loc"] for e in broken.value.errors())
+
+
+@pytest.mark.parametrize("value, wrong", [
+    ({"a": 1}, None), ({"a": None}, None), ({"a": 1, "b": [{"c": "x"}]}, None),
+    (None, "body: not object"), ("x", "body: not object"), ([], "body: not object"),
+    ({}, "body: ['a']"), ({"a": 1, "z": 1}, "body: ['z']"), ({"a": "1"}, "body.a: not integer"),
+    ({"a": True}, "body.a: not integer"), ({"a": 1, "b": {}}, "body.b: not array"),
+    ({"a": 1, "b": [{}]}, "body.b[]: ['c']"),
+    ({"a": 1, "b": [{"c": "y"}]}, "body.b[].c: not in the published list"),
+])
+def test_the_answer_check_finds_what_differs(value, wrong):
+    schemas = {
+        "A": {"type": "object", "required": ["a"], "properties": {
+            "a": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+            "b": {"type": "array", "items": {"$ref": "#/components/schemas/B"}}}},
+        "B": {"type": "object", "required": ["c"], "properties": {
+            "c": {"type": "string", "enum": ["x"]}}}}
+    assert _mismatch(value, {"$ref": "#/components/schemas/A"}, schemas) == wrong

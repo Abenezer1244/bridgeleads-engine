@@ -27,6 +27,7 @@ from tests._redis_safety import enforce_test_redis
 
 TEST_REDIS_URL = enforce_test_redis()
 
+import json
 import uuid
 
 import pytest
@@ -402,27 +403,93 @@ async def connectors(db: AsyncSession):
 
 # ─── The published /api/v1 contract ───────────────────────────────────────────
 
+_JSON_TYPES = {"object": dict, "array": list, "string": str, "integer": int,
+               "number": (int, float), "boolean": bool, "null": type(None)}
+
+
+def _mismatch(value, schema: dict, schemas: dict, at: str = "body") -> str | None:
+    """Where an answer is of another type than the published schema, has a field it lacks,
+    or lacks one it requires."""
+    if ref := schema.get("$ref"):
+        schema = schemas[ref.rsplit("/", 1)[1]]
+    if options := schema.get("anyOf"):
+        found = [_mismatch(value, o, schemas, at) for o in options]
+        return None if None in found else found[0]
+    kind = schema.get("type")
+    if kind and (not isinstance(value, _JSON_TYPES[kind])
+                 or isinstance(value, bool) != (kind == "boolean")):
+        return f"{at}: not {kind}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{at}: not in the published list"
+    if isinstance(value, dict) and "properties" in schema:
+        if odd := set(value) - set(schema["properties"]) | set(schema.get("required", ())) - set(value):
+            return f"{at}: {sorted(odd)}"
+        inside = [(f"{at}.{k}", v, schema["properties"][k]) for k, v in value.items()]
+    elif isinstance(value, list):
+        inside = [(f"{at}[]", v, schema["items"]) for v in value]
+    else:
+        return None
+    return next((m for where, v, sub in inside if (m := _mismatch(v, sub, schemas, where))), None)
+
+
 @pytest.fixture(autouse=True)
-def v1_errors_match_the_spec(request, monkeypatch):
-    """Every error a test_api_v1* test draws from a real route is one its spec lists."""
+def v1_answers_match_the_spec(request, monkeypatch):
+    """Every answer a test_api_v1* test draws from a real route is one its spec describes:
+    the status and the error code, and the fields of a success."""
     if not request.node.path.name.startswith("test_api_v1"):
         yield
         return
     from src.api.v1 import errors
     from src.api.v1.openapi import public_openapi
 
-    paths, seen, send = public_openapi()["paths"], set(), errors.envelope
+    spec, seen, answers = public_openapi(), set(), []
+    paths, send, call = spec["paths"], errors.envelope, errors.PublicApiEdge.__call__
+
+    def note(scope, status, code):
+        # A forged website-proxy header, which no customer sends, is refused in its own way.
+        if not (code == "unauthorized" and any(k == b"x-bl-bff-secret" for k, _ in scope["headers"])):
+            seen.add((getattr(scope.get("route"), "path", None), scope["method"].lower(), status, code))
 
     def recorded(scope, status, code, *args, **kw):
-        path = getattr(scope.get("route"), "path", None)
-        seen.add((path, scope["method"].lower(), status, code))
+        note(scope, status, code)
         return send(scope, status, code, *args, **kw)
 
+    async def watched(self, scope, receive, send_):
+        status, body = None, b""
+
+        async def _send(message):
+            nonlocal status, body
+            status = message.get("status", status)
+            body += message.get("body", b"")
+            await send_(message)
+
+        await call(self, scope, receive, _send)
+        if scope["type"] != "http" or status is None or not (route := scope.get("route")):
+            return  # an address with no route
+        if status >= 400:  # also one that did not go through envelope()
+            note(scope, status, json.loads(body)["error"]["code"])
+        else:
+            answers.append((route.path, scope["method"].lower(), status, body))
+
     monkeypatch.setattr(errors, "envelope", recorded)
+    monkeypatch.setattr(errors.PublicApiEdge, "__call__", watched)
     yield
     for path, method, status, code in seen:
-        if code == "unauthorized":  # a forged website-proxy header, which no customer sends
+        if path is None or path.startswith("/_probe/"):  # an unknown address, or a test's own route
             continue
-        if op := paths.get(path, {}).get(method):  # not a probe or an unknown address
+        if op := paths.get(path, {}).get(method):  # a wrong method matches the route, not the spec
             answer = op["responses"].get(str(status)) or op["responses"].get("default", {})
             assert code in answer.get("x-error-codes", ()), (method, path, status, code)
+        else:
+            assert path in paths and status == 405, (method, path, status, code)
+    for path, method, status, body in answers:
+        if path.startswith("/_probe/"):
+            continue
+        op = paths.get(path, {}).get(method)
+        assert op and str(status) in op["responses"], (method, path, status)
+        content = op["responses"][str(status)].get("content")
+        assert bool(content) == bool(body), (method, path, status)
+        if content:
+            wrong = _mismatch(json.loads(body), content["application/json"]["schema"],
+                              spec["components"]["schemas"])
+            assert wrong is None, (method, path, status, wrong)
