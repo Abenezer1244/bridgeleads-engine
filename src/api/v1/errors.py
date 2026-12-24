@@ -20,6 +20,7 @@ once, so it never reaches the dashboard app's own 500 handler.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from contextlib import asynccontextmanager
 
@@ -42,6 +43,7 @@ from src.api.middleware.database_unavailable import (
 )
 from src.config import settings
 from src.utils.error_tracking import tag_request_ref
+from src.utils.ops_counters import mark
 
 _logger = logging.getLogger("api.v1")
 
@@ -117,6 +119,7 @@ async def statement_deadline(db: AsyncSession, timeout_ms: int | None = None):
     except DBAPIError as exc:
         if getattr(exc.orig, "sqlstate", None) != "57014":  # query_canceled
             raise
+        mark(query_timeout=True)
         # The 5xx handler shows its generic text; the code tells the client what happened.
         raise V1Error(503, "query_timeout", "Service unavailable.",
                       headers={"Retry-After": "5"}) from None
@@ -240,7 +243,12 @@ class PublicApiEdge:
         if not settings.PUBLIC_API_ENABLED:
             await envelope(scope, 404, "not_found", "Not found.")(scope, receive, _send)
             return
-        await self.app(scope, receive, _send)
+        began = time.monotonic()
+        try:
+            await self.app(scope, receive, _send)
+        finally:  # counted by OpsCounterMiddleware; the route's name, never the path asked for
+            mark(v1_op=getattr(scope.get("route"), "name", None) or "unmatched",
+                 v1_ms=int((time.monotonic() - began) * 1000))
 
 
 def is_public_api_path(scope: Scope) -> bool:
