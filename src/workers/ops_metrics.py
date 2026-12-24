@@ -49,6 +49,13 @@ SILENT_AFTER_S = 900  # no flush from this API process (or any) for this long
 FORGET_AFTER_S = 7200  # a process silent this long is dropped from the freshness hash
 QUEUE_DEPTH_MAX = 500  # ready messages per Celery queue
 QUEUES = ("celery", "scrape-priority", "scrape", "enrichment", "webhooks")
+V1_MIN_REQUESTS = 20  # the public API has far less traffic than the site, so also ...
+V1_MIN_5XX = {"P1": 5, "P2": 3}  # ... at least this many failures
+V1_401_COUNT, V1_401_RATIO = 100, 0.50  # in 5 min: a broken client, or someone guessing keys
+V1_SLOW_RATIO = 0.10
+OP_MIN_5XX, OP_5XX_RATIO = 3, 0.50  # one operation over an hour: broken even at low traffic
+WEBHOOK_MIN_ATTEMPTS, WEBHOOK_FAIL_RATIO = 20, 0.50  # over an hour, AND
+WEBHOOK_FAILING_ACCOUNTS = 3  # this many began failing in it: one dead receiver is its owner's
 WEBHOOK_WAIT_MAX_S = {"event": 300, "delivery": 600}  # src/workers/webhooks.backlog_ages
 
 _local_last: dict[tuple[str, str], float] = {}
@@ -64,7 +71,10 @@ def _sum(by_minute: dict[int, dict], minutes: range) -> dict[str, int]:
     for m in minutes:
         for f, v in by_minute.get(m, {}).items():
             f = f.decode() if isinstance(f, bytes) else f
-            out[f] = out.get(f, 0) + int(v)
+            try:
+                out[f] = out.get(f, 0) + int(v)
+            except ValueError:  # one bad field must not blind every rate
+                _logger.error("ops metrics: counter %s is not a number", f)
     return out
 
 
@@ -77,6 +87,92 @@ def _past_ends(end: int) -> range:
     Every one, not one per 5 minutes: what a check finds must not depend on when it ran, or
     an alert that failed to send could be gone at the next check."""
     return range(end - 1, end - _LONG_WINDOW_MIN + _WINDOW_MIN - 1, -1)
+
+
+def _severity_5xx(total: int, five: int) -> str | None:
+    if total < MIN_REQUESTS:
+        return None
+    return "P1" if five / total > P1_5XX_RATIO else "P2" if five / total > P2_5XX_RATIO else None
+
+
+def _spike_429(total: int, c429: int) -> bool:
+    return c429 >= SPIKE_429_COUNT and total > 0 and c429 / total > SPIKE_429_RATIO
+
+
+def _operations(counts: dict[str, int]) -> dict[str, dict[str, int]]:
+    """{operation: {n, ms, 4xx, 5xx}} from the v1:<operation>:<what> counters"""
+    out: dict[str, dict[str, int]] = {}
+    for field, value in counts.items():
+        prefix, _, rest = field.partition(":")
+        op, _, what = rest.partition(":")
+        if prefix == "v1" and what:
+            out.setdefault(op, {})[what] = value
+    return out
+
+
+def _public_api(short: dict[str, int], span: str) -> list[tuple[str, str, str, str]]:
+    alerts = []
+    total, five = short.get("v1", 0), short.get("v1_5xx", 0)
+    if total >= V1_MIN_REQUESTS:
+        ratio = five / total
+        sev = ("P1" if ratio > P1_5XX_RATIO and five >= V1_MIN_5XX["P1"] else
+               "P2" if ratio > P2_5XX_RATIO and five >= V1_MIN_5XX["P2"] else None)
+        if sev:
+            alerts.append((sev, "v1_5xx", f"Public API 5xx rate {ratio:.1%} over {span}",
+                           f"{five} of {total} public API responses were 5xx over {span} "
+                           f"(query timeouts: {short.get('v1_query_timeout', 0)})."))
+    c429, c401, slow = (short.get(f, 0) for f in ("v1_429", "v1_401", "v1_slow"))
+    if _spike_429(total, c429):
+        alerts.append(("P2", "v1_429", f"Public API rate-limit spike: {c429} 429s in {span}",
+                       f"{c429} of {total} public API responses were 429 over {span}."))
+    if c401 >= V1_401_COUNT and total and c401 / total > V1_401_RATIO:
+        alerts.append(("P2", "v1_401", f"Public API: {c401} refused keys in {span}",
+                       f"{c401} of {total} public API requests had no valid key over {span}: a "
+                       "client using an old key, or someone guessing."))
+    if total >= MIN_REQUESTS and slow / total > V1_SLOW_RATIO:
+        alerts.append(("P2", "v1_slow", f"Public API slow: {slow} of {total} over {span}",
+                       f"{slow} of {total} public API requests took {ops_counters.SLOW_MS / 1000:g} s "
+                       f"or more over {span}. The check's log line has the mean per operation."))
+    return alerts
+
+
+def _public_api_hour(long: dict[str, int], hooks: dict[str, int] | None) -> list[tuple[str, str, str, str]]:
+    alerts = []
+    broken = [f"{op}: {o.get('5xx', 0)} of {o.get('n', 0)}" for op, o in sorted(_operations(long).items())
+              if op != "unmatched" and o.get("5xx", 0) >= OP_MIN_5XX and o.get("n", 0) > 0 and o["5xx"] / o["n"] > OP_5XX_RATIO]
+    if broken:
+        alerts.append(("P2", "v1_operation", f"Public API operation failing: {broken[0]} in 60 min",
+                       "Most requests to these public API operations answered 5xx in the last "
+                       f"{_LONG_WINDOW_MIN} min. " + "; ".join(broken) + "."))
+    if long.get("wh_unreadable"):
+        alerts.append(("P2", "webhook_unreadable", "Webhook endpoint secrets unreadable",
+                       f"{long['wh_unreadable']} webhook attempt(s) in the last hour failed because the "
+                       "stored URL or signing secret could not be read. Check the worker's encryption keys."))
+    sent, ok = long.get("wh", 0), long.get("wh_ok", 0)
+    started = (hooks or {}).get("newly_failing_accounts", 0)
+    if (sent >= WEBHOOK_MIN_ATTEMPTS and (sent - ok) / sent > WEBHOOK_FAIL_RATIO
+            and started >= WEBHOOK_FAILING_ACCOUNTS):
+        alerts.append(("P2", "webhook_failing", f"Webhooks failing for {started} accounts",
+                       f"{sent - ok} of {sent} webhook attempts failed in the last hour, and endpoints of "
+                       f"{started} accounts began failing in it. Check the webhooks worker's network and DNS."))
+    return alerts
+
+
+def _log_public_api(long: dict[str, int], hooks: dict[str, int] | None, now_s: float) -> None:
+    """The hour in one line each. Skipped with nothing to say."""
+    until = f"{datetime.fromtimestamp((window_end(now_s) + 1) * 60, UTC):%H:%M} UTC"
+    if long.get("v1"):
+        ops = "; ".join(
+            f"{op} n={o.get('n', 0)} mean={o.get('ms', 0) // max(1, o.get('n', 0))}ms "
+            f"4xx={o.get('4xx', 0)} 5xx={o.get('5xx', 0)}" for op, o in sorted(_operations(long).items()))
+        _logger.info("public API, hour to %s: %s | %s", until, " ".join(
+            f"{f}={long.get(f, 0)}" for f in ("v1", "v1_5xx", "v1_401", "v1_429", "v1_slow", "v1_query_timeout")), ops)
+    if long.get("wh") or long.get("wh_dead") or any((hooks or {}).values()):
+        n = long.get("wh_first_n", 0)
+        _logger.info("webhooks, hour to %s: %s first_attempt_mean=%s %s", until, " ".join(
+            f"{f}={long.get(f, 0)}" for f in ("wh", "wh_ok", "wh_retry", "wh_dead", "wh_unreadable")),
+            f"{long.get('wh_first_ms', 0) // n}ms" if n else "none",
+            " ".join(f"{k}={v}" for k, v in hooks.items()) if hooks is not None else "database=unread")
 
 
 def _span(end: int) -> str:
@@ -97,7 +193,8 @@ def _queue_depths(queues=QUEUES) -> dict[str, int]:
 def evaluate(now_s: float, short: dict[str, int] | None, long: dict[str, int] | None,
              fresh: dict[str, float] | None, depths: dict[str, int] | None,
              span: str = "5 min", *,
-             webhooks: dict[str, float] | None = None) -> list[tuple[str, str, str, str]]:
+             webhooks: dict[str, float] | None = None,
+             hooks: dict[str, int] | None = None) -> list[tuple[str, str, str, str]]:
     """The alerts these readings call for, as (severity, kind, subject, body). Pure.
     None for a reading means it was not taken: nothing is judged from it. ``span`` names
     the short window in the text."""
@@ -120,18 +217,24 @@ def evaluate(now_s: float, short: dict[str, int] | None, long: dict[str, int] | 
                                "down cleanly: crashed, wedged, or cut off from Redis. Their "
                                "traffic is missing from the rates."))
     if short is not None:
-        total, five = short.get("total", 0), short.get("5xx", 0)
-        if total >= MIN_REQUESTS:
-            ratio = five / total
-            sev = "P1" if ratio > P1_5XX_RATIO else "P2" if ratio > P2_5XX_RATIO else None
-            if sev:
-                alerts.append((sev, "metrics_5xx", f"API 5xx rate {ratio:.1%} over {span}",
-                               f"{five} of {total} responses were 5xx over {span} "
-                               f"(503: {short.get('503', 0)})."))
-        c429 = short.get("429", 0)
-        if c429 >= SPIKE_429_COUNT and total and c429 / total > SPIKE_429_RATIO:
+        total, five, c429 = (short.get(f, 0) for f in ("total", "5xx", "429"))
+        v1 = _public_api(short, span)
+        # A public API incident is reported once, as its own: the site's rule stays quiet when the
+        # rest of the traffic is healthy and the API's alert is at least as severe. Judged per
+        # window, so one that starts below V1_MIN_REQUESTS can send both: better than neither.
+        own = {kind: v1_sev for v1_sev, kind, _, _ in v1}
+        rest = total - short.get("v1", 0)
+        sev = _severity_5xx(total, five)
+        if sev and not (own.get("v1_5xx", "P3") <= sev
+                        and _severity_5xx(rest, five - short.get("v1_5xx", 0)) is None):
+            alerts.append((sev, "metrics_5xx", f"API 5xx rate {five / total:.1%} over {span}",
+                           f"{five} of {total} responses were 5xx over {span} "
+                           f"(503: {short.get('503', 0)})."))
+        if _spike_429(total, c429) and not (
+                "v1_429" in own and not _spike_429(rest, c429 - short.get("v1_429", 0))):
             alerts.append(("P2", "metrics_429", f"Rate-limit spike: {c429} 429s in {span}",
                            f"{c429} of {total} responses were 429 over {span}."))
+        alerts += v1
         signups, busy = short.get("signup", 0), short.get("signup_busy", 0)
         real, fails = signups - busy, short.get("signup_5xx", 0)
         p1_signup = real >= SIGNUP_MIN and fails / real > P1_SIGNUP_FAIL_RATIO
@@ -154,6 +257,8 @@ def evaluate(now_s: float, short: dict[str, int] | None, long: dict[str, int] | 
                                f"Signups failing: {l_fails} of {l_real} in 60 min",
                                f"{l_fails} of {l_real} signup attempts answered 5xx in the last "
                                f"{_LONG_WINDOW_MIN} min (auth-busy refusals not counted)."))
+    if long is not None:
+        alerts += _public_api_hour(long, hooks)
     if long is not None and long.get("lost"):
         alerts.append(("P2", "metrics_data_loss", "API metrics incomplete",
                        f"API processes could not reach Redis for over {ops_counters._KEEP_MINUTES} "
@@ -229,18 +334,20 @@ def check_ops_metrics() -> list[tuple[str, str, str, str]]:
         depths = None
         alerts.append(("P2", "queue_depth_unreadable", "Celery queue depth unreadable",
                        f"The ops metrics check could not read the broker ({type(exc).__name__})."))
-    webhooks = None
+    webhooks = hooks = None
     if settings.PUBLIC_API_ENABLED:
         try:
-            from src.workers.webhooks import backlog_ages
+            from src.workers.webhooks import backlog_ages, last_hour
 
             webhooks = backlog_ages()
+            hooks = last_hour(datetime.fromtimestamp((window_end(now_s) + 1) * 60, UTC))
         except Exception as exc:  # noqa: BLE001 - judge the rest anyway
             _logger.error("ops metrics: webhook backlog unreadable: %s", type(exc).__name__)
             alerts.append(("P2", "webhook_backlog_unreadable", "Webhook backlog unreadable",
                            f"The ops metrics check could not read it ({type(exc).__name__})."))
     end = window_end(now_s)
-    found = evaluate(now_s, short, long, fresh, depths, _span(end), webhooks=webhooks)
+    found = evaluate(now_s, short, long, fresh, depths, _span(end), webhooks=webhooks,
+                     hooks=hooks)
     if by_minute is not None:
         for e in _past_ends(end):
             found += evaluate(now_s, _sum(by_minute, _window(e)), None, None, None, _span(e))
@@ -254,5 +361,8 @@ def check_ops_metrics() -> list[tuple[str, str, str, str]]:
             _send(sev, kind, subject, body, now_s)
         except Exception as exc:  # noqa: BLE001 - it never raises; belt and braces
             _logger.error("ops metrics: send failed [%s]: %s", kind, type(exc).__name__)
-    _logger.info("ops metrics: %s, queues %s, %d alert(s)", short, depths, len(alerts))
+    site = None if short is None else {f: v for f, v in short.items() if not f.startswith(("v1", "wh"))}
+    _logger.info("ops metrics: %s, queues %s, %d alert(s)", site, depths, len(alerts))
+    if long is not None and settings.PUBLIC_API_ENABLED:
+        _log_public_api(long, hooks, now_s)
     return alerts

@@ -343,7 +343,8 @@ class Settings(BaseSettings):
     # bcrypt (cost 12, ~0.2 s CPU each) runs off the event loop on this many
     # threads per kind (signup, login) per API process. Size to the replica's CPUs.
     PASSWORD_HASH_WORKERS: int = 1
-    # Signups / logins admitted at once per process; the next gets a fast 503 +
+    # Signups / logins (and every other password check) admitted at once per process; the
+    # next gets a fast 503 +
     # Retry-After. Worst wait ~ slots x 0.2 s / PASSWORD_HASH_WORKERS.
     SIGNUP_HASH_SLOTS: int = 10
     LOGIN_HASH_SLOTS: int = 10

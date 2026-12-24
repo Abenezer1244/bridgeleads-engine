@@ -12,8 +12,10 @@ cannot reproduce the leak.
 
 import asyncio
 import json
+import socket
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -21,8 +23,10 @@ import redis as sync_redis
 import uvicorn
 from httpx import AsyncClient
 from main import app
+from redis.asyncio.client import PubSub
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
+from starlette.requests import ClientDisconnect
 
 import src.db.session as _db_session
 from src.api import sse_leases
@@ -325,3 +329,223 @@ async def test_job_terminalized_without_an_event_ends_the_stream(
 
     assert '{"type": "cancelled"}' in received
     assert await _wait_for_active(user_id, 0) == 0
+
+
+# ─── A client that stops reading, and long logs ───────────────────────────────
+
+async def _store_lines(job_id: str, messages: list[str], *, same_instant: bool = False) -> list[str]:
+    """Stored log lines, oldest first; `same_instant`: the id alone orders them."""
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    ids = sorted(str(uuid.uuid4()) for _ in messages)
+    async with _db_session.AsyncSessionLocal() as s:
+        s.add_all(
+            JobLog(id=i, job_id=job_id, level="info", message=m,
+                   created_at=start if same_instant else start + timedelta(seconds=n))
+            for n, (i, m) in enumerate(zip(ids, messages, strict=True))
+        )
+        await s.commit()
+    return ids
+
+
+def _events(body: str) -> list[dict]:
+    return [json.loads(line[len("data: "):]) for line in body.split("\n") if line.startswith("data: ")]
+
+
+@pytest.fixture
+async def stalled_client(monkeypatch: pytest.MonkeyPatch, starter_token: str, pending_job: Job):
+    """Open a job's log on a real socket and never read it: more is stored than the
+    socket buffers hold, so the server's send blocks. Gives the server's request tasks."""
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="critical", lifespan="off"))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.05)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.setblocking(False)
+
+    async def open_it() -> set:
+        await _store_lines(pending_job.id, ["x" * 50_000] * 300)
+        loop = asyncio.get_running_loop()
+        await loop.sock_connect(sock, ("127.0.0.1", port))
+        await loop.sock_sendall(sock, (
+            f"GET /jobs/{pending_job.id}/logs HTTP/1.1\r\nHost: test\r\n"
+            f"Authorization: Bearer {starter_token}\r\n\r\n").encode())
+        async with asyncio.timeout(10):
+            while not server.server_state.tasks:
+                await asyncio.sleep(0.01)
+        return server.server_state.tasks
+
+    yield open_it
+    sock.close()
+    server.should_exit = True
+    await serving
+
+
+async def _until_empty(tasks: set, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while tasks and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    return not tasks
+
+
+async def test_a_live_stream_whose_client_stops_reading_ends_with_its_lease(
+    monkeypatch: pytest.MonkeyPatch, stalled_client, starter_user: User, pending_job: Job,
+    redis_client: sync_redis.Redis,
+):
+    monkeypatch.setattr(sse_leases, "LEASE_HOLD_SECONDS", 2)
+    tasks = await stalled_client()
+    assert await _wait_for_active(str(starter_user.id), 1) == 1
+
+    # The whole request ends, not just the route's part of it.
+    assert await _until_empty(tasks, 8), "the request is still blocked on the client"
+    assert await sse_leases.active_count(str(starter_user.id)) == 0
+    assert redis_client.pubsub_numsub(f"job_logs:{pending_job.id}")[0][1] == 0
+
+
+async def test_a_finished_replay_whose_client_stops_reading_ends(
+    monkeypatch: pytest.MonkeyPatch, stalled_client, pending_job: Job,
+):
+    monkeypatch.setattr(jobs_routes, "_REPLAY_STEP_SECONDS", 1)
+    await _set_job_status(pending_job.id, "done")
+    assert await _until_empty(await stalled_client(), 8), "the request is still blocked on the client"
+
+
+async def test_a_quiet_stream_that_renews_its_lease_is_not_cut(
+    monkeypatch: pytest.MonkeyPatch, live_server: str, starter_user: User, starter_token: str,
+    pending_job: Job, redis_client: sync_redis.Redis,
+):
+    monkeypatch.setattr(sse_leases, "LEASE_HEARTBEAT_SECONDS", 0.3)
+    monkeypatch.setattr(sse_leases, "LEASE_HOLD_SECONDS", 1)
+    async with httpx.AsyncClient(timeout=None) as c:
+        resp = await _open_stream(c, live_server, pending_job.id, starter_token, redis_client)
+        await asyncio.sleep(2.5)
+        assert await sse_leases.active_count(str(starter_user.id)) == 1
+        redis_client.publish(f"job_logs:{pending_job.id}", json.dumps({"type": "done"}))
+        assert _events(await _read_to_end(resp))[-1] == {"type": "done"}
+
+
+def _log_scope(job_id: str, token: str) -> dict:
+    return {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
+        "method": "GET", "scheme": "http", "path": f"/jobs/{job_id}/logs", "raw_path": b"",
+        "query_string": b"", "root_path": "", "client": ("127.0.0.1", 1), "server": ("test", 80),
+        "headers": [(b"host", b"test"), (b"authorization", f"Bearer {token}".encode())],
+    }
+
+
+async def test_a_stream_that_never_starts_gives_its_slot_back(
+    starter_user: User, starter_token: str, pending_job: Job,
+):
+    """A generator that never ran has no `finally`; the response releases the lease."""
+    async def send(message):
+        raise OSError("client went away")
+
+    async def receive():
+        await asyncio.sleep(30)
+
+    with pytest.raises((OSError, ClientDisconnect)):
+        await app(_log_scope(pending_job.id, starter_token), receive, send)
+    assert await sse_leases.active_count(str(starter_user.id)) == 0
+
+
+@pytest.mark.parametrize("lines", [0, 6, 7, 20], ids=["none", "short_page", "exact_page", "many_pages"])
+async def test_a_paged_replay_sends_every_line_once_in_order(
+    monkeypatch: pytest.MonkeyPatch, client: AsyncClient, starter_token: str, pending_job: Job, lines: int,
+):
+    monkeypatch.setattr(jobs_routes, "_LOG_PAGE_ROWS", 7)
+    # One instant for all of them: a page boundary must not lose or repeat its neighbours.
+    ids = await _store_lines(pending_job.id, [f"line {i}" for i in range(lines)], same_instant=True)
+    await _set_job_status(pending_job.id, "done")
+    resp = await client.get(f"/jobs/{pending_job.id}/logs", headers={"Authorization": f"Bearer {starter_token}"})
+    events = _events(resp.text)
+    assert events.pop() == {"type": "done"}
+    assert [e["id"] for e in events] == ids
+
+
+@pytest.mark.parametrize("ending", [
+    "line_first", "done_first", "done_first_slow_check", "older_line_commits_late"])
+async def test_a_line_written_as_the_job_ends_is_sent_before_the_end(
+    monkeypatch: pytest.MonkeyPatch, live_server: str, starter_token: str, pending_job: Job,
+    redis_client: sync_redis.Redis, ending: str,
+):
+    """The job ends between the replay and the first status check, which finds it over while
+    its last line waits in the subscription or, in the worker's own order (done, closing
+    line, end event), is not written yet."""
+    ids = await _store_lines(pending_job.id, ["first", "second", "third"])
+    monkeypatch.setattr(jobs_routes, "_LOG_PAGE_ROWS", 2)
+    real = jobs_routes._stream_job_status
+    later = []
+
+    async def close_the_job(delay: float = 0):
+        await asyncio.sleep(delay)
+        await asyncio.to_thread(_publish_log, redis_client, pending_job.id, "info", "the last line")
+
+    async def ends_now(job_id, user_id):
+        if ending == "line_first":
+            await close_the_job()
+        elif ending == "older_line_commits_late":  # stored before every line already sent
+            late = {"id": str(uuid.uuid4()), "level": "info", "message": "the last line",
+                    "created_at": "2025-01-01T00:00:00+00:00", "type": "log"}
+            async with _db_session.AsyncSessionLocal() as s:
+                s.add(JobLog(id=late["id"], job_id=job_id, level="info", message=late["message"],
+                             created_at=datetime(2025, 1, 1, tzinfo=UTC)))
+                await s.commit()
+            redis_client.publish(f"job_logs:{job_id}", json.dumps(late))
+        await _set_job_status(job_id, "done")
+        found = await real(job_id, user_id)
+        if ending == "done_first_slow_check":
+            await asyncio.sleep(1.6)  # longer than the grace period, which starts after it
+        if ending.startswith("done_first"):
+            later.append(asyncio.create_task(close_the_job(0.5)))
+        return found
+
+    monkeypatch.setattr(jobs_routes, "_stream_job_status", ends_now)
+    monkeypatch.setattr(jobs_routes, "_SSE_END_GRACE_SECONDS", 1.5, raising=False)
+    async with httpx.AsyncClient(timeout=10) as c:
+        resp = await c.get(f"{live_server}/jobs/{pending_job.id}/logs",
+                           headers={"Authorization": f"Bearer {starter_token}"})
+    await asyncio.gather(*later)
+    events = _events(resp.text)
+    assert events[-1] == {"type": "done"}
+    assert [e["id"] for e in events[:3]] == ids
+    assert events[-2]["message"] == "the last line"
+
+
+async def test_a_slow_reader_cannot_hold_a_finished_replay_past_the_stream_limit(
+    monkeypatch: pytest.MonkeyPatch, starter_token: str, pending_job: Job,
+):
+    """Every send succeeds within its step; only the overall limit can end it."""
+    monkeypatch.setattr(jobs_routes, "_REPLAY_STEP_SECONDS", 1, raising=False)
+    monkeypatch.setattr(jobs_routes, "_SSE_MAX_DURATION_SECONDS", 1.5)
+    await _store_lines(pending_job.id, ["line"] * 30)
+    await _set_job_status(pending_job.id, "done")
+    sent = []
+
+    async def send(message):
+        await asyncio.sleep(0.2)
+        sent.append(message)
+
+    async def receive():
+        await asyncio.sleep(30)
+
+    started = time.monotonic()
+    await app(_log_scope(pending_job.id, starter_token), receive, send)
+    assert time.monotonic() - started < 4  # reading all 30 lines would take 6 s
+    assert sent[0]["status"] == 200
+    assert b'"done"' not in b"".join(m.get("body", b"") for m in sent)
+
+
+async def test_a_stream_redis_never_confirms_ends_so_the_client_reconnects(
+    monkeypatch: pytest.MonkeyPatch, live_server: str, starter_user: User, starter_token: str,
+    pending_job: Job,
+):
+    async def unconfirmed(self, *a, **k):
+        return None
+
+    monkeypatch.setattr(PubSub, "get_message", unconfirmed)
+    async with httpx.AsyncClient(timeout=10) as c:
+        resp = await c.get(f"{live_server}/jobs/{pending_job.id}/logs",
+                           headers={"Authorization": f"Bearer {starter_token}"})
+    assert _events(resp.text) == [{"type": "timeout"}]
+    assert await _wait_for_active(str(starter_user.id), 0) == 0

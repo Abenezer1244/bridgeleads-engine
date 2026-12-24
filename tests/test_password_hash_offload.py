@@ -315,3 +315,63 @@ async def test_replayed_verify_link_is_refused_before_any_hash(client: AsyncClie
     monkeypatch.setattr(settings, "SIGNUP_HASH_SLOTS", 0)
     replay = await client.post("/auth/verify-email", json=body)
     assert replay.status_code == 400
+
+
+# ─── Every other password check takes a login slot too ────────────────────────
+
+_NEW_PASSWORD = "Another-Good-Pass-2!"
+
+
+async def _signed_in(client: AsyncClient, db: AsyncSession) -> tuple[str, dict, str]:
+    email = await _register(client)
+    token = (await _login(client, email)).json()["access_token"]
+    user_id = (await db.execute(select(User.id).where(User.email_hmac == _email_hmac(email)))).scalar_one()
+    return email, {"Authorization": f"Bearer {token}"}, str(user_id)
+
+
+def _password_request(path: str, user_id: str) -> dict:
+    from src.api.routes.auth_helpers.tokens import _mint_reset_token
+    return {
+        "/auth/change-password": {"current_password": _PASSWORD, "new_password": _NEW_PASSWORD},
+        "/auth/reset-password": {"token": _mint_reset_token(user_id, 0), "new_password": _NEW_PASSWORD},
+        "/auth/mfa/disable": {"password": _PASSWORD, "code": "123456"},
+        "/auth/email/change": {"new_email": f"new_{uuid.uuid4().hex[:8]}@test.bridgeleads.io",
+                               "current_password": _PASSWORD},  # every _reauthenticate route
+    }[path]
+
+
+@pytest.mark.parametrize("path", [
+    "/auth/change-password", "/auth/reset-password", "/auth/mfa/disable", "/auth/email/change"])
+async def test_a_password_check_past_the_slots_is_refused_at_once(
+        client: AsyncClient, db: AsyncSession, redis_client, monkeypatch, path):
+    email, auth, user_id = await _signed_in(client, db)
+    monkeypatch.setattr(settings, "LOGIN_HASH_SLOTS", 0)
+    refused = await client.post(path, json=_password_request(path, user_id), headers=auth)
+    assert refused.status_code == 503, refused.text
+    assert refused.headers["retry-after"] == "5"
+    # These pages show the detail as it is; "auth-busy" is only for signup's own retry.
+    assert refused.json()["detail"] == auth_module.PASSWORD_BUSY
+    # A busy refusal spends none of the account's guesses.
+    assert not [k for k in redis_client.scan_iter("*")
+                if f"reauth:{user_id}" in str(k) or f"mfa-user:{user_id}" in str(k)]
+    monkeypatch.undo()
+    assert (await _login(client, email)).status_code == 200  # the password did not change
+
+
+async def test_a_queued_password_change_holds_its_slot_and_no_signup_slot(
+        client: AsyncClient, db: AsyncSession, monkeypatch):
+    email, auth, user_id = await _signed_in(client, db)
+    other = await _register(client)
+    monkeypatch.setattr(settings, "LOGIN_HASH_SLOTS", 1)
+    path = "/auth/change-password"
+    with _HeldLoginThread() as held:
+        change = asyncio.create_task(client.post(path, json=_password_request(path, user_id), headers=auth))
+        await held.until_queued(1)
+        assert (await _login(client, other)).status_code == 503
+        # Its new hash runs in the queue it holds a slot for, never the signup one.
+        monkeypatch.setattr(auth_module, "_hash_pool", lambda kind, real=auth_module._hash_pool: (
+            real(kind) if kind == "login" else pytest.fail("used the signup queue")))
+    assert (await change).status_code == 204
+    assert auth_module._hash_in_flight == {"signup": 0, "login": 0}
+    renewed = await client.post("/auth/login", json={"email": email, "password": _NEW_PASSWORD})
+    assert renewed.status_code == 200, renewed.text

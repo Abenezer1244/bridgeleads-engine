@@ -14,6 +14,12 @@ Locks: fan-out takes owner, endpoints, events; retention takes owner, events; se
 endpoint, delivery; the dispatcher takes deliveries with SKIP LOCKED. No lock is held across HTTP, so a request
 already on its way still arrives after its endpoint or account is removed.
 
+Counted for ops alerts (src/utils/ops_counters.py), tests left out: wh (attempts whose outcome
+was stored), wh_ok, wh_retry (not the first attempt), wh_dead (given up), wh_first_n and
+wh_first_ms (accepted at the first attempt, and the time since the event), and, tests
+included, wh_unreadable (our copy of the URL or secret could not be read: nothing was sent,
+so it is not in wh).
+
 Never logged or stored: the URL, a secret, the receiver's headers or body. Host and a short
 code only.
 """
@@ -29,7 +35,20 @@ from datetime import UTC, datetime, timedelta
 
 import requests
 from billiard.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import Text, and_, exists, func, not_, or_, select, text, type_coerce, update
+from sqlalchemy import (
+    DateTime,
+    Text,
+    and_,
+    bindparam,
+    exists,
+    func,
+    not_,
+    or_,
+    select,
+    text,
+    type_coerce,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import load_only
 
@@ -37,6 +56,7 @@ from src.api.public_keys import plan_allows_api
 from src.config import settings
 from src.db.models import User, WebhookDelivery, WebhookEndpoint, WebhookEvent, WebhookRequest
 from src.db.session import system_sync_session
+from src.utils import ops_counters
 from src.utils import webhooks as wh
 from src.utils.crypto import decrypt_field
 from src.utils.logger import setup_logger
@@ -214,11 +234,15 @@ def _lease(db) -> list[tuple[str, str]]:
     ).scalars().all()
     a_test = exists().where(WebhookEvent.id == WebhookDelivery.event_id, WebhookEvent.type == TEST_EVENT)
     spent = or_(WebhookDelivery.attempts >= MAX_ATTEMPTS, and_(WebhookDelivery.attempts > 0, a_test))
+    dead = 0
     for status, tried_all in (("exhausted", spent), ("pending", not_(spent))):
         # next_attempt_at stays: it is how long the delivery has really been due.
-        db.execute(update(WebhookDelivery).where(WebhookDelivery.id.in_(expired), tried_all)
-                   .values(status=status, claimed_at=None, claim_token=None, last_error="interrupted")
-                   .execution_options(synchronize_session=False))
+        attempts = db.execute(
+            update(WebhookDelivery).where(WebhookDelivery.id.in_(expired), tried_all)
+            .values(status=status, claimed_at=None, claim_token=None, last_error="interrupted")
+            .returning(WebhookDelivery.attempts).execution_options(synchronize_session=False)
+        ).scalars().all()
+        dead += sum(n >= MAX_ATTEMPTS for n in attempts)  # a test gives up sooner: not counted
     if expired:
         _logger.warning("webhooks: %d expired lease(s) returned", len(expired))
     picked = db.execute(_PICK, {"per_owner": MAX_IN_FLIGHT_PER_OWNER, "total": MAX_IN_FLIGHT}).scalars().all()
@@ -231,6 +255,7 @@ def _lease(db) -> list[tuple[str, str]]:
                    .values(status="sending", claim_token=token, claimed_at=func.now())
                    .execution_options(synchronize_session=False))
     db.commit()
+    ops_counters.add({"wh_dead": dead})
     return leased
 
 
@@ -284,6 +309,8 @@ class _Attempt:
     message_id: str = ""
     body: bytes = b""
     test: bool = False
+    first: bool = False  # of its automatic attempts; a manual retry (201) starts at 1 again
+    event_at: datetime | None = None
 
 
 def _refusal(event: WebhookEvent, endpoint, user: User | None) -> str | None:
@@ -309,7 +336,7 @@ def _begin(db, delivery_id: str, token: str) -> _Attempt | None:
             WebhookDelivery.claimed_at >= func.now() - LEASE)  # expired: recovery's, not ours
         .values(claim_token=mine, claimed_at=func.now(), attempts=WebhookDelivery.attempts + 1)
         .returning(WebhookDelivery.attempts, WebhookDelivery.endpoint_id, WebhookDelivery.event_id,
-                   WebhookDelivery.user_id)
+                   WebhookDelivery.user_id, WebhookDelivery.retried_at)
         .execution_options(synchronize_session=False)
     ).one_or_none()
     if row is None:
@@ -339,6 +366,8 @@ def _begin(db, delivery_id: str, token: str) -> _Attempt | None:
         attempt.url = None
         _logger.error("webhook %s: endpoint unreadable: %s", delivery_id[:8], type(exc).__name__)
     attempt.test = event.type == TEST_EVENT
+    attempt.first = row.attempts == 1 and row.retried_at is None
+    attempt.event_at = event.created_at
     attempt.message_id = wh.event_public_id(event.id)
     attempt.body = wh.event_body(event.type, event.created_at, event.data)
     db.commit()
@@ -451,12 +480,27 @@ def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str 
     return values["status"]
 
 
+def _count(attempt: _Attempt, code: str | None, outcome: str | None) -> None:
+    unreadable = code == "endpoint_unreadable"
+    fields = {"wh_unreadable": unreadable}
+    if outcome is not None and not attempt.test:
+        ok = outcome == "delivered"
+        sent = not unreadable
+        fields |= {"wh": sent, "wh_ok": ok, "wh_retry": sent and not attempt.first,
+                   "wh_dead": outcome == "exhausted"}
+        if ok and attempt.first:
+            waited = datetime.now(UTC) - attempt.event_at
+            fields |= {"wh_first_n": 1, "wh_first_ms": max(0, int(waited.total_seconds() * 1000))}
+    ops_counters.add(fields)
+
+
 @app.task(name="src.workers.webhooks.send_webhook", ignore_result=True,
           soft_time_limit=30, time_limit=45)
 def send_webhook(delivery_id: str, token: str) -> None:
     """One attempt. Retries are the database's (next_attempt_at), never Celery's."""
     if not settings.PUBLIC_API_ENABLED:
         return
+    code = outcome = None
     with system_sync_session() as db:
         attempt = _begin(db, delivery_id, token)
         if attempt is not None:
@@ -465,6 +509,8 @@ def send_webhook(delivery_id: str, token: str) -> None:
             _logger.info("webhook %s attempt %d to %s: %s %s", delivery_id[:8], attempt.number,
                          log_host(attempt.url), status or code, outcome or "not stored")
         _lease_and_queue(db)  # fill the freed slot now, not at the next tick
+    if attempt is not None:
+        _count(attempt, code, outcome)
 
 
 # ── retention and monitoring ─────────────────────────────────────────────────
@@ -527,3 +573,18 @@ def backlog_ages() -> dict[str, float]:
                        (SELECT min(next_attempt_at) FROM webhook_deliveries WHERE status = 'sending'))) AS delivery
         """)).one()
     return {k: float(v or 0) for k, v in row._mapping.items()}
+
+
+def last_hour(until: datetime) -> dict[str, int]:
+    """Events created in the hour to ``until`` (where the counters' hour ends), endpoints failing now, and the accounts whose
+    endpoints began failing within it (many at once points at us, not at them)."""
+    with system_sync_session() as db:
+        row = db.execute(text("""
+            SELECT (SELECT count(*) FROM webhook_events
+                     WHERE created_at >= :until - interval '1 hour' AND created_at < :until AND type <> :test) AS events,
+                   count(*) AS failing_endpoints,
+                   count(DISTINCT user_id) FILTER (
+                       WHERE failing_since >= :until - interval '1 hour' AND failing_since < :until) AS newly_failing_accounts
+              FROM webhook_endpoints WHERE enabled AND failing_since IS NOT NULL
+        """).bindparams(bindparam("until", until, DateTime(timezone=True))), {"test": TEST_EVENT}).one()
+    return dict(row._mapping)
