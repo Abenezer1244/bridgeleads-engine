@@ -2,6 +2,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
@@ -267,9 +268,35 @@ def _observed_stuck_job(db: Session):
     return _Candidate(*db.execute(
         select(
             Job.id, Job.status, Job.retry_count, Job.started_at,
-            Job.user_id, Job.scraper_config_id,
+            Job.user_id, Job.scraper_config_id, Job.last_heartbeat_at,
         ).where(Job.id == job.id)
     ).one())
+
+
+@pytest.mark.parametrize("retries", [0, 3], ids=["requeue", "give_up"])
+@pytest.mark.parametrize("seen", ["stale", "none"])
+def test_recovery_cas_refuses_a_job_whose_heartbeat_resumed(seen, retries):
+    """The worker was only slow: it beats again between the watchdog's SELECT and its
+    write. Neither recovery write may land on a job that is alive."""
+    from src.workers.scheduler_helpers.health import _recovery_cas
+
+    with SyncSessionLocal() as observer:
+        job = _observed_stuck_job(observer)
+        with SyncSessionLocal() as other:
+            if seen == "stale":
+                other.execute(sa_text("UPDATE jobs SET last_heartbeat_at = now() - interval "
+                                      "'20 minutes' WHERE id = :j"), {"j": job.id})
+                other.commit()
+                job = job._replace(last_heartbeat_at=other.get(Job, job.id).last_heartbeat_at)
+            other.execute(sa_text("UPDATE jobs SET last_heartbeat_at = now() WHERE id = :j"),
+                          {"j": job.id})
+            other.commit()
+        values = {"status": "failed"} if retries else {"status": "pending", "started_at": None}
+        assert _recovery_cas(observer, job, **values) is False
+
+    with SyncSessionLocal() as db:
+        after = db.get(Job, job.id)
+        assert after.status == "scraping" and after.started_at is not None
 
 
 def test_recovery_cas_refuses_a_job_cancelled_since_it_was_selected():
@@ -437,6 +464,9 @@ def test_recovery_cas_applies_when_the_row_has_not_moved():
             {"j": job.id},
         )
         observer.commit()
+        # As observed with that heartbeat: nothing moves after this.
+        job = job._replace(last_heartbeat_at=observer.scalar(
+            sa_text("SELECT last_heartbeat_at FROM jobs WHERE id=:j"), {"j": job.id}))
 
         fired = _recovery_cas(
             observer, job,

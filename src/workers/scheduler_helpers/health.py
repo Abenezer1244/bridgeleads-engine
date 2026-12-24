@@ -65,6 +65,7 @@ class _Candidate(NamedTuple):
     started_at: "datetime | None"
     user_id: str
     scraper_config_id: str
+    last_heartbeat_at: "datetime | None"
 
 
 def _recovery_cas(db, job: _Candidate, **values) -> bool:
@@ -84,8 +85,8 @@ def _recovery_cas(db, job: _Candidate, **values) -> bool:
     problem: it could stamp `failed` over a `done` the worker had just committed,
     on a job the customer had already been charged for and could already download.
 
-    So every recovery write is now a conditional UPDATE guarded on the three facts
-    that identify the row AS OBSERVED:
+    So every recovery write is now a conditional UPDATE guarded on the facts that
+    identify the row AS OBSERVED:
 
       * ``status``      — a terminal transition (cancel, done, fail) breaks it, and
                           so does another tick having already re-queued the row.
@@ -93,6 +94,8 @@ def _recovery_cas(db, job: _Candidate, **values) -> bool:
                           since the SELECT has a different (or NULL) value, so a
                           stale decision can never land on the live attempt.
       * ``retry_count`` — two watchdog ticks racing cannot both burn a retry.
+      * ``last_heartbeat_at`` — a worker that was only slow and beat again since the
+                          SELECT is alive: its job is not re-queued or failed.
 
     ``job`` is a frozen ``_Candidate``, never an ORM instance — see that class for
     why the difference is load-bearing rather than stylistic.
@@ -112,6 +115,7 @@ def _recovery_cas(db, job: _Candidate, **values) -> bool:
         # IS NULL rather than `= NULL` for a zombie that never recorded an attempt.
         Job.started_at.is_(None) if job.started_at is None
         else Job.started_at == job.started_at,
+        Job.last_heartbeat_at.is_not_distinct_from(job.last_heartbeat_at),
     ]
     try:
         rowcount = db.execute(_sa_update(Job).where(*where).values(**values)).rowcount
@@ -190,7 +194,7 @@ def _watchdog_stuck_jobs_impl() -> None:
             _Candidate(*row) for row in db.execute(
             select(
                 Job.id, Job.status, Job.retry_count, Job.started_at,
-                Job.user_id, Job.scraper_config_id,
+                Job.user_id, Job.scraper_config_id, Job.last_heartbeat_at,
             ).where(
                 Job.status.in_(STUCK_CHECK_STATUSES),
                 or_(
