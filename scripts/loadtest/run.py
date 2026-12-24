@@ -631,7 +631,7 @@ def summarize(result: dict) -> dict:
                  "generator_cpu_pct_by_shard": result.get("generator_cpu_pct_by_shard"),
                  "api_mem_last": next((x["api_mem"] for x in reversed(samples) if "api_mem" in x), None),
                  "pg_conns_max": max(conns, default=None), "samples": len(samples)}
-    return {"requested": result["requested"], "created": len(result["created_user_ids"]), "ops": by_op,
+    return {"requested": result["requested"], "created": len(set(result["created_user_ids"])), "ops": by_op,
             "planned_auth_in_window": result.get("planned_auth_in_window"),
             "resources": resources}
 

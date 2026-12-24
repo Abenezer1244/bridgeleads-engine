@@ -3,14 +3,14 @@
     python scripts/loadtest/verify_db.py --run docs/loadtest/baseline/signup-100.json
     python scripts/loadtest/verify_db.py --run docs/loadtest/baseline/signup-100.json --self-test
 
-Per created account: exactly one users row, plan "pro" on a 7-day trial whose quota
+Every signup returned an account of its own. Per created account: exactly one users row, made during the run, plan "pro" on a 7-day trial whose quota
 window equals the trial, zero records used, a positive records limit, exactly one
 login session. Across the run window: no users row the run did not get a 201 for
 (a failed signup must leave nothing behind) and no duplicate email_hmac anywhere.
 
 --self-test runs the same checks on deliberately corrupted inputs (an id that does
-not exist; a real account hidden from the success list) and passes only if BOTH
-are caught: the positive control that the checker can fail.
+not exist; a real account hidden from the success list; one listed twice) and passes only
+if ALL are caught: the positive control that the checker can fail.
 
 Reads the database of the target the run file names (scripts/loadtest/target.py), read-only.
 """
@@ -26,17 +26,24 @@ import target
 
 def check(cur, created: list[str], seeded: list[str], start: str, end: str) -> list[str]:
     problems: list[str] = []
+    ids = created + seeded
+    twice = sorted({uid for uid in ids if ids.count(uid) > 1})
+    if twice:
+        problems.append(f"{len(twice)} account ids returned more than once (two signups, one account): {twice[:3]}")
     cur.execute(
         "SELECT u.id, u.plan, u.records_used, u.records_limit, u.created_at, u.trial_ends_at, "
-        "u.quota_period_end, (SELECT count(*) FROM user_sessions s WHERE s.user_id = u.id) "
-        "FROM users u WHERE u.id = ANY(%s::uuid[])", (created,))
+        "u.quota_period_end, (SELECT count(*) FROM user_sessions s WHERE s.user_id = u.id), "
+        "u.created_at BETWEEN %s AND %s "
+        "FROM users u WHERE u.id = ANY(%s::uuid[])", (start, end, created))
     rows = {str(r[0]): r for r in cur.fetchall()}
     for uid in created:
         r = rows.get(uid)
         if r is None:
             problems.append(f"missing users row for created id {uid}")
             continue
-        _, plan, used, limit, created_at, trial_end, quota_end, sessions = r
+        _, plan, used, limit, created_at, trial_end, quota_end, sessions, in_run = r
+        if not in_run:
+            problems.append(f"{uid}: created {created_at}, not during the run")
         if plan != "pro":
             problems.append(f"{uid}: plan {plan!r}, expected 'pro' trial")
         if used != 0:
@@ -86,10 +93,13 @@ def main() -> None:
                 raise SystemExit("self-test needs a run that created accounts")
             bogus = check(cur, created + ["00000000-0000-0000-0000-000000000001"], seeded, start, end)
             hidden = check(cur, created[1:], seeded, start, end)
+            doubled = check(cur, created + created[:1], seeded, start, end)
             caught_missing = any("missing users row" in p for p in bogus)
             caught_orphan = any("orphan" in p for p in hidden)
-            print(f"bogus id caught: {caught_missing}; hidden account caught: {caught_orphan}")
-            if caught_missing and caught_orphan:
+            caught_double = any("more than once" in p for p in doubled)
+            print(f"bogus id caught: {caught_missing}; hidden account caught: {caught_orphan}; "
+                  f"account returned twice caught: {caught_double}")
+            if caught_missing and caught_orphan and caught_double:
                 print("SELF-TEST OK")
             else:
                 raise SystemExit(1)
