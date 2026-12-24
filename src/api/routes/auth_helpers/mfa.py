@@ -8,7 +8,7 @@ from fastapi import HTTPException, Request, status
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.auth import verify_password_async
+from src.api.auth import PASSWORD_BUSY, password_work_slot, verify_password_async
 from src.api.middleware import MfaFailureGuard, audit_log, rate_limit
 from src.api.middleware.auth_hardening import revoke_in_transaction, under_user_lock
 from src.api.schemas import (
@@ -139,19 +139,20 @@ async def mfa_disable_for_user(
 ) -> None:
     authed = current_user.credential_generation  # before any await (see _lock_user)
     await rate_limit(request, zone="auth")
-    # Per-user throttle (not just per-IP): caps 2nd-factor guessing across IPs
-    # even after the password check passes.
-    await rate_limit(request, zone="auth", identifier=f"mfa-user:{current_user.id}")
-
     from src.db.models import MfaBackupCode, MfaBreakGlassCode
     from src.utils.crypto import decrypt_field
     from src.utils.mfa import verify_backup_code_hash, verify_totp_counter
 
-    user = await _lock_user(db, current_user.id, authed)
-    if not user.mfa_enabled:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not enabled.")
-    if not await verify_password_async(body.password, user.password_hash):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password is incorrect.")
+    # The slot first: a busy refusal takes no account lock and spends no guess.
+    async with password_work_slot("login", detail=PASSWORD_BUSY):
+        # Per-user throttle (not just per-IP): caps 2nd-factor guessing across IPs
+        # even after the password check passes.
+        await rate_limit(request, zone="auth", identifier=f"mfa-user:{current_user.id}")
+        user = await _lock_user(db, current_user.id, authed)
+        if not user.mfa_enabled:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not enabled.")
+        if not await verify_password_async(body.password, user.password_hash):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password is incorrect.")
 
     # The same per-account second-factor lockout as the MFA login (A-3), or this
     # endpoint would be a second place to guess TOTP codes against the account.

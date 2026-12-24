@@ -10,13 +10,13 @@ Does NOT wait for async skip-trace — contacts (phone/email) fill in later; the
 CSV is re-downloadable once they land. The CSV is built on property identity,
 which is ready at child-job enrichment.
 """
-import io
+import contextlib
 import json
 import re
 import uuid
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import NamedTuple
 
 from sqlalchemy import select, text, update
 
@@ -43,6 +43,8 @@ from src.utils.logger import setup_logger
 _logger = setup_logger("worker.batch_export")
 
 EXPORT_CAP = 50_000
+# Rows per cursor fetch when a combined download is built.
+_DOWNLOAD_FETCH_ROWS = 500
 
 
 
@@ -508,7 +510,24 @@ def _combined_pairs(
     limit: int | None = EXPORT_CAP,
     offset: int = 0,
 ) -> list[tuple]:
-    """Return (record_namespace, overlap_dict) pairs for the batch, hottest-first.
+    """_iter_combined_pairs as a list."""
+    return list(_iter_combined_pairs(db, user_id, job_ids, delivery_mode, limit, offset))
+
+
+def _iter_combined_pairs(
+    db,
+    user_id: str,
+    job_ids: list[str],
+    delivery_mode: str = "everything",
+    limit: int | None = EXPORT_CAP,
+    offset: int = 0,
+    fetch_rows: int | None = None,
+) -> Iterator[tuple]:
+    """Yield (record_namespace, overlap_dict) pairs for the batch, hottest-first.
+
+    `fetch_rows` reads through a server-side cursor that many rows at a time instead of
+    loading them all; it is still ONE statement, so one snapshot. Close the generator
+    (contextlib.closing) when it may not be read to its end.
 
     Ordering + mode filtering are SQL-side (deterministic; pagination-safe).
     `limit=None` binds SQL `LIMIT NULL` (unbounded — the whole set in one snapshot).
@@ -516,7 +535,7 @@ def _combined_pairs(
     EncryptedString type. matched_record_types are humanized for the `lists` col.
     """
     if not job_ids:
-        return []
+        return
     result = db.execute(
         text(_COMBINED_SQL),
         {
@@ -530,43 +549,40 @@ def _combined_pairs(
             **view_filter_params(),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date()),
         },
+        execution_options={"yield_per": fetch_rows} if fetch_rows else {},
     )
-    rows = []
-    for r in result.fetchall():
-        data = dict(r._mapping)
-        # Raw text() SQL: no column type runs, so every contact goes through the one
-        # decoder (UX 3.8s2), exactly like segments._decrypt_pii_rows. An unreadable
-        # value is None + a WARNING naming the lead and field: a blank cell, never
-        # ciphertext in the file and never a failed render. The arrays feed
-        # phone_2/3 + email_2/3. The bucket was ranked over ciphertext, so a
-        # malformed representative reads blank; no sibling is substituted (accepted).
-        lead = str(data.get("id"))
-        apply_group_sources(data)
-        data["phone"], _ = decode_scalar(data.get("phone"), field="phone", lead_id=lead)
-        data["email"], _ = decode_scalar(data.get("email"), field="email", lead_id=lead)
-        data["phone_type"], _ = clean_phone_type(data.get("phone_type"), lead_id=lead)
-        for kind in ("phones", "emails"):
-            data[kind], _ = decode_array(data.get(kind), kind=kind, lead_id=lead)
-        # The winning row's own enrichment_data carries a lead_subtype, but the
-        # bucket-AGGREGATED subtype (a.lead_subtype via PROBATE_SUBTYPE_AGG_SQL) is
-        # authoritative — a bucket's representative row may be non-probate. Drop the
-        # per-row subtype from a COPY (never mutate the fetched row) so
-        # build_lead_export_row falls back to the aggregated scalar (Codex P2).
-        enr = data.get("enrichment_data")
-        if isinstance(enr, dict) and "lead_subtype" in enr:
-            data["enrichment_data"] = {k: v for k, v in enr.items() if k != "lead_subtype"}
-        rows.append(SimpleNamespace(**data))
-    return [
-        (
-            r,
-            {
-                "lists_count": r.overlap_count,
-                "lists": "; ".join(_label(t) for t in (r.matched_record_types or [])),
-                "counties": "; ".join(r.source_counties or []),
-            },
-        )
-        for r in rows
-    ]
+    try:
+        for r in result:
+            data = dict(r._mapping)
+            # Raw text() SQL: no column type runs, so every contact goes through the one
+            # decoder (UX 3.8s2), exactly like segments._decrypt_pii_rows. An unreadable
+            # value is None + a WARNING naming the lead and field: a blank cell, never
+            # ciphertext in the file and never a failed render. The arrays feed
+            # phone_2/3 + email_2/3. The bucket was ranked over ciphertext, so a
+            # malformed representative reads blank; no sibling is substituted (accepted).
+            lead = str(data.get("id"))
+            apply_group_sources(data)
+            data["phone"], _ = decode_scalar(data.get("phone"), field="phone", lead_id=lead)
+            data["email"], _ = decode_scalar(data.get("email"), field="email", lead_id=lead)
+            data["phone_type"], _ = clean_phone_type(data.get("phone_type"), lead_id=lead)
+            for kind in ("phones", "emails"):
+                data[kind], _ = decode_array(data.get(kind), kind=kind, lead_id=lead)
+            # The winning row's own enrichment_data carries a lead_subtype, but the
+            # bucket-AGGREGATED subtype (a.lead_subtype via PROBATE_SUBTYPE_AGG_SQL) is
+            # authoritative — a bucket's representative row may be non-probate. Drop the
+            # per-row subtype from a COPY (never mutate the fetched row) so
+            # build_lead_export_row falls back to the aggregated scalar (Codex P2).
+            enr = data.get("enrichment_data")
+            if isinstance(enr, dict) and "lead_subtype" in enr:
+                data["enrichment_data"] = {k: v for k, v in enr.items() if k != "lead_subtype"}
+            record = SimpleNamespace(**data)
+            yield record, {
+                "lists_count": record.overlap_count,
+                "lists": "; ".join(_label(t) for t in (record.matched_record_types or [])),
+                "counties": "; ".join(record.source_counties or []),
+            }
+    finally:
+        result.close()
 
 
 def _combined_pairs_all(
@@ -606,29 +622,16 @@ def compute_delivery_counts(db, user_id: str, job_ids: list[str]) -> dict[str, i
     }
 
 
-class RenderedCsv(NamedTuple):
-    """A rendered CSV and how many lead rows went into it.
-
-    The row count is returned rather than re-derived because the caller needs to
-    know whether the download carried any leads (it is the activation signal),
-    and the only other way to find out is to parse the bytes back. That parse was
-    a real bug: csv.reader refuses a field over 131,072 characters and
-    legal_description and heirs are uncapped, so an outsized lead turned a good
-    export into a 500 (#264). The renderer already has the number.
-    """
-
-    data: bytes
-    row_count: int
-
-
 def render_combined_csv(
     user_id: str,
     job_ids: list[str],
+    write: Callable[[bytes], object],
     hidden_fields: set[str] | None = None,
     delivery_mode: str = "everything",
-) -> RenderedCsv:
+) -> int:
     """Build the combined, deduped, overlap-flagged CSV ON DEMAND from the DB
-    (NOT the stored R2 snapshot). Used by the download endpoint so:
+    (NOT the stored R2 snapshot), handing it to `write` row by row so the file is never
+    whole in memory. Returns how many leads it carries. Used by the download endpoint so:
       - a re-download reflects later async skip-trace fills (fresh contacts), and
       - the API never needs R2 access (R2_ACCOUNT_ID/keys live on the worker, not
         the api — the stored object is only a 'barrier finished' marker).
@@ -641,14 +644,12 @@ def render_combined_csv(
     """
     from src.db.session import system_sync_session
 
-    with system_sync_session() as db:
-        pairs = _combined_pairs_all(db, user_id, job_ids, delivery_mode=delivery_mode)
-        buf = io.StringIO()
-        write_lead_csv_with_overlap(
-            pairs, buf, hidden_fields=hidden_fields, columns=BATCH_LEAD_COLUMNS)
-        db.rollback()  # read-only
-        # One CSV row per pair, so len(pairs) IS the lead count in the file.
-        return RenderedCsv(buf.getvalue().encode("utf-8"), len(pairs))
+    out = SimpleNamespace(write=lambda line: write(line.encode("utf-8")))
+    with system_sync_session() as db, contextlib.closing(_iter_combined_pairs(
+        db, user_id, job_ids, delivery_mode, limit=None, fetch_rows=_DOWNLOAD_FETCH_ROWS,
+    )) as pairs:
+        return write_lead_csv_with_overlap(
+            pairs, out, hidden_fields=hidden_fields, columns=BATCH_LEAD_COLUMNS)
 
 
 def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = None) -> None:

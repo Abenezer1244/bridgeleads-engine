@@ -14,9 +14,10 @@ Each run has three windows: baseline (no fault), fault, recovery. What is judged
   - baseline answers (every operation, finished before the fault) are all 2xx, else the run is
     INVALID: the stack was not healthy;
   - fault-redis: a signed-in read must not succeed while Redis is down (revocation fails closed);
-  - fault-redis needs at least MIN_OUTAGE_READS reads that lived wholly inside the outage;
+  - fault-redis needs at least MIN_OUTAGE_READS reads that lived wholly inside the outage and were
+    answered with the revocation check's own refusal: a timeout or another error shows nothing;
   - fault-lock needs at least MIN_OUTAGE_READS jobs reads in the fault and a waiter seen on the lock;
-  - after the fault ends, a read succeeds, failures stop arriving within RECOVERY_LIMIT_S, and in
+  - after the fault ends, a read succeeds and failures stop arriving within RECOVERY_LIMIT_S, and in
     the last LATE_S seconds every operation (read, signup, login, ready) succeeds and none fails;
   - fault-lock: at most COLLATERAL_LIMIT of reads on routes that do not touch the locked
     table may fail (one stuck table must not take the API down);
@@ -27,8 +28,10 @@ Each run has three windows: baseline (no fault), fault, recovery. What is judged
     an unknown outcome (client gave up) may be either, and a retry of it must be deterministic
     (400 if the account exists, 201 if not).
   - fault-lock, with the API's lock_timeout on (read from the API container): at least
-    1 - COLLATERAL_LIMIT of the jobs reads that ended while the lock was held ended in the
-    lock-timeout 503 (Retry-After 3), and some reads of unrelated routes were made.
+    1 - COLLATERAL_LIMIT of the jobs reads that were due while the lock was held ended in the
+    lock-timeout 503 (Retry-After 3), and some reads of unrelated routes were made. Due = ended
+    before the release, or still unanswered at it LOCK_SLACK_S after the lock_timeout ran out;
+    at least MIN_OUTAGE_READS must have been due.
 fault-lock also records how long the jobs route waits. Senders are closed loops: when answers slow down they
 send less, so a fault window carries fewer requests than the baseline.
 """
@@ -46,7 +49,9 @@ import psycopg2
 FAULTS = ("fault-redis", "fault-postgres", "fault-exhaust", "fault-lock")
 RECOVERY_LIMIT_S = 60.0
 COLLATERAL_LIMIT = 0.10
-MIN_OUTAGE_READS = 10  # fault-redis: reads that lived wholly inside the outage, to judge fail-closed
+MIN_OUTAGE_READS = 10  # the fewest reads a fault-redis or fault-lock run is judged on
+LOCK_SLACK_S = 5.0  # fault-lock: past the lock_timeout, for the wait for a pooled connection (4.1 s seen)
+REVOCATION_REFUSED = "503:Authentication service temporarily unavailable"  # auth_hardening.py
 LATE_S = 15.0  # the end of the run every operation must be clean in
 _SLOTS_FULL = ("remaining connection slots", "too many clients")  # fault-lock: share of reads on unrelated routes that may fail
 LEAK_MARKERS = ("traceback", 'file "', "sqlalchemy", "asyncpg", "psycopg", "redis.exceptions",
@@ -388,11 +393,11 @@ def verdict(name: str, rows: list[dict], fault: Fault, end: float, recon: dict) 
             no_ref_by[str(r["status"])] = no_ref_by.get(str(r["status"]), 0) + 1
     leaks = sum(1 for r in five if r.get("leak"))
     after = [r for r in reads if r["t"] >= fe]
-    bad_after = [r for r in after if not ok(r)]
+    bad_after = [r for r in rows if r["t"] >= fe and not ok(r)]  # logins and signups must recover too
     # judged by when the failure ARRIVED: a read sent at 59 s that times out at 74 s failed at 74 s
-    recovery_s = round(max(r["t"] + r["ms"] / 1000 for r in bad_after) - fe, 1) if bad_after else 0.0
+    recovery_s = max(r["t"] + r["ms"] / 1000 for r in bad_after) - fe if bad_after else 0.0
     done_ok = [r["t"] + r["ms"] / 1000 for r in after if ok(r)]
-    first_success_s = round(min(done_ok) - fe, 1) if done_ok else None
+    first_success_s = min(done_ok) - fe if done_ok else None
     # a request in flight when the fault started can still finish normally: judge from 3 s in
     # fail-open = a read that STARTED after the stop returned and FINISHED with a 2xx before the
     # start was issued: Redis was down for its whole life. One that waited and finished after
@@ -400,6 +405,7 @@ def verdict(name: str, rows: list[dict], fault: Fault, end: float, recon: dict) 
     outage_reads = ([r for r in reads if fault.down <= r["t"] and r["t"] + r["ms"] / 1000 < fe]
                     if name == "fault-redis" else [])
     open_reads = [r for r in outage_reads if ok(r)]
+    refused_reads = [r for r in outage_reads if str(r["status"]).startswith(REVOCATION_REFUSED)]
     late: dict = {}
     for r in rows:
         if r["t"] >= end - LATE_S:
@@ -419,11 +425,13 @@ def verdict(name: str, rows: list[dict], fault: Fault, end: float, recon: dict) 
     if name == "fault-lock":
         jobs = [r for r in reads if r["op"] == "read/jobs" and fault.down <= r["t"] < fe]  # sent once held
         other = [r for r in reads if r["op"] != "read/jobs" and fs <= r["t"] < fe]
+        due_s = (fault.info.get("api_lock_timeout_ms") or 0) / 1000 + LOCK_SLACK_S
         lock = {"jobs_reads_in_fault": len(jobs),
                 "jobs_timed_out": sum(1 for r in jobs if str(r["status"]).startswith("EXC")),
                 "jobs_max_ms": max((r["ms"] for r in jobs), default=None),
                 # the API's lock wait ran out: 503 with the lock's Retry-After, not a hang
                 "jobs_done_in_fault": sum(1 for r in jobs if r["t"] + r["ms"] / 1000 < fe),
+                "jobs_overdue": sum(1 for r in jobs if r["t"] + r["ms"] / 1000 >= fe and fe - r["t"] > due_s),
                 "jobs_lock_503": sum(1 for r in jobs if str(r["status"]).startswith("503")
                                      and r.get("retry_after") == "3" and r["t"] + r["ms"] / 1000 < fe),
                 "other_reads_in_fault": len(other),
@@ -436,29 +444,32 @@ def verdict(name: str, rows: list[dict], fault: Fault, end: float, recon: dict) 
         problems.append(f"{leaks} 5xx bodies with internals")
     if open_reads:
         problems.append(f"{len(open_reads)} signed-in reads succeeded with Redis down")
-    if name == "fault-redis" and len(outage_reads) < MIN_OUTAGE_READS:
-        problems.append(f"only {len(outage_reads)} reads lived inside the outage: fail-closed not shown")
+    if name == "fault-redis" and len(refused_reads) < MIN_OUTAGE_READS:
+        problems.append(f"only {len(refused_reads)} of {len(outage_reads)} reads inside the outage got the "
+                        f"revocation refusal: fail-closed not shown")
     if first_success_s is None:
         problems.append("no read succeeded after the fault")
+    elif first_success_s > RECOVERY_LIMIT_S:
+        problems.append(f"first read succeeded {first_success_s:.2f} s after the fault")
     if name == "fault-lock" and (lock["jobs_reads_in_fault"] < MIN_OUTAGE_READS
                                  or not fault.info.get("lock_waiters_max")):
         problems.append(f"lock not exercised: {lock['jobs_reads_in_fault']} jobs reads, "
                         f"{fault.info.get('lock_waiters_max')} waiters seen")
     if lock and not lock["other_reads_in_fault"]:
         problems.append("no reads of unrelated routes during the lock: collateral not shown")
-    # a jobs read that ended while the lock was still held, with the API's lock_timeout on, must
-    # have ended in the lock-timeout 503 (one sent near the end may still get its 200 after it)
+    # a jobs read due while the lock was still held, with the API's lock_timeout on, must have
+    # ended in the lock-timeout 503 (one sent near the end may still get its 200 after it)
+    due = lock["jobs_done_in_fault"] + lock["jobs_overdue"] if lock else 0
     if lock and fault.info.get("api_lock_timeout_ms") and (
-            not lock["jobs_done_in_fault"]
-            or lock["jobs_lock_503"] / lock["jobs_done_in_fault"] < 1 - COLLATERAL_LIMIT):
-        problems.append(f"only {lock['jobs_lock_503']}/{lock['jobs_done_in_fault']} jobs reads got the "
+            due < MIN_OUTAGE_READS or lock["jobs_lock_503"] / due < 1 - COLLATERAL_LIMIT):
+        problems.append(f"only {lock['jobs_lock_503']} of {due} jobs reads due got the "
                         f"lock-timeout 503 (Retry-After 3) with the API's lock_timeout on")
     if lock and lock["other_reads_in_fault"] and \
             lock["other_not_2xx"] / lock["other_reads_in_fault"] > COLLATERAL_LIMIT:
         problems.append(f"collateral: {lock['other_not_2xx']}/{lock['other_reads_in_fault']} "
                         f"reads of unrelated routes failed while jobs was locked")
     if recovery_s > RECOVERY_LIMIT_S:
-        problems.append(f"reads recovered after {recovery_s} s")
+        problems.append(f"requests still failing {recovery_s:.2f} s after the fault")
     for op in ("read", "signup", "login", "ready"):
         good, bad = late.get(op, [0, 0])
         if bad or not good:
@@ -471,7 +482,9 @@ def verdict(name: str, rows: list[dict], fault: Fault, end: float, recon: dict) 
     return {"verdict": result, "problems": problems, "baseline_not_2xx": len(base_bad),
             "fault_window": [round(fs, 3), round(fe, 3)], "fault_down_at": round(fault.down, 3),
             "fault_info": fault.info, "no_ref_by_status": no_ref_by,
-            "recovery_s": recovery_s, "first_success_s": first_success_s, "five_xx": len(five), "windows": windows,
+            "recovery_s": round(recovery_s, 1),
+            "first_success_s": None if first_success_s is None else round(first_success_s, 1), "five_xx": len(five), "windows": windows,
             "outage_reads": len(outage_reads) if name == "fault-redis" else None,
+            "outage_refused": len(refused_reads) if name == "fault-redis" else None,
             "late": {op: {"ok": g, "failed": b} for op, (g, b) in late.items()},
             "reconcile": recon, "lock": lock}

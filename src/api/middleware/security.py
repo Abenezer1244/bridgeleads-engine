@@ -6,8 +6,8 @@ import socket
 from urllib.parse import urlparse
 
 from fastapi import Request
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import Response
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.utils.logger import setup_logger
 
@@ -531,33 +531,52 @@ def sanitize_search(query: str | None) -> str | None:
 
 # ─── Security Headers Middleware ──────────────────────────────────────────────
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Adds security response headers to every response."""
+class SecurityHeadersMiddleware:
+    """Adds security response headers to every response.
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    Plain ASGI, not BaseHTTPMiddleware: that one forwards the body from its own task, so a
+    response could end while the middleware stayed blocked sending to a client that had
+    stopped reading (the log stream's deadline must reach the real send).
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                self._add(MutableHeaders(scope=message), scope)
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+    @staticmethod
+    def _add(headers: MutableHeaders, scope: Scope) -> None:
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers["X-Frame-Options"] = "DENY"
+        headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+        headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
         # M5 (full-SaaS review): Cross-Origin isolation headers.
         # COOP=same-origin prevents cross-origin windows from
         # retaining a reference to our browsing context; CORP=same-site
         # prevents other origins from embedding our JSON responses as
         # resources. Both are inexpensive hardening for a pure-JSON
         # API that is only consumed by our own frontend origin.
-        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
-        response.headers["Cross-Origin-Resource-Policy"] = "same-site"
+        headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        headers["Cross-Origin-Resource-Policy"] = "same-site"
         # HSTS — only add on production HTTPS
-        if request.url.scheme == "https":
-            response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
+        if scope.get("scheme") == "https":
+            headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
         # Account responses (tokens, API keys, sessions) are never cached, errors
         # included: an exception's response never carries a route's own headers.
         # A route that sets its own policy keeps it (the versioned avatar).
-        if request.url.path.startswith("/auth/") and "cache-control" not in response.headers:
-            response.headers["Cache-Control"] = "no-store"
-        return response
+        if scope["path"].startswith("/auth/") and "cache-control" not in headers:
+            headers["Cache-Control"] = "no-store"
 
 
 # ─── Audit Logger ─────────────────────────────────────────────────────────────

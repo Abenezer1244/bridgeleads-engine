@@ -9,7 +9,12 @@ from fastapi import BackgroundTasks, HTTPException, Request, status
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.auth import hash_password_async, verify_password_async
+from src.api.auth import (
+    PASSWORD_BUSY,
+    hash_password_async,
+    password_work_slot,
+    verify_password_async,
+)
 from src.api.middleware import audit_log, once_per, rate_limit
 from src.api.schemas import ForgotPasswordRequest, PasswordChange, ResetPasswordRequest
 from src.config import settings
@@ -102,13 +107,14 @@ async def change_user_password(
             detail="Your account changed while this request ran. Sign in and try again.",
         )
 
-    if not await verify_password_async(body.current_password, user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Current password is incorrect.",
-        )
-    await _check_reuse(user, body.new_password, db)
-    new_hash = await hash_password_async(body.new_password)
+    async with password_work_slot("login", detail=PASSWORD_BUSY):
+        if not await verify_password_async(body.current_password, user.password_hash):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Current password is incorrect.",
+            )
+        await _check_reuse(user, body.new_password, db)
+        new_hash = await hash_password_async(body.new_password, kind="login")
 
     # A2: a password change evicts every session, refresh token and the API key,
     # atomically with the new hash (see _commit_new_password).
@@ -283,8 +289,9 @@ async def reset_user_password(
 
     # Reuse policy (mirrors change_password): a reset link must NOT be a way
     # around the password-reuse rules. A rejection does NOT consume the link.
-    await _check_reuse(user, body.new_password, db)
-    new_hash = await hash_password_async(body.new_password)
+    async with password_work_slot("login", detail=PASSWORD_BUSY):
+        await _check_reuse(user, body.new_password, db)
+        new_hash = await hash_password_async(body.new_password, kind="login")
 
     # A reset is the canonical "I've been compromised" action: new password,
     # every session signed out and the API key cleared, in one commit, only if no
