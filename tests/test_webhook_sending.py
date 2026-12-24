@@ -440,6 +440,7 @@ def test_an_expired_lease_is_retried_and_its_sender_can_no_longer_store_anything
     tokens = dict(queued)
     with SyncSessionLocal() as db:
         stale = W._begin(db, d, tokens[d])
+    stale.took = W.HTTP_DEADLINE_S
     with sync_engine.begin() as c:
         c.execute(text("UPDATE webhook_deliveries SET claimed_at = now() - interval '6 minutes' "
                        "WHERE user_id = :u"), {"u": uid})
@@ -451,6 +452,7 @@ def test_an_expired_lease_is_retried_and_its_sender_can_no_longer_store_anything
     with SyncSessionLocal() as db:
         assert W._settle(db, stale, 410, None) is None
     assert _get(WebhookDelivery, d).status == "sending" and _get(WebhookEndpoint, ep).enabled
+    assert _get(WebhookEndpoint, ep).slow_until is None
     W.send_webhook(*queued[0])
     assert (_get(WebhookDelivery, d).status, _get(WebhookDelivery, d).attempts) == ("delivered", 2)
 
@@ -551,6 +553,130 @@ def test_a_huge_backlog_neither_blocks_others_nor_slows_the_pick(accounts, queue
     assert len(queued) == 3 and mine in {q[0] for q in queued}
     W.dispatch_webhooks()
     assert len(queued) == 3  # its two are still out, so the free slot stays free
+
+
+# ── slow endpoints ───────────────────────────────────────────────────────────
+
+def _soon() -> datetime:
+    return datetime.now(UTC) + timedelta(minutes=30)
+
+
+@pytest.mark.parametrize("answer, event_type", [(200, "run.completed"), (500, "run.completed"),
+                                                (200, W.TEST_EVENT)])
+def test_a_slow_answer_marks_the_endpoint_and_a_quick_one_clears_it(
+        accounts, receiver, queued, monkeypatch, answer, event_type):
+    monkeypatch.setattr(W, "SLOW_S", 0.3)
+    uid = accounts()
+    ep = _endpoint(uid, receiver.url)
+
+    def send():
+        _send_once(_delivery(uid, ep, _event(uid, event_type, fanned_out_at=datetime.now(UTC))))
+        return _get(WebhookEndpoint, ep).slow_until
+
+    receiver.reply = lambda h: receiver.status(h, answer)
+    assert send() is None  # quick, whatever it says
+    receiver.reply = lambda h: (time.sleep(0.4), receiver.status(h, answer))
+    marked = send()
+    assert timedelta(minutes=59) < marked - datetime.now(UTC) <= W.SLOW_FOR
+    receiver.reply = lambda h: receiver.status(h, answer)
+    assert send() is None
+
+
+def test_a_server_that_never_answers_is_slow(accounts, receiver, queued, monkeypatch):
+    monkeypatch.setattr(W, "SLOW_S", 0.3)
+    monkeypatch.setattr(W, "HTTP_DEADLINE_S", 0.5)
+    uid = accounts()
+    ep = _endpoint(uid, receiver.url)
+    receiver.reply = lambda h: time.sleep(1)
+    delivery = _delivery(uid, ep)
+    _send_once(delivery)
+    assert _get(WebhookDelivery, delivery).last_error == "timeout"
+    marked = _get(WebhookEndpoint, ep).slow_until
+    assert marked > datetime.now(UTC)
+
+    def no_dns(url):
+        raise socket.gaierror("no such host")
+
+    monkeypatch.setattr(wh, "check_url", no_dns)
+    delivery = _delivery(uid, ep)
+    _send_once(delivery)
+    assert _get(WebhookDelivery, delivery).last_error == "dns"
+    assert _get(WebhookEndpoint, ep).slow_until == marked  # it did not answer quickly
+
+
+def test_slow_endpoints_share_one_place_and_always_have_it(accounts, queued):
+    yesterday = datetime.now(UTC) - timedelta(days=1)
+    slow = {_delivery(uid, ep, next_attempt_at=yesterday)
+            for uid in [accounts() for _ in range(5)] for ep in [_endpoint(uid, slow_until=_soon())] for _ in range(2)}
+    healthy = {_delivery(uid, ep) for uid in [accounts() for _ in range(4)] for ep in [_endpoint(uid)] for _ in range(2)}
+    W.dispatch_webhooks()
+    first = {q[0] for q in queued}
+    assert len(first & slow) == 1 and len(first & healthy) == W.MAX_IN_FLIGHT - 1
+    # The healthy ones are done; the slow one is still out, so no other slow one goes.
+    with sync_engine.begin() as c:
+        c.execute(text("UPDATE webhook_deliveries SET status = 'delivered', delivered_at = now(), claim_token = NULL, claimed_at = NULL "
+                       "WHERE id = ANY(CAST(:d AS uuid[]))"), {"d": list(first & healthy)})
+    queued.clear()
+    W.dispatch_webhooks()
+    assert len(queued) == W.MAX_IN_FLIGHT - 1 and {q[0] for q in queued} <= healthy
+
+
+def test_an_accounts_slow_backlog_does_not_hide_its_other_endpoint(accounts, queued):
+    uid, other = accounts(), accounts()
+    busy = _delivery(other, _endpoint(other, slow_until=_soon()))
+    W.dispatch_webhooks()
+    assert [q[0] for q in queued] == [busy]  # the one slow place is taken
+    stuck = _endpoint(uid, slow_until=_soon())
+    for _ in range(5):
+        _delivery(uid, stuck, next_attempt_at=datetime.now(UTC) - timedelta(days=1))
+    mine = _delivery(uid, _endpoint(uid))
+    queued.clear()
+    W.dispatch_webhooks()
+    assert [q[0] for q in queued] == [mine]
+
+
+def test_a_mark_that_ran_out_no_longer_counts(accounts, queued):
+    past = datetime.now(UTC) - timedelta(seconds=1)
+    ran_out = {_delivery(uid, _endpoint(uid, slow_until=past)) for uid in [accounts() for _ in range(3)]}
+    slow = {_delivery(uid, _endpoint(uid, slow_until=_soon())) for uid in [accounts() for _ in range(3)]}
+    W.dispatch_webhooks()
+    sent = {q[0] for q in queued}
+    assert ran_out <= sent and len(sent & slow) == 1
+
+
+def test_the_slow_place_goes_to_an_accounts_oldest_and_not_to_a_full_account(accounts):
+    now = datetime.now(UTC)
+    full, other = accounts(), accounts()
+    busy = _endpoint(full)
+    for _ in range(W.MAX_IN_FLIGHT_PER_OWNER):
+        _delivery(full, busy, status="sending", claimed_at=now, claim_token=str(uuid.uuid4()))
+    _delivery(full, _endpoint(full, slow_until=_soon()), next_attempt_at=now - timedelta(days=1))
+    first = _endpoint(other, slow_until=_soon())
+    oldest = _delivery(other, first, next_attempt_at=now - timedelta(hours=2))
+    for ep in (first, _endpoint(other, slow_until=_soon())):
+        _delivery(other, ep, next_attempt_at=now - timedelta(hours=1))
+    with sync_engine.connect() as c:
+        for _ in range(8):  # the choice between accounts is random
+            picked = c.execute(W._PICK, {"per_owner": W.MAX_IN_FLIGHT_PER_OWNER,
+                                         "total": W.MAX_IN_FLIGHT}).scalars().all()
+            assert [str(p) for p in picked] == [oldest]
+
+
+def test_an_accounts_last_place_goes_to_its_slow_endpoint_and_the_next_to_its_healthy_one(accounts, queued):
+    """Neither can shut the other out: the slow one holds at most one of the two places."""
+    uid, now = accounts(), datetime.now(UTC)
+    healthy, stuck = _endpoint(uid), _endpoint(uid, slow_until=_soon())
+    out = _delivery(uid, healthy, status="sending", claimed_at=now, claim_token=str(uuid.uuid4()))
+    waiting = _delivery(uid, healthy, next_attempt_at=now - timedelta(days=1))
+    slow = [_delivery(uid, stuck) for _ in range(2)]
+    W.dispatch_webhooks()
+    assert len(queued) == 1 and queued[0][0] in slow
+    with sync_engine.begin() as c:
+        c.execute(text("UPDATE webhook_deliveries SET status = 'delivered', delivered_at = now(), "
+                       "claim_token = NULL, claimed_at = NULL WHERE id = :d"), {"d": out})
+    queued.clear()
+    W.dispatch_webhooks()
+    assert [q[0] for q in queued] == [waiting]
 
 
 # ── fan-out ──────────────────────────────────────────────────────────────────

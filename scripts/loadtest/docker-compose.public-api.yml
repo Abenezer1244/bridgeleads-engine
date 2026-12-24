@@ -1,0 +1,89 @@
+# LOCAL LOAD TEST OF /api/v1 AND CUSTOMER WEBHOOKS. Started by public_api.py, under its own
+# project name (bl-v1load), so it never touches another load stack.
+#
+# The network is internal: Docker gives it no route out, and nothing is published. The load
+# generator therefore runs inside it (`gen`). Both the worker and the generator try two public
+# addresses first and refuse to start if one answers.
+
+x-env: &env
+  DATABASE_URL: postgresql+asyncpg://bl:bl_loadtest_only@postgres/bl_loadtest
+  DATABASE_URL_SYNC: postgresql+psycopg2://bl:bl_loadtest_only@postgres/bl_loadtest
+  DATABASE_URL_MIGRATE: postgresql+psycopg2://bl:bl_loadtest_only@postgres/bl_loadtest
+  REDIS_URL: redis://redis:6379/0
+  ENVIRONMENT: development
+  SECRET_KEY: ${LT_SECRET:?public_api.py sets it}
+  BFF_SHARED_SECRET: ${LT_SECRET}
+  API_KEY_PEPPERS: v1:${LT_SECRET}
+  PUBLIC_API_ENABLED: "true"
+  API_BASE_URL: http://api:8000
+  FIELD_ENCRYPTION_KEY: ""
+  BLIND_INDEX_KEY: ""
+  PII_ENCRYPTION_STRICT: "false"
+  SKIP_TRACE_ENABLED: "false"
+  TRACERFY_API_TOKEN: ""
+  CAPTCHA_ENABLED: "false"
+  REGRID_ENABLED: "false"
+  RETENTION_PURGE_ENABLED: "false"
+  RESEND_API_KEY: ""
+  STRIPE_SECRET_KEY: ""
+  SENTRY_DSN: ""
+  OPS_ALERT_WEBHOOK_URL: ""
+  OPS_ALERT_EMAIL: ""
+  OPS_HEARTBEAT_URL: ""
+  LT_SETUP: ${LT_SETUP:-}  # copied into every result
+
+x-app: &app
+  image: bl-v1load:latest
+  environment: *env
+  volumes: [".:/lt:ro"]
+  tmpfs: ["/app/logs:uid=1000,gid=1000,mode=0755"]
+
+networks:
+  default:
+    internal: true
+
+services:
+  postgres:
+    image: postgres:16  # Debian: ships a certificate, so every connection pays for TLS, as in production
+    environment: {POSTGRES_DB: bl_loadtest, POSTGRES_USER: bl, POSTGRES_PASSWORD: bl_loadtest_only}
+    # 90 connections: production's limit
+    command: postgres -c max_connections=90 -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U bl -d bl_loadtest"], interval: 2s, timeout: 3s, retries: 30}
+
+  redis:
+    image: redis:7-alpine
+
+  migrate:
+    <<: *app
+    command: python scripts/migrate.py
+    depends_on: {postgres: {condition: service_healthy}}
+
+  api:  # one Railway replica: one process, one CPU, the app role with RLS
+    <<: *app
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --log-level warning
+    environment:
+      <<: *env
+      DATABASE_URL: postgresql+asyncpg://bridgeleads_app:${LT_SECRET}@postgres/bl_loadtest
+      DATABASE_URL_SYNC: postgresql+psycopg2://bridgeleads_app:${LT_SECRET}@postgres/bl_loadtest
+      RLS_ENFORCE: "true"
+      API_DB_CONNECTIONS_PER_PROCESS: ${LT_API_POOL:-0}
+    cpus: 1.0
+    mem_limit: 1g
+
+  worker:  # start.sh's command for WORKER_QUEUES=webhooks, sending to `receiver` only
+    <<: *app
+    command: python /lt/public_api_worker.py worker ${LT_WORKER_CONCURRENCY:-4}
+    environment: {<<: *env, PYTHONPATH: /app}
+    depends_on: [receiver]  # it looks up that address once
+    cpus: 1.0
+    mem_limit: 1g
+
+  receiver:  # stands in for customers' servers
+    <<: *app
+    command: python /lt/public_api_worker.py receiver
+
+  gen:
+    <<: *app
+    command: sleep infinity
+    environment: {<<: *env, PYTHONPATH: "/app:/lt"}
+    depends_on: [api, worker]

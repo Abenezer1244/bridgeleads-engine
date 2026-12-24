@@ -171,7 +171,7 @@ _GRANTS = [
     "GRANT EXECUTE ON FUNCTION public.create_webhook_test(uuid), public.retry_webhook_delivery(uuid, uuid)"
     " TO bridgeleads_app",
     "GRANT SELECT ON webhook_endpoints, webhook_events, webhook_deliveries TO bridgeleads_system",
-    "GRANT UPDATE (enabled, disabled_reason, failing_since) ON webhook_endpoints "
+    "GRANT UPDATE (enabled, disabled_reason, failing_since, slow_until) ON webhook_endpoints "
     "TO bridgeleads_system",
     "GRANT UPDATE (fanned_out_at) ON webhook_events TO bridgeleads_system",
     "GRANT DELETE ON webhook_events TO bridgeleads_system",
