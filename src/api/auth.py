@@ -92,9 +92,14 @@ def shutdown_password_pools() -> None:
 _slot_jobs: ContextVar[list[Future] | None] = ContextVar("_slot_jobs", default=None)
 
 
+PASSWORD_BUSY = "The server is busy. Please try again in a few seconds."
+
+
 @asynccontextmanager
-async def password_work_slot(kind: str):
-    """Admit one signup or login whose bcrypt work this process can serve soon.
+async def password_work_slot(kind: str, *, detail: str = "auth-busy"):
+    """Admit one request whose bcrypt work this process can serve soon: a signup, or a
+    login or any other password check (kind "login"). A request runs its hashes one after
+    another, so the queue holds at most one per slot however many it needs.
 
     Take it before the request's first DB query, so a refused request holds no
     connection. The check-and-increment has no await in between, so it is atomic
@@ -108,8 +113,9 @@ async def password_work_slot(kind: str):
             mark_signup_busy()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            # A stable code: the website retries only this refusal (nothing was written yet).
-            detail="auth-busy",
+            # "auth-busy" is a stable code: the website retries only this refusal (nothing was
+            # written yet). The settings and reset pages show their detail as it is.
+            detail=detail,
             headers={"Retry-After": "5"},
         )
     _hash_in_flight[kind] += 1
@@ -160,8 +166,9 @@ async def _run_hash(kind: str, fn, *args):
         raise
 
 
-async def hash_password_async(password: str) -> str:
-    return await _run_hash("signup", hash_password, password)
+async def hash_password_async(password: str, *, kind: str = "signup") -> str:
+    """`kind`: the slot the caller holds, so each queue keeps its bound."""
+    return await _run_hash(kind, hash_password, password)
 
 
 async def verify_password_async(plain: str, hashed: str) -> bool:
