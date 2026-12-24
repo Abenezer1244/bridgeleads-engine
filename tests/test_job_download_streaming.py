@@ -23,6 +23,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.pool import NullPool
 from starlette.requests import ClientDisconnect
 
+from src.api import download_spool
 from src.api.routes import jobs as jobs_routes
 from src.config import settings
 from src.db.models import Job, Result, ScraperConfig
@@ -126,7 +127,7 @@ async def test_the_file_closes_even_when_sending_fails(fail_on):
         if message["type"] == fail_on:
             raise OSError("client went away")
 
-    response = jobs_routes._ClosingStreamingResponse(body(), on_close=on_close, media_type="text/csv")
+    response = download_spool.ClosingStreamingResponse(body(), on_close=on_close, media_type="text/csv")
     # Starlette turns a failing send into ClientDisconnect (ASGI spec >= 2.4).
     with pytest.raises((OSError, ClientDisconnect)):
         await _drive(response, send)
@@ -148,7 +149,7 @@ async def test_the_file_closes_after_a_complete_download():
     async def send(message):
         sent.append(message["type"])
 
-    await _drive(jobs_routes._ClosingStreamingResponse(body(), on_close=on_close), send)
+    await _drive(download_spool.ClosingStreamingResponse(body(), on_close=on_close), send)
     assert closed == [True] and "http.response.body" in sent
 
 
@@ -201,27 +202,27 @@ async def test_a_client_that_stops_reading_holds_no_database_connection(client, 
     assert started["status"] == 200  # an error body would hold no connection either
     assert started["headers"][b"content-type"].startswith(b"text/csv")
     assert during == before
-    assert jobs_routes._DownloadSpool.total == 0
+    assert download_spool.DownloadSpool.total == 0
 
 
 def test_a_file_never_sent_or_failing_to_close_gives_its_share_back(monkeypatch):
-    spool = jobs_routes._DownloadSpool()
+    spool = download_spool.DownloadSpool()
     spool.write(b"x" * 10)
-    assert jobs_routes._DownloadSpool.total == 10
+    assert download_spool.DownloadSpool.total == 10
     del spool  # its response never ran
-    assert jobs_routes._DownloadSpool.total == 0
+    assert download_spool.DownloadSpool.total == 0
 
     class FailsToClose(tempfile.SpooledTemporaryFile):
         def close(self):
             super().close()
             raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(jobs_routes.tempfile, "SpooledTemporaryFile", FailsToClose)
-    spool = jobs_routes._DownloadSpool()
+    monkeypatch.setattr(download_spool.tempfile, "SpooledTemporaryFile", FailsToClose)
+    spool = download_spool.DownloadSpool()
     spool.write(b"x" * 10)
     with pytest.raises(OSError):
         spool.close()
-    assert jobs_routes._DownloadSpool.total == 0
+    assert download_spool.DownloadSpool.total == 0
     monkeypatch.undo()
     spool.file = tempfile.SpooledTemporaryFile()  # so its __del__ has nothing to raise
 
@@ -232,13 +233,13 @@ async def test_downloads_past_the_disk_budget_are_refused_and_give_their_share_b
     session, job_id = await _session_with_a_large_run(client, db, _ROWS)
     auth = {"Authorization": f"Bearer {session['access_token']}"}
     monkeypatch.setattr(jobs_routes, "_DOWNLOAD_STREAM_ROWS", 7)
-    monkeypatch.setattr(jobs_routes, "_DOWNLOAD_SPOOL_TOTAL_BYTES", 2000)  # filled part-way
+    monkeypatch.setattr(download_spool, "_SPOOL_TOTAL_BYTES", 2000)  # filled part-way
     refused = await client.get(f"/jobs/{job_id}/download", headers=auth)
     assert refused.status_code == 503 and refused.headers["retry-after"] == "30"
-    assert jobs_routes._DownloadSpool.total == 0
+    assert download_spool.DownloadSpool.total == 0
     monkeypatch.undo()
     assert (await client.get(f"/jobs/{job_id}/download", headers=auth)).status_code == 200
-    assert jobs_routes._DownloadSpool.total == 0
+    assert download_spool.DownloadSpool.total == 0
 
 
 @pytest.mark.asyncio
@@ -260,7 +261,7 @@ async def test_a_build_failure_is_an_error_and_leaves_no_file(client, db, monkey
                 raise OSError(28, "No space left on device")
             return super().write(data)
 
-    monkeypatch.setattr(jobs_routes.tempfile, "SpooledTemporaryFile", FailsOnSecondWrite)
+    monkeypatch.setattr(download_spool.tempfile, "SpooledTemporaryFile", FailsOnSecondWrite)
     dl = await client.get(
         f"/jobs/{job_id}/download", headers={"Authorization": f"Bearer {session['access_token']}"})
     assert dl.status_code == 500  # before, the client got a 200 and a cut-off file
@@ -273,8 +274,8 @@ async def test_a_file_past_the_memory_limit_is_still_complete(client, db, monkey
     session, job_id = await _session_with_a_large_run(client, db, _ROWS)
     auth = {"Authorization": f"Bearer {session['access_token']}"}
     whole = await client.get(f"/jobs/{job_id}/download", headers=auth)
-    monkeypatch.setattr(jobs_routes, "_DOWNLOAD_SPOOL_BYTES", 100)  # rolls over to disk at once
-    monkeypatch.setattr(jobs_routes, "_DOWNLOAD_SEND_BYTES", 64)
+    monkeypatch.setattr(download_spool, "_SPOOL_BYTES", 100)  # rolls over to disk at once
+    monkeypatch.setattr(download_spool, "_SEND_BYTES", 64)
     spilled = await client.get(f"/jobs/{job_id}/download", headers=auth)
     assert spilled.status_code == 200
     assert spilled.content == whole.content

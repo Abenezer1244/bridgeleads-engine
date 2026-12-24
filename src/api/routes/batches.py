@@ -8,7 +8,6 @@ by the dispatch worker (system-written), so this route only persists the parent
 + children, then kicks off the fan-out.
 """
 import hashlib
-import io
 import json
 import uuid
 from datetime import UTC, datetime
@@ -23,6 +22,7 @@ from starlette.background import BackgroundTask
 
 from src.api.auth import CurrentUser
 from src.api.deps import get_rls_db
+from src.api.download_spool import ClosingStreamingResponse, DownloadSpool
 from src.api.download_tracking import mark_leads_downloaded
 from src.api.entitlements import (
     Violation,
@@ -1038,6 +1038,7 @@ async def download_batch(
         await rate_limit(request, zone="export", identifier=current_user.id)
         batch = await _owned_batch(db, batch_id, current_user.id)  # 404s if not the owner
         run = await _run_for(db, batch_id, current_user.id)
+        await db.commit()  # the build uses its own connection; do not hold this one too
         return await _stream_run_csv(batch_id, run, batch.fields, batch.delivery_mode or "everything")
 
 
@@ -1063,13 +1064,24 @@ async def _stream_run_csv(
     from src.workers.batch_export import render_combined_csv
 
     hidden_fields = resolve_hidden_output_fields(batch_fields)
+    owner_id, job_ids = run.user_id, list(run.child_job_ids or [])
+
+    def build() -> tuple[DownloadSpool, int]:
+        spool = DownloadSpool()
+        try:
+            rows = render_combined_csv(owner_id, job_ids, spool.write, hidden_fields, delivery_mode)
+            spool.file.seek(0)
+            return spool, rows
+        except BaseException:
+            spool.close()
+            raise
+
     try:
         # render_combined_csv opens a sync session + builds the CSV — run off the
         # event loop so the DB/CSV work can't block other requests.
-        rendered = await run_in_threadpool(
-            render_combined_csv, run.user_id, run.child_job_ids or [],
-            hidden_fields, delivery_mode,
-        )
+        spool, row_count = await run_in_threadpool(build)
+    except HTTPException:  # too many downloads waiting: its own 503 + Retry-After
+        raise
     except Exception as exc:  # build failure — surface a clean 503
         _logger.error("batch %s download failed: %s", batch_id, str(exc)[:200])
         raise HTTPException(
@@ -1078,8 +1090,13 @@ async def _stream_run_csv(
         ) from exc
     # Run-suffixed so files from different occurrences don't overwrite each other.
     filename = f"batch-{batch_id[:8]}-{run.id[:8]}.csv"
-    return StreamingResponse(
-        io.BytesIO(rendered.data),
+
+    async def close_spool() -> None:
+        spool.close()
+
+    return ClosingStreamingResponse(
+        spool.chunks(),
+        on_close=close_spool,
         media_type="text/csv",
         # no-store: lead contacts in the file; both download routes' errors get it
         # from no_store_errors().
@@ -1097,7 +1114,7 @@ async def _stream_run_csv(
         # bytes back to find out is what could 500 the download (#264).
         background=(
             BackgroundTask(mark_leads_downloaded, str(run.user_id))
-            if rendered.row_count else None
+            if row_count else None
         ),
     )
 
@@ -1178,6 +1195,7 @@ async def download_batch_run(
         ).scalar_one_or_none()
         if run is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+        await db.commit()  # the build uses its own connection; do not hold this one too
         return await _stream_run_csv(batch_id, run, batch.fields, batch.delivery_mode or "everything")
 
 

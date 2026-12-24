@@ -942,11 +942,12 @@ def build_overlap_export_row(
 
 
 def write_lead_csv_with_overlap(
-    rows: list[tuple[Any, dict[str, Any]]], filelike, hidden_fields: set[str] | None = None,
+    rows: Iterable[tuple[Any, dict[str, Any]]], filelike, hidden_fields: set[str] | None = None,
     columns: list[str] = OVERLAP_LEAD_COLUMNS,
-) -> None:
+) -> int:
     """Write the overlap/combine CSV. `rows` = iterable of (record, overlap_dict),
     already ordered by the caller (hottest-first). Header + rows, no footer.
+    Returns the number of rows written (never re-derived by parsing the file, #264).
 
     `hidden_fields` (from the batch's shared `fields`) blanks the user-deselected
     hideable columns, keeping the combined CSV consistent with each per-job export.
@@ -960,8 +961,11 @@ def write_lead_csv_with_overlap(
     auction_today = auction_reference_date(_now)
     writer = csv.DictWriter(filelike, fieldnames=columns)
     writer.writeheader()
+    written = 0
     for record, overlap in rows:
         writer.writerow(build_overlap_export_row(
             record, overlap, hidden_fields, today=today, auction_today=auction_today,
             columns=columns,
         ))
+        written += 1
+    return written
