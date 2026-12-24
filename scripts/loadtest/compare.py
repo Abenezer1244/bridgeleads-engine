@@ -16,10 +16,14 @@ from pathlib import Path
 THRESHOLDS = [
     # (scenario, description, predicate over the summary)
     ("signup-100", "100/100 accounts created", lambda s: s["created"] == 100),
-    ("signup-100", "0 signup 5xx or transport errors", lambda s: bad(s, "signup") == 0),
-    ("signup-100", "health probe p99 < 250 ms during the burst", lambda s: s["ops"]["health-probe"]["p99_ms"] < 250),
-    ("mix", "dashboard GET p95 < 1000 ms during the signup burst", lambda s: s["ops"]["dashboard"]["p95_ms"] < 1000),
-    ("mix", "0 5xx or transport errors on any operation", lambda s: sum(bad(s, op) for op in s["ops"]) == 0),
+    ("signup-100", "100 signups and the health probe sent, every answer 2xx",
+     lambda s: sent(s, signup=100) and all_2xx(s)),
+    ("signup-100", "health probe p99 < 250 ms during the burst", lambda s: op(s, "health-probe")["p99_ms"] < 250),
+    ("mix", "100/100 accounts created", lambda s: s["created"] == 100),
+    ("mix", "dashboard GET p95 < 1000 ms during the signup burst", lambda s: op(s, "dashboard")["p95_ms"] < 1000),
+    # 500 = each of the 100 readers finishing at least one five-GET dashboard
+    ("mix", "100 signups, 50 logins, 500+ dashboard GETs and the health probe sent, every answer 2xx",
+     lambda s: sent(s, signup=100, login=50) and op(s, "dashboard")["count"] >= 500 and all_2xx(s)),
 ]
 
 
@@ -232,13 +236,27 @@ def calibrate(single: Path, sharded: Path, shards: int) -> None:
     print(f"CALIBRATION PASS: scaling gate --min-rate {0.9 * ma:.4f}")
 
 
-def bad(summary: dict, op: str) -> int:
-    codes = summary["ops"].get(op, {}).get("codes", {})
-    return sum(n for code, n in codes.items() if code.startswith("5") or code.startswith("EXC"))
+def sent(summary: dict, **counts: int) -> bool:
+    return summary["burst_probed"] and all(op(summary, k)["count"] == n for k, n in counts.items())
+
+
+def all_2xx(summary: dict) -> bool:
+    """A 401 or 429 is a failed request as much as a 5xx: a refused reader loads nothing."""
+    return all(code.startswith("2") for o in summary["ops"].values() for code in o["codes"])
 
 
 def load(folder: Path) -> dict[str, dict]:
-    return {p.stem: json.loads(p.read_text())["summary"] for p in sorted(folder.glob("*.json"))}
+    out = {}
+    for p in sorted(folder.glob("*.json")):
+        data = json.loads(p.read_text())
+        burst = min((r["t"] for r in data["rows"] if r["op"] == "signup"), default=float("inf"))
+        out[p.stem] = {
+            **data["summary"],
+            # counted again from the ids: older summaries counted an account returned twice as two
+            "created": len(set(data["created_user_ids"])),
+            # probing starts 200 ms before the burst: a probe answered before it measured nothing
+            "burst_probed": any(r["op"] == "health-probe" and r["t"] + r["ms"] / 1000 > burst for r in data["rows"])}
+    return out
 
 
 def main() -> None:
