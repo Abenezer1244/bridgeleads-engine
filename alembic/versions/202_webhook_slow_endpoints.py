@@ -7,6 +7,9 @@ worker writes it.
 The dispatcher now takes the oldest due deliveries of each endpoint, not of each account, so
 198's account index is replaced by one per endpoint.
 
+No CONCURRENTLY, and the old index goes at once: the webhook tables are empty in production and
+stay so until PUBLIC_API_ENABLED is on (counted 2026-12-24). This must deploy before that.
+
 Mirrored in scripts/provision_rls_roles.sql and scripts/_cutover_step2_grants_policies.py.
 
 Revision ID: 202
@@ -44,6 +47,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute(text("SET LOCAL lock_timeout = '5s'"))
     op.create_index(_OLD, "webhook_deliveries", ["user_id", "next_attempt_at", "id"], postgresql_where=_PENDING)
     op.drop_index(_NEW, table_name="webhook_deliveries")
     op.drop_column("webhook_endpoints", "slow_until")

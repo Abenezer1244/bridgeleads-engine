@@ -53,7 +53,10 @@ TICK_S = 15  # beat's dispatch-webhooks
 def up(pool: int, concurrency: int) -> None:
     root = HERE.parents[1]
     secret = secrets.token_hex(32)
-    env = {**os.environ, "LT_SECRET": secret, "LT_API_POOL": str(pool), "LT_WORKER_CONCURRENCY": str(concurrency)}
+    image = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", "bl-v1load:latest"], check=True,
+                           stdout=subprocess.PIPE, text=True).stdout.strip()
+    env = {**os.environ, "LT_SECRET": secret, "LT_API_POOL": str(pool), "LT_WORKER_CONCURRENCY": str(concurrency),
+           "LT_SETUP": f"api pool {pool}, {concurrency} webhook processes, image {image[7:19]}"}
     down()
 
     def compose(*args: str, **kw) -> None:
@@ -66,15 +69,32 @@ def up(pool: int, concurrency: int) -> None:
         compose(*psql, "-v", f"app_pw={secret}", "-v", f"sys_pw={secret}",
                 input=(root / "scripts" / script).read_bytes(), stdout=subprocess.DEVNULL)
     compose(*psql, "-c", "UPDATE county_connectors SET health_status = 'healthy' WHERE active")
+    compose(*psql, "-c", f"COMMENT ON DATABASE bl_loadtest IS '{secret}'")  # _clean asks for it
     compose("up", "-d", "api", "worker", "receiver", "gen")
 
 
+def _ours() -> None:
+    """Only this machine's Docker, and only a stack that this very file started."""
+    def ask(*args: str) -> str:
+        return subprocess.run(["docker", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
+
+    host = os.environ.get("DOCKER_HOST") or ask("context", "inspect", "-f", "{{.Endpoints.docker.Host}}").strip()
+    if not host.startswith(("npipe://", "unix://")):
+        sys.exit("refusing: Docker is not on this machine")
+    started_by = ask("ps", "-a", "--filter", "label=com.docker.compose.project=bl-v1load",
+                     "--format", '{{.Label "com.docker.compose.project.config_files"}}').splitlines()
+    if any(Path(p) != Path(COMPOSE[-1]) for p in started_by):
+        sys.exit("refusing: another checkout started bl-v1load; take it down from there")
+
+
 def down() -> None:
+    _ours()
     subprocess.run([*COMPOSE, "down", "-v", "--remove-orphans"], check=True, stderr=subprocess.DEVNULL,
                    env={**os.environ, "LT_SECRET": "unused"})
 
 
 def run(scenario: str, out: Path) -> None:
+    _ours()
     with out.open("x"):  # never over an earlier result
         pass
     stats: dict[str, list[tuple[float, float, str]]] = {}
@@ -100,12 +120,14 @@ def run(scenario: str, out: Path) -> None:
     lo, hi = result.pop("window")
     result["containers"] = {}
     for name, samples in stats.items():
-        cpu = [c for at, c, _ in samples if lo <= at <= hi]
-        if cpu:
+        inside = [s for s in samples if lo <= s[0] <= hi]
+        if inside:
+            cpu = [c for _, c, _ in inside]
             result["containers"][name] = {"cpu_pct_mean": round(statistics.mean(cpu), 1), "cpu_pct_max": max(cpu),
-                                          "mem_last": samples[-1][2], "samples": len(cpu)}
+                                          "mem_last": inside[-1][2], "samples": len(cpu)}
     # without these the run proves nothing
     result["checks"]["the containers were measured"] = len(result["containers"]) == 3
+    result["checks"]["the database was measured"] = result["samples"] >= (hi - lo) / 2
     out.write_text(json.dumps(result, indent=1), encoding="utf-8")
     print(json.dumps(result, indent=1))
     sys.exit(0 if all(result["checks"].values()) else 1)
@@ -170,10 +192,14 @@ def _clean() -> None:
     from src.db.session import SyncSessionLocal
 
     with SyncSessionLocal() as db:
+        # `up` wrote this stack's secret on the database it created; no other one has it.
+        mark = db.execute(text("SELECT shobj_description(oid, 'pg_database') FROM pg_database "
+                               "WHERE datname = current_database()")).scalar()
+        if mark != settings.SECRET_KEY:
+            sys.exit("refusing: this database was not made by `up`")
         db.execute(text("DELETE FROM users"))
         db.commit()
-        db.execute(text("SELECT 1 / (count(*) > 1)::int FROM county_connectors"))  # the fixture is still there
-    redis.Redis.from_url(settings.REDIS_URL).flushall()
+    redis.Redis.from_url(settings.REDIS_URL).flushdb()
 
 
 def _accounts(n: int) -> list[dict]:
@@ -364,14 +390,16 @@ async def creates() -> dict:
 
     sampler = Sampler()
     sampler.start()
+    began = time.monotonic()
     pairs = await _burst([c for a in many for c in [post(a, uuid.uuid4().hex)] * 2])
+    span = time.monotonic() - began
     flood = await _burst([post(one, uuid.uuid4().hex) for _ in range(40)])
     # 9 of its 10 counties are used; the new ones race for the last place
     race = await _burst([post(capped, uuid.uuid4().hex, county, kind) for county, kind in free])
     same = all(sorted((a[0], b[0])) == [200, 201] and a[1]["id"] == b[1]["id"]
                for a, b in zip(pairs[::2], pairs[1::2], strict=True))
     return {"pairs": _tally(pairs), "one_key_40": _tally(flood), "last_county": _tally(race),
-            "pairs_ms": _summary([("create", r[0], r[3]) for r in pairs], 1)["create"], **sampler.report(),
+            "pairs_ms": _summary([("create", r[0], r[3]) for r in pairs], span)["create"], **sampler.report(),
             "checks": {"each pair made one scraper": same and all(made(a) == 1 for a in many),
                        "one key made exactly 10": _tally(flood) == {201: 10, 429: 30} and made(one) == 10,
                        "the plan's county limit held": len(free) > 2 and _tally(race) == {201: 1, 402: len(free) - 1} and made(capped) == 1}}
@@ -458,6 +486,14 @@ def _sql(statement: str, **params) -> list:
         return out
 
 
+def _owed(uids: list[str], mode: str) -> list[tuple[str, str]]:
+    """What the customers' server should have been sent: (path, event), as it logs them."""
+    from src.utils import webhooks as wh
+
+    return sorted((f"/{mode}/{u}", wh.event_public_id(e)) for u, e in _sql(
+        "SELECT user_id::text, id FROM webhook_events WHERE user_id = ANY(CAST(:u AS uuid[]))", u=uids))
+
+
 def _seen() -> list[dict]:
     import httpx
 
@@ -496,7 +532,8 @@ def _hooks(cohorts: list[tuple[int, int, str]], watch: str, limit_s: float) -> t
               "ticks_ms": beat.ticks_ms, "attempts_seen": len(seen), "repeats_after_success": len(ok) - len(set(ok)),
               **sampler.report(),
               "checks": {"every ended run recorded an event": events == sum(n * e for n, e, _ in cohorts),
-                         "all delivered": got == want, "nothing sent twice": len(ok) == len(set(ok))}}
+                         "all delivered": got == want,
+                         "each event reached its own customer once": sorted(ok) == _owed(watched, watch)}}
     return result, seen
 
 
@@ -509,6 +546,19 @@ def hooks_burst() -> dict:
 def hooks_slow() -> dict:
     result, _ = _hooks([(50, 10, "fast"), (5, 10, "hang")], "fast", 180)
     result["checks"]["95% within a minute"] = result["wait_s"][95] <= 60
+    time.sleep(35)  # each finished send starts the next: the slow ones go on alone
+    first, sent = {}, sorted((s["at"], s["path"]) for s in _seen() if s["status"] is None)
+    for at, path in sent:
+        first.setdefault(path, at)
+    known = max(first.values()) + 11  # the last first attempt has timed out: all are marked
+    alone = [at for at, _ in sent if at > known]
+    gaps = [b - a for a, b in zip(alone, alone[1:], strict=False)]
+    result["slow"] = {"attempts": len(sent), "after_all_were_marked": len(alone),
+                      "gaps_s": [round(g, 1) for g in gaps]}
+    marked = _sql("SELECT count(*) FROM webhook_endpoints WHERE slow_until > now()")[0][0]
+    late = _sql("SELECT count(*) FROM webhook_deliveries WHERE last_error = 'timeout'")[0][0]
+    result["checks"] |= {"all 5 were tried, timed out and were marked": len(first) == 5 == marked and late >= 5,
+                         "then one slow delivery at a time, and never none": len(gaps) >= 2 and all(9 < g < 16 for g in gaps)}
     return result
 
 
@@ -518,9 +568,10 @@ def hooks_retry() -> dict:
     for s in seen:
         tries.setdefault((s["path"], s["event"]), []).append(s["at"])
     gaps = [t[1] - t[0] for t in tries.values() if len(t) == 2]
-    result["retry_gap_s"] = {"min": round(min(gaps), 1), "median": round(statistics.median(gaps), 1), "max": round(max(gaps), 1)}
+    if gaps:
+        result["retry_gap_s"] = {"min": round(min(gaps), 1), "median": round(statistics.median(gaps), 1), "max": round(max(gaps), 1)}
     result["checks"]["two attempts each"] = len(gaps) == len(tries) == result["of"]
-    result["checks"]["no retry before its wait (30 s, less 20%)"] = min(gaps) >= 24
+    result["checks"]["no retry before its wait (30 s, less 20%)"] = min(gaps, default=0) >= 24
     return result
 
 
@@ -554,16 +605,17 @@ def hooks_backlog() -> dict:
 def inside(scenario: str) -> None:
     from public_api_worker import refuse_unless_sealed
 
-    refuse_unless_sealed()
-    _clean()
     if scenario.startswith("reads-"):
-        result = asyncio.run(reads(int(scenario.removeprefix("reads-"))))
+        n = int(scenario.removeprefix("reads-"))
+        go = lambda: asyncio.run(reads(n))  # noqa: E731
     elif scenario in ("creates", "limits"):
-        result = asyncio.run({"creates": creates, "limits": limits}[scenario]())
+        go = lambda: asyncio.run({"creates": creates, "limits": limits}[scenario]())  # noqa: E731
     else:
-        result = {"hooks-burst": hooks_burst, "hooks-slow": hooks_slow, "hooks-retry": hooks_retry,
-                  "hooks-backlog": hooks_backlog}[scenario]()
-    print(json.dumps({"scenario": scenario, **result}))
+        go = {"hooks-burst": hooks_burst, "hooks-slow": hooks_slow, "hooks-retry": hooks_retry,
+              "hooks-backlog": hooks_backlog}[scenario]
+    refuse_unless_sealed()
+    _clean()  # only once the scenario is known
+    print(json.dumps({"scenario": scenario, "setup": os.environ["LT_SETUP"], **go()}))
 
 
 if __name__ == "__main__":
@@ -572,7 +624,7 @@ if __name__ == "__main__":
     ap.add_argument("scenario", nargs="?")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--pool", type=int, default=0, help="API_DB_CONNECTIONS_PER_PROCESS")
-    ap.add_argument("--concurrency", type=int, default=2, help="the webhook worker's processes")
+    ap.add_argument("--concurrency", type=int, default=4, help="the webhook worker's processes")
     args = ap.parse_args()
     if args.command == "up":
         up(args.pool, args.concurrency)

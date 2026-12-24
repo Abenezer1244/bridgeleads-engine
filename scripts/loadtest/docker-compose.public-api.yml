@@ -1,9 +1,9 @@
 # LOCAL LOAD TEST OF /api/v1 AND CUSTOMER WEBHOOKS. Started by public_api.py, under its own
 # project name (bl-v1load), so it never touches another load stack.
 #
-# The network is internal: no container here can reach the internet or the host, and nothing
-# is published. The load generator therefore runs inside it (`gen`). Both the worker and the
-# generator refuse to start if they can get out.
+# The network is internal: Docker gives it no route out, and nothing is published. The load
+# generator therefore runs inside it (`gen`). Both the worker and the generator try two public
+# addresses first and refuse to start if one answers.
 
 x-env: &env
   DATABASE_URL: postgresql+asyncpg://bl:bl_loadtest_only@postgres/bl_loadtest
@@ -30,6 +30,7 @@ x-env: &env
   OPS_ALERT_WEBHOOK_URL: ""
   OPS_ALERT_EMAIL: ""
   OPS_HEARTBEAT_URL: ""
+  LT_SETUP: ${LT_SETUP:-}  # copied into every result
 
 x-app: &app
   image: bl-v1load:latest
@@ -71,7 +72,7 @@ services:
 
   worker:  # start.sh's command for WORKER_QUEUES=webhooks, sending to `receiver` only
     <<: *app
-    command: python /lt/public_api_worker.py worker ${LT_WORKER_CONCURRENCY:-2}
+    command: python /lt/public_api_worker.py worker ${LT_WORKER_CONCURRENCY:-4}
     environment: {<<: *env, PYTHONPATH: /app}
     depends_on: [receiver]  # it looks up that address once
     cpus: 1.0

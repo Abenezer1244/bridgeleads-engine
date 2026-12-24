@@ -336,7 +336,7 @@ def _app_manages_its_own_endpoints(conn, uid: str, theirs: str, denied) -> None:
     owner = conn.execute(text("SELECT user_id FROM webhook_endpoints WHERE id = :e"), {"e": theirs}).scalar()
     assert owner is None and denied(add.format("", str(uuid.uuid4()), ""))
     assert denied(add.format(", enabled", uid, ", true")) and denied(add.format(", prev_secret", uid, ", 's'"))
-    for column in ("url = 'x'", "user_id = user_id", "created_at = now()", "id = id"):
+    for column in ("slow_until = now()", "url = 'x'", "user_id = user_id", "created_at = now()", "id = id"):
         assert denied(f"UPDATE webhook_endpoints SET {column}"), column
     assert conn.execute(text("UPDATE webhook_endpoints SET enabled = false, disabled_reason = 'user'")).rowcount == 2
     assert conn.execute(text("DELETE FROM webhook_endpoints WHERE id = :e"), {"e": theirs}).rowcount == 0

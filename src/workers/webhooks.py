@@ -228,7 +228,9 @@ _PICK = text("""
     ), eligible AS (
         SELECT * FROM due WHERE NOT slow
         UNION ALL
-        (SELECT * FROM due WHERE slow AND NOT EXISTS (SELECT 1 FROM busy WHERE busy.slow > 0)
+        (SELECT * FROM (SELECT DISTINCT ON (user_id) * FROM due WHERE slow  -- one ticket per account
+                         ORDER BY user_id, next_attempt_at, id) s
+          WHERE NOT EXISTS (SELECT 1 FROM busy WHERE busy.slow > 0)
           ORDER BY random() LIMIT 1)
     ), ranked AS (
         SELECT id, slow, n + row_number() OVER (
@@ -326,7 +328,7 @@ class _Attempt:
     message_id: str = ""
     body: bytes = b""
     test: bool = False
-    took: float | None = None  # seconds the receiver had; None: it was not asked
+    took: float | None = None  # seconds the attempt held its place; None: no URL to ask
     first: bool = False  # of its automatic attempts; a manual retry (201) starts at 1 again
     event_at: datetime | None = None
 
@@ -496,7 +498,7 @@ def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str 
     if unchanged and attempt.took is not None:  # a test counts: it says how fast the server is
         if attempt.took >= SLOW_S:
             learned["slow_until"] = now + SLOW_FOR
-        elif endpoint.slow_until:
+        elif status is not None and endpoint.slow_until:  # a quick answer, not a quick failure
             learned["slow_until"] = None
     if learned:
         db.execute(update(WebhookEndpoint).where(WebhookEndpoint.id == attempt.endpoint_id)
