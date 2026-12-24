@@ -182,6 +182,20 @@ async def test_a_county_outside_the_plans_slots_is_not_entitled(db, connectors):
     )
 
 
+@pytest.mark.usefixtures("enforce")
+async def test_a_downgrade_whose_window_has_ended_counts_before_it_is_written(db, connectors):
+    counties, now = [_county() for _ in range(11)], datetime.now(UTC)
+    for county in counties:
+        await connectors(county, ["probate"], "manual")
+    user = await _user(db, plan="agency", records_limit=50)
+    configs = [await _config(db, user, county) for county in counties]
+    assert all(e.can_run for e in (await _eligibility(db, user, configs)).values())
+    user.pending_plan, user.quota_period_end = "business", now - timedelta(days=1)  # 10 counties
+    await db.commit()
+    refused = [e.violation_code for e in (await _eligibility(db, user, configs)).values() if not e.can_run]
+    assert refused == ["county_limit"]
+
+
 async def test_not_entitled_does_not_block_while_enforcement_is_off(db, connectors, monkeypatch):
     monkeypatch.setattr(settings, "ENTITLEMENT_ENFORCEMENT", False)
     county = _county()

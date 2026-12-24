@@ -1038,6 +1038,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # owning worker can act — a duplicate/redelivered task would have returned at
         # `if not claimed` above and never reach this guard.
         from src.api.entitlements import ConfigRow, config_run_violation, should_block_run
+        from src.api.quota_window import effective_plan
         _active = db.execute(
             select(
                 ScraperConfig.id, ScraperConfig.state, ScraperConfig.county,
@@ -1046,7 +1047,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             ).where(ScraperConfig.user_id == job.user_id, ScraperConfig.active)
         ).all()
         _violation = config_run_violation(
-            user.plan, config.state, config.county, config.record_type,
+            effective_plan(user), config.state, config.county, config.record_type,
             [ConfigRow(*r) for r in _active],
         )
         if should_block_run(_violation, user_id=str(job.user_id), plan=(user.plan or "starter"), context="worker_run"):

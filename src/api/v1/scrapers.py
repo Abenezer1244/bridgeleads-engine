@@ -26,7 +26,7 @@ from src.api import public_keys as pk
 from src.api.config_eligibility import config_run_eligibility
 from src.api.cursors import InvalidCursorError, decode_cursor, encode_cursor
 from src.api.delivered_leads import delivered_leads
-from src.api.v1.auth import Db, require_api_key
+from src.api.v1.auth import Db, require_api_key, still_allowed
 from src.api.v1.errors import V1Error, statement_deadline
 from src.config.constants import ALL_RECORD_TYPES, API_TRIGGER, JobStatus
 from src.db.models import Job, Result, ScraperConfig
@@ -374,7 +374,8 @@ async def start_scraper_run(
     try:
         job, _config, replayed = await start_run(
             db, auth.user, str(scraper_id), API_TRIGGER, request, idempotency_key,
-            require=_require_api_runnable)
+            require=_require_api_runnable,
+            still_allowed=lambda: still_allowed(db, auth, "runs:write"))
     except V1Error:
         raise
     except HTTPException as exc:

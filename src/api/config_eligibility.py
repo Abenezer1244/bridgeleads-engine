@@ -38,6 +38,7 @@ from src.api.entitlements import (
     plan_limit_http,
 )
 from src.api.quota import run_eligibility
+from src.api.quota_window import effective_plan
 from src.config import settings
 from src.db.models import CountyConnector, Job, ScraperConfig
 from src.scrapers.registry import unavailable_record_type
@@ -119,6 +120,7 @@ async def config_run_eligibility(
 
     # 3. The account rule, once.
     account = run_eligibility(user, now)
+    plan = effective_plan(user, now)  # a downgrade whose window has ended counts already
     # county_connectors has no RLS and is small: one read covers every config.
     connectors = (await db.execute(
         select(CountyConnector).where(CountyConnector.active)
@@ -140,7 +142,7 @@ async def config_run_eligibility(
             config.created_at or now, True, None,
         )]
         violation = config_run_violation(
-            user.plan, config.state, config.county, config.record_type, rows
+            plan, config.state, config.county, config.record_type, rows
         )
 
         # A record type no active connector serves can never run (D1). Reported as

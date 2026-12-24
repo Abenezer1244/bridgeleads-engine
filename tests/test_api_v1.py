@@ -257,9 +257,25 @@ async def test_plan_scope_and_legal_refusals_have_stable_codes(client, db, busin
     _err(await client.get("/api/v1/me", headers=_bearer(token)), 403, "legal_acceptance_required")
     monkeypatch.setattr(settings, "LEGAL_REACCEPT_ENFORCED", False)
 
-    await db.execute(update(User).where(User.id == business_user.id).values(plan="pro"))
-    await db.commit()
-    _err(await client.get("/api/v1/me", headers=_bearer(token)), 403, "plan_required")
+    past = datetime.now(UTC) - timedelta(minutes=1)
+    for stopped in ({"entitlement_ends_at": past},  # cancelled, and the downgrade not written yet
+                    {"entitlement_ends_at": None, "subscription_status": "unpaid"},
+                    {"subscription_status": None, "plan": "pro"}):
+        await db.execute(update(User).where(User.id == business_user.id).values(**stopped))
+        await db.commit()
+        _err(await client.get("/api/v1/me", headers=_bearer(token)), 403, "plan_required")
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_a_body_over_the_cap_is_refused_before_anything_reads_it(client, enabled, chunked):
+    async def pieces():
+        for _ in range(9):
+            yield b"x" * 8192
+
+    body = pieces() if chunked else b"x" * (64 * 1024 + 1)
+    _err(await client.post("/api/v1/scrapers", content=body), 400, "bad_request")  # no key: not a 401
+    # At the cap it is read, and then refused for what it is.
+    assert (await client.post("/api/v1/scrapers", content=b"x" * (64 * 1024))).status_code in (400, 401, 422)
 
 
 async def test_a_422_names_fields_but_never_echoes_values(client, db, business_user,

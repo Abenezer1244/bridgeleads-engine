@@ -95,6 +95,10 @@ app.conf.beat_schedule = {
         "schedule": 15.0,
         "options": {"expires": 15},
     },
+    "republish-missed-webhook-events": {  # like the one above, only while the API is on
+        "task": "src.workers.webhooks.republish_missed_events",
+        "schedule": 300.0,
+    },
     "purge-webhook-history": {
         "task": "src.workers.webhooks.purge_webhook_history",
         "schedule": crontab(hour=9, minute=55),  # 09:55 UTC daily
@@ -546,7 +550,7 @@ app.conf.beat_schedule = {
 # Even a no-op tick uses up a worker child's task allowance (start.sh), so while the API
 # is off there is none. The switch must be set on the beat service too.
 if not settings.PUBLIC_API_ENABLED:
-    del app.conf.beat_schedule["dispatch-webhooks"]
+    del app.conf.beat_schedule["dispatch-webhooks"], app.conf.beat_schedule["republish-missed-webhook-events"]
 
 
 # ─── Task 1: Dispatch scheduled jobs ─────────────────────────────────────────

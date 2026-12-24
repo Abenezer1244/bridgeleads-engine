@@ -444,7 +444,7 @@ def test_an_expired_lease_is_retried_and_its_sender_can_no_longer_store_anything
     with sync_engine.begin() as c:
         c.execute(text("UPDATE webhook_deliveries SET claimed_at = now() - interval '6 minutes' "
                        "WHERE user_id = :u"), {"u": uid})
-        c.execute(text("UPDATE webhook_deliveries SET attempts = 8 WHERE id = :d"), {"d": last})
+        c.execute(text("UPDATE webhook_deliveries SET attempts = 8, last_error = 'interrupted' WHERE id = :d"), {"d": last})
     queued.clear()
     W.dispatch_webhooks()
     assert [q[0] for q in queued] == [d] and queued[0][1] != tokens[d]
@@ -744,12 +744,16 @@ def test_one_owners_fan_out_fault_is_its_own(accounts, queued, monkeypatch):
     assert len(_ours(good)) == 1 and _ours(bad) == []
 
 
-@pytest.mark.parametrize("status,grace,ok", [("active", None, False), ("past_due", -1, True), ("unpaid", None, True)])
-def test_eligibility_reads_every_column_it_needs(accounts, status, grace, ok):
-    """A pending downgrade counts once its window ends, unless the account is frozen:
-    every branch of the plan rules runs on the narrow row, which refuses other columns."""
+@pytest.mark.parametrize("status,grace,ends,pending,ok", [
+    ("active", None, None, "free", False), ("active", None, None, None, True), ("past_due", 1, None, None, True),
+    ("past_due", -1, None, None, False), ("unpaid", None, None, None, False),
+    ("active", None, -1, None, False), ("active", None, 1, None, True)])
+def test_eligibility_reads_every_column_it_needs(accounts, status, grace, ends, pending, ok):
+    """A pending downgrade counts once its window ends, and an unpaid or ended account is on no
+    plan: every branch of the rules runs on the narrow row, which refuses other columns."""
     now = datetime.now(UTC)
-    uid = accounts(pending_plan="free", quota_period_end=now - timedelta(hours=1), subscription_status=status,
+    uid = accounts(pending_plan=pending, entitlement_ends_at=now + timedelta(days=ends) if ends else None,
+                   quota_period_end=now - timedelta(hours=1), subscription_status=status,
                    entitlement_grace_ends_at=now + timedelta(days=grace) if grace else None)
     with SyncSessionLocal() as db:
         assert W._owner_ok(W._lock_owner(db, uid)) is ok
@@ -920,9 +924,9 @@ def test_the_system_role_can_do_all_of_it_under_forced_rls(receiver):
         conn.execute(text("UPDATE webhook_events SET created_at = now() - interval '31 days'"))
         conn.execute(text("UPDATE webhook_deliveries SET status = 'sending', delivered_at = NULL, "
                           "claimed_at = now() - interval '6 minutes', claim_token = gen_random_uuid()"))
-        conn.execute(text("UPDATE webhook_deliveries SET attempts = 8"))
+        conn.execute(text("UPDATE webhook_deliveries SET attempts = 8, last_error = 'interrupted'"))
         conn.execute(text("SET LOCAL ROLE bridgeleads_system"))
-        assert W._lease(db) == []  # recovery: both used their last attempt
+        assert W._lease(db) == []  # recovery: both used their last attempt, twice
         assert conn.execute(text("SELECT DISTINCT status FROM webhook_deliveries")).scalar() == "exhausted"
         assert W._purge_owner(db, uid, 10) == 2
         db.commit()
@@ -1026,3 +1030,49 @@ def test_old_idempotency_records_go_whether_or_not_events_do(accounts):
         left = c.execute(text("SELECT idempotency_key FROM webhook_requests WHERE user_id = ANY(CAST(:o AS uuid[]))"),
                          {"o": owners}).scalars().all()
     assert left == ["key-29", "key-29"]
+
+
+# ── interruptions and missed events ──────────────────────────────────────────
+
+def test_the_last_attempt_is_not_spent_by_one_dead_sender_but_is_by_two(accounts, queued):
+    uid, attempts = accounts(), W.MAX_ATTEMPTS
+    d = _delivery(uid, _endpoint(uid))
+
+    def die():  # begun, then the process is gone
+        with sync_engine.begin() as c:
+            c.execute(text("UPDATE webhook_deliveries SET status = 'sending', claim_token = gen_random_uuid(), "
+                           "attempts = :n, claimed_at = now() - interval '6 minutes' WHERE id = :d"),
+                      {"d": d, "n": attempts})
+        W.dispatch_webhooks()
+        return _get(WebhookDelivery, d)
+
+    row = die()
+    assert (row.status, row.attempts, [q[0] for q in queued]) == ("sending", attempts - 1, [d])
+    row = die()
+    assert (row.status, row.attempts, row.last_error) == ("exhausted", attempts, "interrupted")
+
+
+def test_a_run_that_ended_without_an_event_gets_one(accounts, queued):
+    from src.db.models import Job, ScraperConfig
+
+    uid, other = accounts(), accounts()
+    now = datetime.now(UTC)
+
+    def ran(owner, minutes_ago, status="done", **kw):
+        cid = _add(ScraperConfig(user_id=owner, name="m", county="king", state="WA", record_type="probate",
+                                 fields=[], enrichment=[], schedule={}, deliver={}))
+        return _add(Job(user_id=owner, scraper_config_id=cid, status=status, trigger="manual",
+                        finished_at=now - timedelta(minutes=minutes_ago), **kw))
+
+    # Written before the endpoints exist, so no event: what a timed-out trigger leaves.
+    missed, old, failed = ran(uid, 5), ran(uid, 90), ran(uid, 5, "failed")
+    before = ran(other, 20)
+    _endpoint(uid)  # run.completed only
+    _endpoint(other, created_at=now - timedelta(minutes=10))
+    assert W.republish_missed_events() == 1 and W.republish_missed_events() == 0
+    with sync_engine.connect() as c:
+        got = set(c.execute(text("SELECT source_id::text FROM webhook_events WHERE user_id = ANY(CAST(:u AS uuid[]))"),
+                            {"u": [uid, other]}).scalars())
+    assert got == {missed} and not got & {old, failed, before}
+    W.dispatch_webhooks()
+    assert len(queued) == 1

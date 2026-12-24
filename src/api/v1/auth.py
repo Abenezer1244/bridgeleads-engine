@@ -41,6 +41,20 @@ def _invalid_key() -> V1Error:
                    headers={"WWW-Authenticate": "Bearer"})
 
 
+async def still_allowed(db: AsyncSession, auth: pk.AuthenticatedKey, scope: str) -> None:
+    """In the transaction that writes, before it does: the key may have been revoked, or the
+    account signed out, while the request waited. Held to the commit."""
+    try:
+        await pk.lock_presenting_key(db, auth.user.id, auth.key_id, scope, share=True)
+    except pk.KeyRefusedError as exc:
+        await db.rollback()
+        if exc.code == "plan":
+            raise V1Error(403, "plan_required", exc.message) from None
+        if exc.code == "insufficient_scope":
+            raise V1Error(403, "insufficient_scope", exc.message) from None
+        raise _invalid_key() from None
+
+
 def require_api_key(scope: str | None = None, *, contacts_param: bool = False):
     """Dependency: the authenticated key, holding `scope` (None: any valid key).
 
@@ -71,7 +85,7 @@ def require_api_key(scope: str | None = None, *, contacts_param: bool = False):
                          bound=_LIMIT_BOUND_S)
         auth = replace(auth, at=datetime.now(UTC))
         if not pk.plan_allows_api(auth.user, auth.at):
-            raise V1Error(403, "plan_required", "API access requires a Business or Agency plan.")
+            raise V1Error(403, "plan_required", "API access requires an active Business or Agency plan.")
         if scope is not None and scope not in auth.scopes:
             raise V1Error(403, "insufficient_scope", f"This API key lacks the {scope} scope.")
         if extra_scope is not None and extra_scope not in auth.scopes:

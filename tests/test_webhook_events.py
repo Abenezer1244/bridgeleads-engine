@@ -466,7 +466,7 @@ def test_runtime_roles_can_end_runs_but_never_write_events(conn, order):
         chain = [_migration(m) for m in (
             "196_webhook_tables", "197_webhook_event_triggers",
             "198_webhook_delivery_owner_due_index", "199_webhook_endpoint_management",
-            "200_webhook_requests", "201_webhook_test_and_retry", "202_webhook_slow_endpoints")]
+            "200_webhook_requests", "201_webhook_test_and_retry", "202_webhook_slow_endpoints", "203_public_api_review_fixes")]
         with Operations.context(MigrationContext.configure(conn)):
             for m in reversed(chain):
                 m.downgrade()
@@ -564,3 +564,59 @@ def test_the_catalog_matches_the_database(conn):
     with pytest.raises(DBAPIError):
         conn.execute(WebhookEvent.__table__.insert().values(
             id=str(uuid.uuid4()), user_id=uid, type="run.started", source_id=str(uuid.uuid4()), data={}))
+
+
+def _again(conn, table: str, row_id: str) -> None:
+    conn.execute(text("SELECT set_config('app.webhook_republish', 'on', true)"))
+    conn.execute(text(f"UPDATE {table} SET status = status WHERE id = :i"), {"i": row_id})
+    conn.execute(text("SELECT set_config('app.webhook_republish', '', true)"))
+
+
+def test_a_missed_event_can_be_asked_for_once_more_and_never_twice(conn):
+    uid = _user(conn)
+    _endpoint(conn, uid)
+    jid = _job(conn, uid, _config(conn, uid))
+    _set(conn, "jobs", jid, status="done", record_count=3)
+    _, rid = _batch_run(conn, uid)
+    _set(conn, "batch_runs", rid, status="partial")
+    conn.execute(text("DELETE FROM webhook_events WHERE user_id = :u"), {"u": uid})  # as if both had timed out
+    conn.execute(text("UPDATE jobs SET status = status WHERE id = :i"), {"i": jid})
+    assert _events(conn, uid) == []  # an ordinary rewrite records nothing
+    for _ in range(2):
+        _again(conn, "jobs", jid)
+        _again(conn, "batch_runs", rid)
+    assert sorted((e.type, e.source_id) for e in _events(conn, uid)) == [
+        ("batch.completed", rid), ("run.completed", jid)]
+    running = _job(conn, uid, _config(conn, uid))
+    _again(conn, "jobs", running)
+    assert len(_events(conn, uid)) == 2
+
+
+def test_an_event_is_dated_when_it_happened_not_when_its_transaction_began(conn):
+    uid = _user(conn)
+    _endpoint(conn, uid)
+    jid = _job(conn, uid, _config(conn, uid))
+    conn.execute(text("SELECT pg_sleep(0.05)"))
+    _set(conn, "jobs", jid, status="done")
+    assert conn.execute(text("SELECT created_at > now() + interval '40 ms' FROM webhook_events "
+                             "WHERE user_id = :u"), {"u": uid}).scalar()
+
+
+@pytest.mark.parametrize("stored, kept", [
+    (r'{"a": "x\u0000y", "b": 1}', {"a": "xy", "b": 1}),
+    (r'{"a": "\u0000\u0000"}', {"a": ""}),
+    (r'{"a": "\\u0000"}', {"a": r"\u0000"}),       # the text, not the escape
+    (r'{"a": "\\\u0000z"}', {"a": "\\z"}),
+    (r'{"a": "\ud83d\ude00"}', {"a": "\U0001f600"}),   # a whole pair is an emoji
+    (r'{"a": "p\ud83dq"}', {"a": "pq"})])
+def test_a_lead_is_never_stored_with_text_the_database_cannot_read(conn, stored, kept):
+    uid = _user(conn)
+    jid = _job(conn, uid, _config(conn, uid), status="done")
+    rid = str(uuid.uuid4())
+    conn.execute(text("INSERT INTO results (id, job_id, user_id, enrichment_data) "
+                      "VALUES (:r, :j, :u, CAST(:d AS json))"), {"r": rid, "j": jid, "u": uid, "d": stored})
+    read = text("SELECT enrichment_data, enrichment_data ->> 'a' AS a FROM results WHERE id = :r")
+    row = conn.execute(read, {"r": rid}).one()
+    assert row.enrichment_data == kept and row.a == kept["a"]
+    conn.execute(text("UPDATE results SET enrichment_data = CAST(:d AS json) WHERE id = :r"), {"r": rid, "d": stored})
+    assert conn.execute(read, {"r": rid}).one().a == kept["a"]

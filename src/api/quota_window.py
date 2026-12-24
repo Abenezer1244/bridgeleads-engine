@@ -194,6 +194,12 @@ def is_frozen(user, now: datetime | None = None) -> bool:
     return False
 
 
+def has_ended(user, now: datetime | None = None) -> bool:
+    """True once paid access is over, in the gap before the downgrade that records it."""
+    ends_at = getattr(user, "entitlement_ends_at", None)
+    return ends_at is not None and as_utc(now or datetime.now(UTC)) >= as_utc(ends_at)
+
+
 def should_roll(user, now: datetime | None = None) -> bool:
     """True when this user's entitlement window has ended and may be advanced.
 

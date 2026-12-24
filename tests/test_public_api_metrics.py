@@ -119,7 +119,7 @@ def test_each_outcome_is_counted_once(accounts, receiver, queued, redis_client):
 def test_a_sender_that_died_on_its_last_attempt_is_a_dead_letter(accounts, queued, redis_client):  # noqa: F811
     uid = accounts()
     long_ago = datetime.now(UTC) - timedelta(minutes=10)
-    lost = _delivery(uid, _endpoint(uid), status="sending", attempts=W.MAX_ATTEMPTS,
+    lost = _delivery(uid, _endpoint(uid), status="sending", attempts=W.MAX_ATTEMPTS, last_error="interrupted",
                      claim_token=str(uuid.uuid4()), claimed_at=long_ago)
     W.dispatch_webhooks()
     assert _get(WebhookDelivery, lost).status == "exhausted"
@@ -220,6 +220,15 @@ def test_one_customers_dead_server_never_pages():
         ("P2", "webhook_unreadable"), ("P2", "webhook_failing")]
     assert _found(long=hour, hooks=None) == []  # not read: not judged
     assert _found(long={"wh_unreadable": 1}) == [("P2", "webhook_unreadable")]
+
+
+def test_nothing_delivered_at_all_is_an_incident_however_few_the_customers():
+    two = {"failing_endpoints": 2, "newly_failing_accounts": 0}
+    assert _found(long={"wh": 5}, hooks=two) == [("P1", "webhook_none_delivered")]
+    assert _found(long={"wh": 100}, hooks={**two, "newly_failing_accounts": 9}) == [("P1", "webhook_none_delivered")]
+    assert _found(long={"wh": 4}, hooks=two) == []
+    assert _found(long={"wh": 5, "wh_ok": 1}, hooks=two) == []
+    assert _found(long={"wh": 50}, hooks={**two, "failing_endpoints": 1}) == []  # one dead server is its owner's
 
 
 def test_the_site_rule_is_quiet_only_when_the_api_explains_it():
