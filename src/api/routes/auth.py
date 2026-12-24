@@ -28,11 +28,13 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.auth import (
+    PASSWORD_BUSY,
     AuthContext,
     CurrentUser,
     decode_secure_token,
     generate_api_key,
     get_auth_context,
+    password_work_slot,
     require_plan,
     require_session,
     verify_password_async,
@@ -132,8 +134,11 @@ async def _reauthenticate(request: Request, user: User, password: str) -> None:
     production (audit F-01), and a per-account key is what stops a stolen
     session from guessing the password through this endpoint.
     """
-    await rate_limit(request, zone="auth", identifier=f"reauth:{user.id}")
-    if not await verify_password_async(password, user.password_hash):
+    # The slot first: a busy refusal must not spend the account's guesses.
+    async with password_work_slot("login", detail=PASSWORD_BUSY):
+        await rate_limit(request, zone="auth", identifier=f"reauth:{user.id}")
+        password_ok = await verify_password_async(password, user.password_hash)
+    if not password_ok:
         audit_log(request, "reauth_failed", user.id)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

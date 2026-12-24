@@ -5,8 +5,8 @@ import concurrent.futures
 import functools
 import html
 import json
+import math
 import secrets
-import tempfile
 import threading
 import time
 import uuid
@@ -30,6 +30,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    tuple_,
     type_coerce,
     update,
 )
@@ -41,6 +42,7 @@ from src.api import sse_leases
 from src.api.auth import CurrentUser, get_auth_context
 from src.api.deps import get_db, get_rls_db
 from src.api.dialer_filters import dialer_ready_conditions
+from src.api.download_spool import ClosingStreamingResponse, DownloadSpool
 from src.api.entitlements import raise_plan_features, skip_trace_violation
 from src.api.errors import (
     is_database_lock_contention,
@@ -138,63 +140,6 @@ _logger = setup_logger("api.jobs")
 # Rows per cursor FETCH when a job's lead CSV is built (download_export): small
 # enough to keep the API's memory flat, large enough not to round-trip per row.
 _DOWNLOAD_STREAM_ROWS = 500
-# The built CSV waits in a temporary file while it is sent: in memory up to this size, on
-# disk past it.
-_DOWNLOAD_SPOOL_BYTES = 2 * 1024 * 1024
-_DOWNLOAD_SEND_BYTES = 64 * 1024
-# All files waiting in this process together: slow clients may fill this, never the disk.
-_DOWNLOAD_SPOOL_TOTAL_BYTES = 512 * 1024 * 1024
-
-
-class _DownloadSpool:
-    """A temporary file counted against _DOWNLOAD_SPOOL_TOTAL_BYTES until it is closed."""
-
-    _lock = threading.RLock()  # writes run in worker threads; re-entrant for __del__
-    total = 0
-
-    def __init__(self):
-        self.file = tempfile.SpooledTemporaryFile(max_size=_DOWNLOAD_SPOOL_BYTES)
-        self._size = 0
-
-    def write(self, data: bytes) -> None:
-        with self._lock:
-            if _DownloadSpool.total + len(data) > _DOWNLOAD_SPOOL_TOTAL_BYTES:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Too many downloads in progress. Please try again shortly.",
-                    headers={"Retry-After": "30"},
-                )
-            _DownloadSpool.total += len(data)
-            self._size += len(data)
-        self.file.write(data)
-
-    def close(self) -> None:
-        try:
-            self.file.close()
-        finally:
-            with self._lock:
-                _DownloadSpool.total -= self._size
-                self._size = 0
-
-    __del__ = close  # a response that is built but never sent (the session's commit failed)
-
-
-class _ClosingStreamingResponse(StreamingResponse):
-    """A StreamingResponse that always runs `on_close` when the response ends,
-    however it ends. Starlette can return without closing the body iterator when
-    a send fails, and an iterator that never started has no `finally` to run; the
-    temporary file of leads would then wait for garbage collection. `on_close` must
-    be idempotent."""
-
-    def __init__(self, *args, on_close, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._on_close = on_close
-
-    async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            await self._on_close()
 
 # Live log stream (GET /jobs/{id}/logs).
 _SSE_TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
@@ -215,6 +160,15 @@ _SSE_STATUS_CHECK_SECONDS = 60
 # must not be conflated — a healthy connection to a dead worker is exactly the
 # state the whole Live Run rework exists to stop misreporting.
 _SSE_KEEPALIVE_SECONDS = 15
+# How long a stream whose job is over keeps listening for its last lines: the worker marks
+# a job done before it writes its closing line and publishes the end.
+_SSE_END_GRACE_SECONDS = 5
+_SSE_TIMEOUT_EVENT = "data: {\"type\": \"timeout\"}\n\n"
+# Stored lines read (and held) at a time when a log is replayed.
+_LOG_PAGE_ROWS = 500
+# A finished job's replay holds no lease; it is cut when one step (the next page read, or a
+# send to a client that stopped reading) takes longer than this.
+_REPLAY_STEP_SECONDS = 30
 _SSE_HEADERS = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",  # Disable nginx buffering for SSE
@@ -2489,20 +2443,31 @@ async def stream_logs(
 
     if job.status in _SSE_TERMINAL_STATUSES:
         # No lease bounds a replay, so the request budget does (audit #3 S3-09):
-        # each call reads and ships every stored log line.
+        # each call reads and ships every stored log line, a page at a time.
         await rate_limit(request, zone="general", identifier=current_user.id)
         # A finished job streams nothing live, so it takes no slot. The query
         # filters on user_id itself (C7, see _job_logs_select), so swapping
         # get_rls_db for get_db here would not read across tenants.
-        replay = [_sse_log_line(log) for log in (await db.execute(_job_logs_select(job_id, user_id))).scalars()]
+        # The first page is read here, so a database failure is still a clean error.
+        first_page = await _stored_log_page(db, job_id, user_id, None)
         await db.commit()
 
+        opened = time.monotonic()
+
         async def replay_only() -> AsyncGenerator[str, None]:
-            for line in replay:
+            async for line in _stored_log_lines(job_id, user_id, first_page=first_page):
+                # However steadily a slow client reads, no longer than a live stream.
+                left = opened + _SSE_MAX_DURATION_SECONDS - time.monotonic()
+                response.extend(min(_REPLAY_STEP_SECONDS, left))
                 yield line
             yield "data: {\"type\": \"done\"}\n\n"
 
-        return StreamingResponse(replay_only(), media_type="text/event-stream", headers=_SSE_HEADERS)
+        body = replay_only()
+        response = ClosingStreamingResponse(
+            body, on_close=body.aclose, seconds=_REPLAY_STEP_SECONDS,
+            media_type="text/event-stream", headers=_SSE_HEADERS,
+        )
+        return response
 
     # End the read transaction before streaming. The async engine is NullPool,
     # so an open transaction pins a real Postgres connection "idle in
@@ -2510,6 +2475,7 @@ async def stream_logs(
     # 2026-09-13). The stream does its own reads on short-lived sessions.
     await db.commit()
 
+    leased_at = time.monotonic()
     admission = await sse_leases.acquire(user_id)
     if not admission.admitted:
         _logger.info(
@@ -2528,10 +2494,30 @@ async def stream_logs(
     lease_id = admission.lease_id
     _logger.info("sse opened user=%s job=%s active=%d", user_id, job_id, admission.active)
 
+    opened = time.monotonic()
+    end_reason = "client_disconnect"  # or cut: the response's deadline passed
+
     async def event_stream() -> AsyncGenerator[str, None]:
-        opened = time.monotonic()
-        end_reason = "client_disconnect"
+        nonlocal end_reason
+        next_renew = leased_at + sse_leases.LEASE_HEARTBEAT_SECONDS
         pubsub = None
+
+        async def must_end() -> str | None:
+            """Renew the lease when due. Why the stream must stop now, or None."""
+            nonlocal next_renew
+            now = time.monotonic()
+            if now - opened > _SSE_MAX_DURATION_SECONDS:
+                return "max_duration"
+            if now >= next_renew:
+                next_renew = now + sse_leases.LEASE_HEARTBEAT_SECONDS
+                if not await sse_leases.renew(user_id, lease_id):
+                    # The slot was reclaimed (renewals stalled past the TTL).
+                    # Holding the stream would exceed the cap; the client
+                    # reconnects through admission instead.
+                    return "lease_lost"
+                response.extend(now + sse_leases.LEASE_HOLD_SECONDS - time.monotonic())
+            return None
+
         try:
             pubsub = sse_leases.get_redis().pubsub()
             # Subscribe BEFORE reading stored lines. The worker commits a line
@@ -2539,38 +2525,39 @@ async def stream_logs(
             # this read or published after the subscription. A line in both
             # carries the same id and is dropped by the client.
             await pubsub.subscribe(f"job_logs:{job_id}")
-            for line in await _stream_stored_log_lines(job_id, user_id):
+            if await pubsub.get_message(timeout=5) is None:  # Redis's confirmation
+                end_reason = "not_subscribed"
+                yield _SSE_TIMEOUT_EVENT
+                return
+            async for line in _stored_log_lines(job_id, user_id):
+                if stop := await must_end():
+                    end_reason = stop
+                    yield _SSE_TIMEOUT_EVENT
+                    return
                 yield line
 
-            next_renew = opened + sse_leases.LEASE_HEARTBEAT_SECONDS
             next_status_check = opened  # first pass: catch a job that ended before we subscribed
+            ended, ends_at = None, math.inf  # the job's final status, once the check finds it
             next_keepalive = opened + _SSE_KEEPALIVE_SECONDS
             while True:
-                now = time.monotonic()
-                if now - opened > _SSE_MAX_DURATION_SECONDS:
-                    end_reason = "max_duration"
-                    yield "data: {\"type\": \"timeout\"}\n\n"
+                if stop := await must_end():
+                    end_reason = stop
+                    yield _SSE_TIMEOUT_EVENT
                     break
-                if now >= next_renew:
-                    next_renew = now + sse_leases.LEASE_HEARTBEAT_SECONDS
-                    if not await sse_leases.renew(user_id, lease_id):
-                        # The slot was reclaimed (renewals stalled past the TTL).
-                        # Holding the stream would exceed the cap; the client
-                        # reconnects through admission instead.
-                        end_reason = "lease_lost"
-                        yield "data: {\"type\": \"timeout\"}\n\n"
-                        break
+                now = time.monotonic()
                 if now >= next_status_check:
                     # Cancellation and some recovery paths terminalize a job
                     # without publishing an event; without this the stream would
                     # hold its slot for the full 30 minutes.
                     next_status_check = now + _SSE_STATUS_CHECK_SECONDS
                     current = await _stream_job_status(job_id, user_id)
-                    if current is None or current in _SSE_TERMINAL_STATUSES:
+                    if current is None:
                         end_reason = "job_terminal"
-                        if current is not None:
-                            yield f"data: {{\"type\": \"{current}\"}}\n\n"
                         break
+                    if current in _SSE_TERMINAL_STATUSES and ended is None:
+                        # Lines may still wait unread in the subscription, or come yet.
+                        ended = current
+                        ends_at = time.monotonic() + _SSE_END_GRACE_SECONDS
 
                 if now >= next_keepalive:
                     next_keepalive = now + _SSE_KEEPALIVE_SECONDS
@@ -2583,9 +2570,15 @@ async def stream_logs(
                 # at the top of the loop, so a quiet stream cannot outlive it.
                 wait = max(
                     0.0,
-                    min(next_renew, next_status_check, next_keepalive) - time.monotonic(),
+                    min(next_renew, next_status_check, next_keepalive, ends_at) - time.monotonic(),
                 )
+                if ended:
+                    wait = max(wait, 0.05)  # never skip a message that is already here
                 message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=wait)
+                if message is None and time.monotonic() >= ends_at:
+                    end_reason = "job_terminal"
+                    yield f"data: {{\"type\": \"{ended}\"}}\n\n"
+                    break
                 if message and message.get("type") == "message":
                     yield f"data: {message['data']}\n\n"
                     try:
@@ -2600,19 +2593,31 @@ async def stream_logs(
             _logger.exception("sse stream error user=%s job=%s", user_id, job_id)
             raise
         finally:
-            # Both are shielded and time-bounded: on client disconnect this
-            # task is cancelled, and an unshielded await here is cancelled too
-            # (that is how the old counter leaked). Neither raises, so the
-            # release always runs; the lease expires even if it fails.
             if pubsub is not None:
                 await sse_leases.close_pubsub(pubsub, job_id)
+
+    body = event_stream()
+
+    async def close_stream() -> None:
+        # Run by the response, not the generator: one that never started has no
+        # `finally`. Both cleanups are shielded and time-bounded: on client disconnect
+        # this task is cancelled, and an unshielded await here is cancelled too (that is
+        # how the old counter leaked). The lease expires even if its release fails.
+        try:
+            await body.aclose()
+        finally:
             await sse_leases.release(user_id, lease_id)
             _logger.info(
                 "sse closed user=%s job=%s reason=%s lifetime=%.1fs",
                 user_id, job_id, end_reason, time.monotonic() - opened,
             )
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+    response = ClosingStreamingResponse(
+        body, on_close=close_stream,
+        seconds=leased_at + sse_leases.LEASE_HOLD_SECONDS - time.monotonic(),
+        media_type="text/event-stream", headers=_SSE_HEADERS,
+    )
+    return response
 
 
 def _job_logs_select(job_id: str, user_id: str):
@@ -2627,7 +2632,7 @@ def _job_logs_select(job_id: str, user_id: str):
         select(JobLog)
         .join(Job, JobLog.job_id == Job.id)
         .where(JobLog.job_id == job_id, Job.user_id == user_id)
-        .order_by(JobLog.created_at.asc())
+        .order_by(JobLog.created_at.asc(), JobLog.id.asc())
     )
 
 
@@ -2657,10 +2662,34 @@ async def _stream_job_status(job_id: str, user_id: str) -> str | None:
         return result.scalar_one_or_none()
 
 
-async def _stream_stored_log_lines(job_id: str, user_id: str) -> list[str]:
-    """Every stored log line of the streamed job, as SSE events."""
-    async with _stream_session(user_id) as session:
-        return [_sse_log_line(log) for log in (await session.execute(_job_logs_select(job_id, user_id))).scalars()]
+async def _stored_log_page(session: AsyncSession, job_id: str, user_id: str, after: tuple | None) -> list[tuple]:
+    """The next _LOG_PAGE_ROWS stored lines past `after`, each (SSE event, its position).
+
+    shortcut: job_logs is indexed on job_id alone, so each page sorts the job's lines
+    again; add (job_id, created_at, id) if one job ever stores hundreds of thousands.
+    """
+    query = _job_logs_select(job_id, user_id).limit(_LOG_PAGE_ROWS)
+    if after is not None:
+        query = query.where(tuple_(JobLog.created_at, JobLog.id) > after)
+    return [(_sse_log_line(log), (log.created_at, log.id))
+            for log in (await session.execute(query)).scalars()]
+
+
+async def _stored_log_lines(
+    job_id: str, user_id: str, *, first_page: list[tuple] | None = None,
+) -> AsyncGenerator[str, None]:
+    """Every stored line, oldest first, holding one page and no connection while a line
+    is sent."""
+    page, after = first_page, None
+    while True:
+        if page is None:
+            async with _stream_session(user_id) as session:
+                page = await _stored_log_page(session, job_id, user_id, after)
+        for line, _ in page:
+            yield line
+        if len(page) < _LOG_PAGE_ROWS:
+            return
+        page, after = None, page[-1][1]
 
 
 # ─── Export URL (presigned R2 download) ──────────────────────────────────────
@@ -3067,7 +3096,7 @@ async def download_export(
             # survives the Supabase transaction pooler only inside one transaction.
             await db.execute(text("SET LOCAL statement_timeout = '120s'"))
             export_now = datetime.now(UTC)  # one "today" for every partition
-            spool = _DownloadSpool()
+            spool = DownloadSpool()
 
             def write_rows(rows, header: bool) -> None:
                 buf = io.StringIO()
@@ -3106,8 +3135,8 @@ async def download_export(
 
             from src.api.download_tracking import mark_leads_downloaded
 
-            return _ClosingStreamingResponse(
-                iter(lambda: spool.file.read(_DOWNLOAD_SEND_BYTES), b""),
+            return ClosingStreamingResponse(
+                spool.chunks(),
                 on_close=close_spool,
                 media_type="text/csv",
                 headers={
