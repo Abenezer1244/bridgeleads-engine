@@ -172,7 +172,7 @@ def test_the_hours_reading_knows_new_failures_from_old_ones(accounts, api_on):  
     _event(new, created_at=now - timedelta(hours=2), fanned_out_at=now)
     after = W.last_hour(until)
     assert {k: after[k] - before[k] for k in after} == {
-        "events": 1, "failing_endpoints": 4, "newly_failing_accounts": 1}
+        "events": 1, "failing_endpoints": 4, "failing_accounts": 3, "newly_failing_accounts": 1}
 
 
 # ── what alerts ──────────────────────────────────────────────────────────────
@@ -223,12 +223,12 @@ def test_one_customers_dead_server_never_pages():
 
 
 def test_nothing_delivered_at_all_is_an_incident_however_few_the_customers():
-    two = {"failing_endpoints": 2, "newly_failing_accounts": 0}
+    two = {"failing_accounts": 2, "newly_failing_accounts": 0}
     assert _found(long={"wh": 5}, hooks=two) == [("P1", "webhook_none_delivered")]
     assert _found(long={"wh": 100}, hooks={**two, "newly_failing_accounts": 9}) == [("P1", "webhook_none_delivered")]
     assert _found(long={"wh": 4}, hooks=two) == []
     assert _found(long={"wh": 5, "wh_ok": 1}, hooks=two) == []
-    assert _found(long={"wh": 50}, hooks={**two, "failing_endpoints": 1}) == []  # one dead server is its owner's
+    assert _found(long={"wh": 50}, hooks={**two, "failing_accounts": 1}) == []  # one dead server is its owner's
 
 
 def test_the_site_rule_is_quiet_only_when_the_api_explains_it():

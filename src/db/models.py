@@ -607,7 +607,7 @@ class WebhookEvent(Base):
     type = Column(String(32), nullable=False)
     source_id = Column(UUID(as_uuid=False), nullable=False)  # the job or batch run
     data = Column(JSONB, nullable=False)
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.clock_timestamp(), nullable=False)  # 203
     fanned_out_at = Column(DateTime(timezone=True), nullable=True)
 
 

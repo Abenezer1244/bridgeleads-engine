@@ -10,6 +10,9 @@
 3. webhook_events.created_at was the start of the run's transaction, so an endpoint added
    before the run ended could look newer than its event and get nothing.
 
+Runs write jobs and results in one transaction, so the tables are locked together or not at
+all, never waiting for one while holding another: that could deadlock with a customer's run.
+
 Revision ID: 203
 Revises: 202
 Create Date: 2026-12-24
@@ -29,8 +32,27 @@ _REPUBLISH = {
 }
 
 
+def _lock(mode: str) -> None:
+    """All four tables at one instant, tried for up to a minute."""
+    op.execute(text(f"""
+        DO $$
+        BEGIN
+            FOR i IN 1..600 LOOP
+                BEGIN
+                    LOCK TABLE public.webhook_events IN ACCESS EXCLUSIVE MODE NOWAIT;
+                    LOCK TABLE public.results, public.jobs, public.batch_runs IN {mode} MODE NOWAIT;
+                    RETURN;
+                EXCEPTION WHEN lock_not_available THEN  -- gives back whichever it did get
+                    PERFORM pg_sleep(0.1);
+                END;
+            END LOOP;
+            RAISE EXCEPTION 'migration 203: the tables stayed busy for a minute; run it again';
+        END $$;
+    """))
+
+
 def upgrade() -> None:
-    op.execute(text("SET LOCAL lock_timeout = '5s'"))
+    _lock("SHARE ROW EXCLUSIVE")
     op.get_bind().exec_driver_sql(r"""
         CREATE FUNCTION public.readable_enrichment_data() RETURNS trigger
         LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
@@ -57,7 +79,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute(text("SET LOCAL lock_timeout = '5s'"))
+    _lock("ACCESS EXCLUSIVE")
     op.execute("ALTER TABLE public.webhook_events ALTER COLUMN created_at SET DEFAULT now()")
     for table in _REPUBLISH:
         op.execute(f"DROP TRIGGER IF EXISTS {table}_webhook_event_again ON public.{table}")

@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api import public_keys as pk
@@ -545,3 +546,21 @@ def test_provisioning_restores_the_purge_grant_on_api_keys():
             assert conn.execute(held).scalar() is True
         finally:
             trans.rollback()
+
+
+async def test_a_revocation_waits_for_a_write_in_progress_and_other_requests_do_not(db, business_user):
+    row, _token = await _mint(db, business_user)
+    key_id, uid = row.id, business_user.id
+    await db.commit()
+    async with dbs.AsyncSessionLocal() as writer, dbs.AsyncSessionLocal() as other:
+        await pk.lock_presenting_key(writer, uid, key_id, sorted(row.scopes)[0], share=True)
+        await other.execute(text("SET LOCAL lock_timeout = '300ms'"))
+        await pk.lock_presenting_key(other, uid, key_id, sorted(row.scopes)[0], share=True)
+        for change in ("UPDATE api_keys SET revoked_at = now() WHERE id = :k",
+                       "UPDATE users SET credential_generation = credential_generation + 1 WHERE id = :u"):
+            await other.rollback()
+            await other.execute(text("SET LOCAL lock_timeout = '300ms'"))
+            with pytest.raises(DBAPIError):
+                await other.execute(text(change).bindparams(**({"k": key_id} if ":k" in change else {"u": uid})))
+        await other.rollback()
+        await writer.rollback()

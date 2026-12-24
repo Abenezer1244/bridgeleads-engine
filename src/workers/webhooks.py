@@ -662,6 +662,7 @@ def last_hour(until: datetime) -> dict[str, int]:
             SELECT (SELECT count(*) FROM webhook_events
                      WHERE created_at >= :until - interval '1 hour' AND created_at < :until AND type <> :test) AS events,
                    count(*) AS failing_endpoints,
+                   count(DISTINCT user_id) AS failing_accounts,
                    count(DISTINCT user_id) FILTER (
                        WHERE failing_since >= :until - interval '1 hour' AND failing_since < :until) AS newly_failing_accounts
               FROM webhook_endpoints WHERE enabled AND failing_since IS NOT NULL
