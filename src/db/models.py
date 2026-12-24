@@ -586,6 +586,7 @@ class WebhookEndpoint(Base):
     enabled = Column(Boolean, nullable=False, server_default=text("true"))
     disabled_reason = Column(String(32), nullable=True)
     failing_since = Column(DateTime(timezone=True), nullable=True)  # cleared by a success
+    slow_until = Column(DateTime(timezone=True), nullable=True)  # 202: cleared by a quick answer
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

@@ -82,6 +82,10 @@ MAX_IN_FLIGHT = 4
 MAX_IN_FLIGHT_PER_OWNER = 2
 LEASE = timedelta(minutes=5)  # far above the sender's 45 s hard limit
 HTTP_DEADLINE_S = 10
+# An endpoint that took SLOW_S (or timed out) shares one place in flight with all the other slow
+# ones for SLOW_FOR: a few servers that never answer once held every place, for everyone.
+SLOW_S = 2
+SLOW_FOR = timedelta(hours=1)
 BACKOFF_S = (30, 120, 600, 3600, 21600, 43200, 86400)  # waits after attempts 1 to 7
 MAX_ATTEMPTS = len(BACKOFF_S) + 1
 TEST_EVENT = "webhook.test"  # one attempt, and no say in the endpoint's health
@@ -202,22 +206,35 @@ def _fan_out_owner(db, owner_id: str, limit: int) -> int:
     return len(events)
 
 
-# One owner's oldest due rows come from its own index range (198), however long its
-# backlog. Everyone's first row goes before anyone's second, in random order, so accounts
-# with a permanent backlog cannot shut the others out.
+# Each endpoint's oldest due rows come from its own index range (202), however long its
+# backlog, so what waits for a slow endpoint never hides its owner's other rows. Everyone's
+# first row goes before anyone's second, in random order, so accounts with a permanent backlog
+# cannot shut the others out. The one place for slow endpoints, when free, is filled first.
 _PICK = text("""
     WITH busy AS (
-        SELECT user_id, count(*) AS n FROM webhook_deliveries WHERE status = 'sending' GROUP BY user_id
-    ), candidates AS (
-        SELECT d.id, coalesce(b.n, 0) + d.nth AS slot
-          FROM (SELECT DISTINCT user_id FROM webhook_endpoints) o
+        SELECT d.user_id, count(*) AS n, count(*) FILTER (WHERE e.slow_until > now()) AS slow
+          FROM webhook_deliveries d JOIN webhook_endpoints e ON e.id = d.endpoint_id
+         WHERE d.status = 'sending' GROUP BY d.user_id
+    ), due AS (
+        SELECT q.id, q.next_attempt_at, e.user_id, coalesce(e.slow_until > now(), false) AS slow,
+               coalesce(b.n, 0) AS n
+          FROM webhook_endpoints e
           LEFT JOIN busy b USING (user_id)
          CROSS JOIN LATERAL (
-            SELECT q.id, row_number() OVER (ORDER BY q.next_attempt_at, q.id) AS nth
-              FROM (SELECT p.id, p.next_attempt_at FROM webhook_deliveries p
-                     WHERE p.user_id = o.user_id AND p.status = 'pending' AND p.next_attempt_at <= now()
-                     ORDER BY p.next_attempt_at, p.id LIMIT :per_owner) q) d)
-    SELECT id FROM candidates WHERE slot <= :per_owner ORDER BY slot, random()
+            SELECT p.id, p.next_attempt_at FROM webhook_deliveries p
+             WHERE p.endpoint_id = e.id AND p.status = 'pending' AND p.next_attempt_at <= now()
+             ORDER BY p.next_attempt_at, p.id LIMIT :per_owner) q
+         WHERE coalesce(b.n, 0) < :per_owner
+    ), eligible AS (
+        SELECT * FROM due WHERE NOT slow
+        UNION ALL
+        (SELECT * FROM due WHERE slow AND NOT EXISTS (SELECT 1 FROM busy WHERE busy.slow > 0)
+          ORDER BY random() LIMIT 1)
+    ), ranked AS (
+        SELECT id, slow, n + row_number() OVER (
+                   PARTITION BY user_id ORDER BY slow DESC, next_attempt_at, id) AS slot
+          FROM eligible)
+    SELECT id FROM ranked WHERE slot <= :per_owner ORDER BY slow DESC, slot, random()
      LIMIT greatest(0, :total - (SELECT coalesce(sum(n), 0) FROM busy))
 """)
 
@@ -309,6 +326,7 @@ class _Attempt:
     message_id: str = ""
     body: bytes = b""
     test: bool = False
+    took: float | None = None  # seconds the receiver had; None: it was not asked
     first: bool = False  # of its automatic attempts; a manual retry (201) starts at 1 again
     event_at: datetime | None = None
 
@@ -430,7 +448,7 @@ def _post(attempt: _Attempt) -> tuple[int | None, str | None]:
 def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str | None:
     """Store the outcome, if the lease is still ours. Endpoint first, then delivery."""
     endpoint = db.execute(
-        select(WebhookEndpoint.enabled, WebhookEndpoint.failing_since,
+        select(WebhookEndpoint.enabled, WebhookEndpoint.failing_since, WebhookEndpoint.slow_until,
                type_coerce(WebhookEndpoint.url, Text).label("url"))
         .where(WebhookEndpoint.id == attempt.endpoint_id).with_for_update(key_share=True)
     ).one_or_none()
@@ -443,7 +461,8 @@ def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str 
     # An answer from the old address says nothing about a new one, and nothing here ever
     # turns a disabled endpoint back on. Neither does a test's answer: passing tests must not
     # keep an endpoint alive that fails every real event.
-    current = not attempt.test and endpoint.enabled and endpoint.url == attempt.url_ciphertext
+    unchanged = endpoint.enabled and endpoint.url == attempt.url_ciphertext
+    current = unchanged and not attempt.test
     since = endpoint.failing_since or now
     disable = None
     if current and not ok:
@@ -471,11 +490,17 @@ def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str 
         return None
     if disable:
         _logger.warning("webhook endpoint %s disabled: %s", attempt.endpoint_id[:8], disable)
-    failing_since = None if ok else since
-    if current and (disable or failing_since != endpoint.failing_since):
-        off = {"enabled": False, "disabled_reason": disable} if disable else {}
+    learned: dict = {"enabled": False, "disabled_reason": disable} if disable else {}
+    if current and (disable or (None if ok else since) != endpoint.failing_since):
+        learned["failing_since"] = None if ok else since
+    if unchanged and attempt.took is not None:  # a test counts: it says how fast the server is
+        if attempt.took >= SLOW_S:
+            learned["slow_until"] = now + SLOW_FOR
+        elif endpoint.slow_until:
+            learned["slow_until"] = None
+    if learned:
         db.execute(update(WebhookEndpoint).where(WebhookEndpoint.id == attempt.endpoint_id)
-                   .values(failing_since=failing_since, **off).execution_options(synchronize_session=False))
+                   .values(**learned).execution_options(synchronize_session=False))
     db.commit()
     return values["status"]
 
@@ -504,7 +529,10 @@ def send_webhook(delivery_id: str, token: str) -> None:
     with system_sync_session() as db:
         attempt = _begin(db, delivery_id, token)
         if attempt is not None:
+            asked = time.monotonic()
             status, code = _post(attempt)
+            if attempt.url is not None:
+                attempt.took = time.monotonic() - asked
             outcome = _settle(db, attempt, status, code)
             _logger.info("webhook %s attempt %d to %s: %s %s", delivery_id[:8], attempt.number,
                          log_host(attempt.url), status or code, outcome or "not stored")

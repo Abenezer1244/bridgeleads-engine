@@ -466,7 +466,7 @@ def test_runtime_roles_can_end_runs_but_never_write_events(conn, order):
         chain = [_migration(m) for m in (
             "196_webhook_tables", "197_webhook_event_triggers",
             "198_webhook_delivery_owner_due_index", "199_webhook_endpoint_management",
-            "200_webhook_requests", "201_webhook_test_and_retry")]
+            "200_webhook_requests", "201_webhook_test_and_retry", "202_webhook_slow_endpoints")]
         with Operations.context(MigrationContext.configure(conn)):
             for m in reversed(chain):
                 m.downgrade()
@@ -538,7 +538,7 @@ def test_runtime_roles_can_end_runs_but_never_write_events(conn, order):
             _app_manages_its_own_endpoints(conn, uid, theirs, denied)
         if not app:
             _walk_a_delivery(conn, uid, jid)
-            conn.execute(text("UPDATE webhook_endpoints SET enabled = false, disabled_reason = 'failing' "
+            conn.execute(text("UPDATE webhook_endpoints SET enabled = false, disabled_reason = 'failing', slow_until = now() "
                               "WHERE id = :e"), {"e": mine})
         conn.execute(text("RESET ROLE"))
         # Both roles switched it off: the trigger cancelled what it owed, under forced RLS.
