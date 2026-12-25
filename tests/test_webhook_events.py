@@ -594,7 +594,10 @@ def test_a_missed_event_can_be_asked_for_once_more_and_never_twice(conn):
 
 def test_an_event_is_dated_when_it_happened_not_when_its_transaction_began(conn):
     uid = _user(conn)
+    conn.execute(text("SELECT pg_sleep(0.05)"))
     _endpoint(conn, uid)
+    assert conn.execute(text("SELECT created_at > now() + interval '40 ms' FROM webhook_endpoints "
+                             "WHERE user_id = :u"), {"u": uid}).scalar()
     jid = _job(conn, uid, _config(conn, uid))
     conn.execute(text("SELECT pg_sleep(0.05)"))
     _set(conn, "jobs", jid, status="done")

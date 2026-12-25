@@ -9,7 +9,8 @@
    app.webhook_republish. The unique (user, type, source) keeps it to one event, and
    it is dated when the run ended: an endpoint added since is not sent it.
 3. webhook_events.created_at was the start of the run's transaction, so an endpoint added
-   before the run ended could look newer than its event and get nothing.
+   before the run ended could look newer than its event and get nothing. An endpoint's was the
+   start of its own, before the wait for the account's lock.
 
 4. webhook_endpoints.last_failed_at, so an hour's alert counts who failed in that hour and not
    an endpoint that failed yesterday and has had nothing to send since.
@@ -78,7 +79,8 @@ def upgrade() -> None:
     for table, ended in _REPUBLISH.items():
         op.execute(text(f"CREATE TRIGGER {table}_webhook_event_again AFTER UPDATE OF status ON public.{table} "
                         f"FOR EACH ROW WHEN ({_AGAIN} AND {ended}) EXECUTE FUNCTION public.publish_webhook_event()"))
-    op.execute("ALTER TABLE public.webhook_events ALTER COLUMN created_at SET DEFAULT clock_timestamp()")
+    for table in ("webhook_events", "webhook_endpoints"):
+        op.execute(f"ALTER TABLE public.{table} ALTER COLUMN created_at SET DEFAULT clock_timestamp()")
     op.execute(text("""
         CREATE FUNCTION public.date_republished_event() RETURNS trigger
         LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
@@ -107,7 +109,8 @@ def downgrade() -> None:
     op.drop_column("webhook_endpoints", "last_failed_at")
     op.execute("DROP TRIGGER IF EXISTS webhook_events_republished ON public.webhook_events")
     op.execute("DROP FUNCTION IF EXISTS public.date_republished_event()")
-    op.execute("ALTER TABLE public.webhook_events ALTER COLUMN created_at SET DEFAULT now()")
+    for table in ("webhook_events", "webhook_endpoints"):
+        op.execute(f"ALTER TABLE public.{table} ALTER COLUMN created_at SET DEFAULT now()")
     for table in _REPUBLISH:
         op.execute(f"DROP TRIGGER IF EXISTS {table}_webhook_event_again ON public.{table}")
     op.execute("DROP TRIGGER IF EXISTS results_readable_enrichment_data ON public.results")

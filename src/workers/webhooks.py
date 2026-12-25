@@ -660,7 +660,8 @@ def backlog_ages() -> dict[str, float]:
 
 def last_hour(until: datetime) -> dict[str, int]:
     """Events created in the hour to ``until`` (where the counters' hour ends), endpoints failing now, and the accounts whose
-    endpoints began failing within it (many at once points at us, not at them)."""
+    endpoints began failing within it (many at once points at us, not at them). A failure in the
+    minutes since ``until`` counts as the hour's: only the latest is kept, and a steady one is always newer."""
     with system_sync_session() as db:
         row = db.execute(text("""
             SELECT (SELECT count(*) FROM webhook_events

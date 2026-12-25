@@ -19,6 +19,20 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-25 — Public API: final review, still switched off
+
+**Built / Shipped:** migration 202 (slow webhook receivers get a lane of their own; four sender processes) with a load-test harness, and migration 203 with the fixes from the final review.
+
+**Tried / Decided:** a migration that touches several live tables takes all its locks at once or none (`NOWAIT`, retried), so it cannot deadlock with a run. A plan check reads the plan in force at the write, not at sign-in. A run whose event was not recorded is recorded again within minutes, dated when the run ended.
+
+**Failed / Blocked:** Codex declined the security half of the webhook review; a separate Claude reviewer did it.
+
+**Facts learned:** `json` columns accept escapes that `->>` then refuses, so 203 cleans `results.enrichment_data` on write. Postgres `now()` is the transaction's start: a timestamp compared across transactions needs `clock_timestamp()`.
+
+**Pending / Handoff:** enabling the API needs the owner's go-ahead, the legal pages, and the rollout prerequisites.
+
+---
+
 ## 2026-12-23 — Public API and customer webhooks, shipped switched off
 
 **Built / Shipped:** `/api/v1` (scoped keys, counties, leads, scrapers, runs, usage) and customer webhooks (signed, retried, with delivery history, test sends and one manual retry), plus the dashboard routes to manage keys and endpoints. Migrations 192–201. `PUBLIC_API_ENABLED` is off: `/api/v1` answers 404, no key or endpoint can be created and nothing is sent. The settings page and developer docs are not built yet.
