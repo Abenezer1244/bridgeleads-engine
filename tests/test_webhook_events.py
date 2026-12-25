@@ -576,6 +576,8 @@ def _again(conn, table: str, row_id: str) -> None:
 def test_a_missed_event_can_be_asked_for_once_more_and_never_twice(conn):
     uid = _user(conn)
     _endpoint(conn, uid)
+    conn.execute(text("UPDATE webhook_endpoints SET wanted_since = (SELECT jsonb_object_agg(t, now() - interval '1 day') "
+                      "FROM jsonb_array_elements_text(event_types) t) WHERE user_id = :u"), {"u": uid})
     jid = _job(conn, uid, _config(conn, uid))
     _set(conn, "jobs", jid, status="done", record_count=3)
     _, rid = _batch_run(conn, uid)

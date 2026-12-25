@@ -329,10 +329,9 @@ _MISSED = {
         UPDATE jobs SET status = status WHERE id IN (
             SELECT j.id FROM webhook_endpoints e JOIN jobs j ON j.user_id = e.user_id
              WHERE e.enabled AND j.trigger <> 'batch' AND j.status IN ('done', 'failed', 'cancelled')
-               AND j.finished_at BETWEEN greatest(e.wanted_since, now() - interval '30 minutes')
-                                     AND now() - interval '1 minute'
-               AND e.event_types ? (CASE j.status WHEN 'done' THEN 'run.completed'
-                                                  WHEN 'failed' THEN 'run.failed' ELSE 'run.cancelled' END)
+               AND j.finished_at BETWEEN now() - interval '30 minutes' AND now() - interval '1 minute'
+               AND (e.wanted_since ->> CASE j.status WHEN 'done' THEN 'run.completed' WHEN 'failed' THEN 'run.failed'
+                                                     ELSE 'run.cancelled' END)::timestamptz <= j.finished_at
                AND NOT EXISTS (SELECT 1 FROM webhook_events v WHERE v.user_id = j.user_id
                                 AND v.source_id = j.id AND v.type LIKE 'run.%')
              GROUP BY j.id ORDER BY j.finished_at LIMIT 200)""",
@@ -340,9 +339,9 @@ _MISSED = {
         UPDATE batch_runs SET status = status WHERE id IN (
             SELECT b.id FROM webhook_endpoints e JOIN batch_runs b ON b.user_id = e.user_id
              WHERE e.enabled AND b.status IN ('done', 'partial', 'failed')
-               AND b.completed_at BETWEEN greatest(e.wanted_since, now() - interval '30 minutes')
-                                      AND now() - interval '1 minute'
-               AND e.event_types ? (CASE b.status WHEN 'failed' THEN 'batch.failed' ELSE 'batch.completed' END)
+               AND b.completed_at BETWEEN now() - interval '30 minutes' AND now() - interval '1 minute'
+               AND (e.wanted_since ->> CASE b.status WHEN 'failed' THEN 'batch.failed'
+                                                     ELSE 'batch.completed' END)::timestamptz <= b.completed_at
                AND NOT EXISTS (SELECT 1 FROM webhook_events v WHERE v.user_id = b.user_id
                                 AND v.source_id = b.id AND v.type LIKE 'batch.%')
              GROUP BY b.id ORDER BY b.completed_at LIMIT 200)""",

@@ -162,6 +162,7 @@ def _endpoint(uid, url="https://hooks.example.com/x", **kw) -> str:
     kw = {"event_types": ["run.completed"], "secret": wh.new_secret(),
           "created_at": datetime.now(UTC) - timedelta(days=60),
           "wanted_since": datetime.now(UTC) - timedelta(days=60), **kw}
+    kw["wanted_since"] = {t: kw["wanted_since"].isoformat() for t in kw["event_types"]}
     return _add(WebhookEndpoint(user_id=uid, url=url, **kw))
 
 
@@ -1076,20 +1077,29 @@ def test_a_run_that_ended_without_an_event_gets_one(accounts, queued):
     before = ran(other, 20)
     ep = _endpoint(uid)  # run.completed only
     late = _endpoint(uid, wanted_since=now - timedelta(minutes=2))  # after the run ended
-    back, widened = _endpoint(uid), _endpoint(uid, event_types=["run.failed", "batch.failed"])
+    back, widened = _endpoint(uid), _endpoint(uid, event_types=["batch.failed"])
+    fresh = _add(WebhookEndpoint(user_id=uid, url="https://hooks.example.com/x", event_types=["run.completed"],
+                                 secret=wh.new_secret()))
     with sync_engine.begin() as c:  # both want it only now: 204 promises neither gets it
         for on in ("false", "true"):
             c.execute(text(f"UPDATE webhook_endpoints SET enabled = {on} WHERE id = :e"), {"e": back})
-        c.execute(text("UPDATE webhook_endpoints SET event_types = '[\"run.completed\"]' WHERE id = :e"), {"e": widened})
+        c.execute(text("UPDATE webhook_endpoints SET event_types = '[\"run.completed\", \"batch.failed\"]' "
+                       "WHERE id = ANY(CAST(:e AS uuid[]))"), {"e": [ep, widened]})  # ep had run.completed
     _endpoint(other, wanted_since=now - timedelta(minutes=10))
     assert W.republish_missed_events() == 1 and W.republish_missed_events() == 0
     with sync_engine.connect() as c:
         got = set(c.execute(text("SELECT source_id::text FROM webhook_events WHERE user_id = ANY(CAST(:u AS uuid[]))"),
                             {"u": [uid, other]}).scalars())
     assert got == {missed} and not got & {old, failed, before}
-    assert [o[1] for o in _ours(uid)] == [ep] and late  # already on its way
+    assert [o[1] for o in _ours(uid)] == [ep] and late and fresh  # already on its way
     W.dispatch_webhooks()
     assert len(queued) == 1
+    with sync_engine.begin() as c:  # ep goes off before the trigger looks: nobody left to tell
+        c.execute(text("DELETE FROM webhook_events WHERE user_id = :u"), {"u": uid})
+        c.execute(text("UPDATE webhook_endpoints SET enabled = false WHERE id = :e"), {"e": ep})
+        c.execute(text("SELECT set_config('app.webhook_republish', 'on', true)"))
+        c.execute(text("UPDATE jobs SET status = status WHERE id = :j"), {"j": missed})
+        assert c.execute(text("SELECT count(*) FROM webhook_events WHERE user_id = :u"), {"u": uid}).scalar() == 0
 
 
 def test_the_sweeps_limit_counts_runs_not_endpoints_and_takes_the_oldest(accounts, queued, monkeypatch):

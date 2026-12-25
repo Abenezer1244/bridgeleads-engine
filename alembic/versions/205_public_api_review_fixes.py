@@ -8,9 +8,9 @@
    more triggers let src/workers/webhooks.py ask again: a no-change status update under
    app.webhook_republish. The unique (user, type, source) keeps it to one event, and
    it is dated when the run ended.
-3. webhook_endpoints.wanted_since: since when an endpoint has been on with the types it has. An
-   event recorded late goes only to those that already wanted it when the run ended, as 204
-   promises for the others.
+3. webhook_endpoints.wanted_since: for each type an endpoint has, since when it has been on with
+   it. An event recorded late goes only to those that already wanted it when the run ended, as
+   204 promises for the others.
 4. webhook_endpoints.last_failed_at, so an hour's alert counts who failed in that hour and not
    an endpoint that failed yesterday and has had nothing to send since.
 
@@ -80,19 +80,26 @@ def upgrade() -> None:
     op.execute(text("""
         ALTER TABLE public.webhook_endpoints
             ADD COLUMN last_failed_at timestamptz,
-            ADD COLUMN wanted_since timestamptz NOT NULL DEFAULT clock_timestamp();
+            ADD COLUMN wanted_since jsonb NOT NULL DEFAULT '{}';
         CREATE FUNCTION public.webhook_wanted_since() RETURNS trigger
         LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+        DECLARE
+            v_had jsonb := CASE WHEN TG_OP = 'INSERT' THEN NEW.wanted_since
+                                WHEN OLD.enabled AND NEW.enabled THEN OLD.wanted_since ELSE '{}' END;
         BEGIN
-            NEW.wanted_since := clock_timestamp();
+            IF jsonb_typeof(NEW.event_types) = 'array' THEN  -- if not, the CHECK refuses the row
+                -- A minute on: a run that ends before this commits had nobody to tell.
+                SELECT coalesce(jsonb_object_agg(t, coalesce(v_had -> t,
+                                                 to_jsonb(clock_timestamp() + interval '1 minute'))), '{}')
+                  INTO NEW.wanted_since FROM jsonb_array_elements_text(NEW.event_types) t;
+            END IF;
             RETURN NEW;
         END
         $fn$;
         REVOKE ALL ON FUNCTION public.webhook_wanted_since() FROM PUBLIC;
-        CREATE TRIGGER webhook_endpoints_wanted_since BEFORE UPDATE OF enabled, event_types
-            ON public.webhook_endpoints FOR EACH ROW
-            WHEN (OLD.enabled <> NEW.enabled OR OLD.event_types <> NEW.event_types)
-            EXECUTE FUNCTION public.webhook_wanted_since();
+        CREATE TRIGGER webhook_endpoints_wanted_since BEFORE INSERT OR UPDATE OF enabled, event_types
+            ON public.webhook_endpoints FOR EACH ROW EXECUTE FUNCTION public.webhook_wanted_since();
+        UPDATE public.webhook_endpoints SET event_types = event_types;  -- fills it in
     """))
     op.execute(text("""
         CREATE FUNCTION public.date_republished_event() RETURNS trigger
@@ -102,7 +109,10 @@ def upgrade() -> None:
                                        NEW.created_at::text)::timestamptz;
             NEW.recipients := ARRAY(SELECT e.activation FROM public.webhook_endpoints e
                                      WHERE e.user_id = NEW.user_id AND e.activation = ANY (NEW.recipients)
-                                       AND e.wanted_since <= NEW.created_at);
+                                       AND (e.wanted_since ->> NEW.type)::timestamptz <= NEW.created_at);
+            IF cardinality(NEW.recipients) = 0 THEN
+                RETURN NULL;
+            END IF;
             RETURN NEW;
         END
         $fn$;
