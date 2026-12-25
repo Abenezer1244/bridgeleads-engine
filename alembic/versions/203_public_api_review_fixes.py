@@ -6,7 +6,8 @@
    whichever of the many writers it was. (Production held none on 2026-12-24.)
 2. 197's trigger gives up after 250 ms rather than hold up a run, and the event was lost. Two
    more triggers let src/workers/webhooks.py ask again: a no-change status update under
-   app.webhook_republish. The unique (user, type, source) keeps it to one event.
+   app.webhook_republish. The unique (user, type, source) keeps it to one event, and
+   it is dated when the run ended: an endpoint added since is not sent it.
 3. webhook_events.created_at was the start of the run's transaction, so an endpoint added
    before the run ended could look newer than its event and get nothing.
 
@@ -78,6 +79,19 @@ def upgrade() -> None:
         op.execute(text(f"CREATE TRIGGER {table}_webhook_event_again AFTER UPDATE OF status ON public.{table} "
                         f"FOR EACH ROW WHEN ({_AGAIN} AND {ended}) EXECUTE FUNCTION public.publish_webhook_event()"))
     op.execute("ALTER TABLE public.webhook_events ALTER COLUMN created_at SET DEFAULT clock_timestamp()")
+    op.execute(text("""
+        CREATE FUNCTION public.date_republished_event() RETURNS trigger
+        LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+        BEGIN
+            NEW.created_at := coalesce(NEW.data ->> 'finished_at', NEW.data ->> 'completed_at',
+                                       NEW.created_at::text)::timestamptz;
+            RETURN NEW;
+        END
+        $fn$;
+        CREATE TRIGGER webhook_events_republished BEFORE INSERT ON public.webhook_events FOR EACH ROW
+            WHEN (current_setting('app.webhook_republish', true) = 'on')
+            EXECUTE FUNCTION public.date_republished_event();
+    """))
     op.add_column("webhook_endpoints", sa.Column("last_failed_at", sa.DateTime(timezone=True)))
     op.execute("""
         DO $$ BEGIN
@@ -91,6 +105,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     _lock("ACCESS EXCLUSIVE")
     op.drop_column("webhook_endpoints", "last_failed_at")
+    op.execute("DROP TRIGGER IF EXISTS webhook_events_republished ON public.webhook_events")
+    op.execute("DROP FUNCTION IF EXISTS public.date_republished_event()")
     op.execute("ALTER TABLE public.webhook_events ALTER COLUMN created_at SET DEFAULT now()")
     for table in _REPUBLISH:
         op.execute(f"DROP TRIGGER IF EXISTS {table}_webhook_event_again ON public.{table}")

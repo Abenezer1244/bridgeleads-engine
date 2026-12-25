@@ -161,10 +161,12 @@ def test_the_hours_reading_knows_new_failures_from_old_ones(accounts, api_on):  
     now = datetime.now(UTC)
     until = now - timedelta(minutes=2)  # the counters' hour ends a little behind
     before = W.last_hour(until)
-    new, old, later = accounts(), accounts(), accounts()
+    new, old, later, gone = accounts(), accounts(), accounts(), accounts()
     _endpoint(new, failing_since=now - timedelta(minutes=5), last_failed_at=now - timedelta(minutes=5))
     _endpoint(new, failing_since=now - timedelta(minutes=9))
     _endpoint(old, failing_since=now - timedelta(days=2), last_failed_at=now - timedelta(hours=5))  # nothing sent since
+    _endpoint(gone, enabled=False, disabled_reason="gone", failing_since=now - timedelta(minutes=5),
+              last_failed_at=now - timedelta(minutes=5))  # switched off by the failure itself
     _endpoint(later, failing_since=now - timedelta(minutes=1))
     _event(later, created_at=now - timedelta(minutes=1), fanned_out_at=now)
     _event(new, created_at=now - timedelta(minutes=5), fanned_out_at=now)
@@ -172,7 +174,7 @@ def test_the_hours_reading_knows_new_failures_from_old_ones(accounts, api_on):  
     _event(new, created_at=now - timedelta(hours=2), fanned_out_at=now)
     after = W.last_hour(until)
     assert {k: after[k] - before[k] for k in after} == {
-        "events": 1, "failing_endpoints": 4, "failing_accounts": 1, "newly_failing_accounts": 1}
+        "events": 1, "failing_endpoints": 4, "failing_accounts": 2, "newly_failing_accounts": 1}
 
 
 # ── what alerts ──────────────────────────────────────────────────────────────

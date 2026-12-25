@@ -1069,13 +1069,15 @@ def test_a_run_that_ended_without_an_event_gets_one(accounts, queued):
     # Written before the endpoints exist, so no event: what a timed-out trigger leaves.
     missed, old, failed = ran(uid, 5), ran(uid, 90), ran(uid, 5, "failed")
     before = ran(other, 20)
-    _endpoint(uid)  # run.completed only
+    ep = _endpoint(uid)  # run.completed only
+    late = _endpoint(uid, created_at=now - timedelta(minutes=2))  # after the run ended
     _endpoint(other, created_at=now - timedelta(minutes=10))
     assert W.republish_missed_events() == 1 and W.republish_missed_events() == 0
     with sync_engine.connect() as c:
         got = set(c.execute(text("SELECT source_id::text FROM webhook_events WHERE user_id = ANY(CAST(:u AS uuid[]))"),
                             {"u": [uid, other]}).scalars())
     assert got == {missed} and not got & {old, failed, before}
+    assert [o[1] for o in _ours(uid)] == [ep] != [late]  # already on its way
     W.dispatch_webhooks()
     assert len(queued) == 1
 

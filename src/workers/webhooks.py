@@ -361,6 +361,8 @@ def republish_missed_events() -> int:
             asked += n
             if n:
                 _logger.warning("webhooks: %d %s ended without an event; recorded again", n, table)
+        if asked:  # now: dated when their runs ended, they would read as a backlog
+            _fan_out(db)
     return asked
 
 
@@ -663,10 +665,10 @@ def last_hour(until: datetime) -> dict[str, int]:
         row = db.execute(text("""
             SELECT (SELECT count(*) FROM webhook_events
                      WHERE created_at >= :until - interval '1 hour' AND created_at < :until AND type <> :test) AS events,
-                   count(*) AS failing_endpoints,
+                   count(*) FILTER (WHERE enabled AND failing_since IS NOT NULL) AS failing_endpoints,
                    count(DISTINCT user_id) FILTER (WHERE last_failed_at >= :until - interval '1 hour') AS failing_accounts,
                    count(DISTINCT user_id) FILTER (
-                       WHERE failing_since >= :until - interval '1 hour' AND failing_since < :until) AS newly_failing_accounts
-              FROM webhook_endpoints WHERE enabled AND failing_since IS NOT NULL
+                       WHERE enabled AND failing_since >= :until - interval '1 hour' AND failing_since < :until) AS newly_failing_accounts
+              FROM webhook_endpoints
         """).bindparams(bindparam("until", until, DateTime(timezone=True))), {"test": TEST_EVENT}).one()
     return dict(row._mapping)
