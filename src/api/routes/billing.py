@@ -17,7 +17,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.auth import CurrentUser, require_admin
 from src.api.billing_entitlement import (
     _rank,
-    activate_paid_plan,
     apply_plan_change,
     end_subscription,
     mark_payment_failed,
@@ -2369,7 +2368,7 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
     # Locked BEFORE Stripe is asked, like the other handlers: the one that writes last
     # must also be the one that asked last.
     result = await db.execute(
-        select(User).where(User.id == user_id).with_for_update()
+        select(User).where(User.id == user_id).with_for_update(key_share=True)
     )
     user = result.scalar_one_or_none()
 
@@ -2449,35 +2448,6 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
         await db.flush()
         return
 
-    # The checkout guard refuses a second subscription, but it cannot see a
-    # Session that was already open and paid in the gap. If the subscription we
-    # have on record is a different one that is still live, the customer now
-    # owes on two: surface it for a human. Never cancel from here, because which
-    # one the customer meant to keep is not knowable in a webhook.
-    previous_id = user.stripe_subscription_id
-    if previous_id and previous_id != subscription_id:
-        try:
-            previous_status = (await off_loop(
-                lambda: stripe.Subscription.retrieve(previous_id))).get("status")
-        except Exception as exc:  # noqa: BLE001 - an alert must never fail the webhook
-            previous_status = None
-            _logger.warning(
-                "checkout.session.completed: could not read previous subscription "
-                "%s for user %s (%s)", previous_id, user_id, str(exc)[:200],
-            )
-        if previous_status and previous_status not in _TERMINAL_SUBSCRIPTION_STATUSES:
-            await off_loop(partial(
-                _alert_billing_gap,
-                "checkout completed while another subscription is still live: "
-                "customer may be billed twice",
-                f"second-live-subscription:{user_id}",
-                previous_subscription=previous_id,
-                previous_status=previous_status,
-                subscription=subscription_id,
-                customer=session_customer_id,
-                user_id=user_id,
-            ))
-
     # P1 (trial -> paid) / P9 (resubscribe). Durable entitlement (migration 077)
     # plus the entitlement window (migration 088): a customer who consumed their
     # trial allowance and then PAID starts a fresh paid month AT CONVERSION,
@@ -2486,16 +2456,10 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
     # replay — or a second event describing the same conversion — cannot zero
     # the counter twice. subscription["status"] is authoritative (retrieved
     # above, so it reflects Stripe NOW rather than whenever the event was
-    # queued).
-    activate_paid_plan(
-        user,
-        plan=plan_name,
-        records_limit=records_limit,
-        subscription_id=subscription_id,
-        status=subscription.get("status"),
-        billing_cycle_anchor=_stripe_ts(subscription.get("billing_cycle_anchor")),
-    )
-    await db.flush()
+    # queued). This event can also arrive after the conversion, once the customer
+    # has already downgraded or cancelled: apply_plan_change tells the two apart, so
+    # a late one keeps the parked downgrade and the end date.
+    await _apply_subscription(db, user, subscription, plan_name, records_limit)
 
     # Sprint 7.3: grant referral credit if this is the referee's
     # first paid conversion. The unique constraint on
@@ -2503,6 +2467,89 @@ async def _handle_checkout_completed(data: dict, db: AsyncSession) -> None:
     # webhook replay.
     if user.referred_by_user_id:
         await _grant_referral_credit(db, user)
+
+
+def _subscription_rank(subscription: dict, unknown: int) -> float:
+    """The size of the plan a subscription is for; ``unknown`` when we do not sell it."""
+    price_id = _plan_item_price_id((subscription.get("items") or {}).get("data") or [])
+    return _rank(_PRICE_TO_PLAN[price_id][1] if price_id else unknown)
+
+
+async def _other_live_subscription(user: User, subscription_id: str | None) -> dict | None:
+    """The account's recorded subscription as Stripe has it, when it is a DIFFERENT one
+    that is still live, else None. The customer then owes on two: a human is told.
+    Never cancel from here, because which one they meant to keep is not knowable in a
+    webhook. Failing to ask raises and Stripe retries the event."""
+    previous_id = user.stripe_subscription_id
+    if not previous_id or previous_id == subscription_id:
+        return None
+    try:
+        previous = await off_loop(lambda: stripe.Subscription.retrieve(
+            previous_id, expand=["items.data.price"]))
+    except stripe.error.InvalidRequestError as exc:
+        if exc.code == "resource_missing":  # Stripe does not know it any more
+            return None
+        raise
+    status = previous["status"]
+    if status in _TERMINAL_SUBSCRIPTION_STATUSES:
+        return None
+    await off_loop(partial(
+        _alert_billing_gap,
+        "another subscription is still live: customer may be billed twice",
+        f"second-live-subscription:{user.id}",
+        previous_subscription=previous_id,
+        previous_status=status,
+        subscription=subscription_id,
+        customer=user.stripe_customer_id,
+        user_id=user.id,
+    ))
+    return previous
+
+
+async def _apply_subscription(
+    db: AsyncSession, user: User, subscription: dict, plan_name: str, records_limit: int
+) -> str:
+    """Bring the account in line with ``subscription`` as Stripe describes it now.
+
+    Paying on two at once, the account follows the larger one, whatever order their
+    events arrive in: one about the other must not replace the recorded id, its scheduled
+    end or a parked downgrade.
+    """
+    recorded = await _other_live_subscription(user, subscription.get("id"))
+    if recorded is not None and recorded["status"] in _ENTITLED_CHECKOUT_STATUSES and not (
+        subscription.get("status") in _ENTITLED_CHECKOUT_STATUSES
+        # What each one is for NOW, not the account's limit: that still includes a
+        # larger plan whose downgrade is parked.
+        and _rank(records_limit) > _subscription_rank(recorded, user.records_limit)
+    ):
+        await db.flush()
+        return "kept"
+    cancel_at = _stripe_ts(subscription.get("cancel_at"))
+    # P4 / P5 / P6a: upgrades take effect now and keep both the window and the
+    # counter; downgrades are parked and applied at the next entitlement
+    # boundary so nobody is cut to a smaller cap on quota they already paid for;
+    # a scheduled cancellation records when paid access stops. The durable
+    # entitlement state (migration 077) is kept in sync throughout — an entitled
+    # status ends the app-side trial so expire_trials won't downgrade a payer.
+    outcome = apply_plan_change(
+        user,
+        plan=plan_name,
+        records_limit=records_limit,
+        subscription_id=subscription.get("id"),
+        status=subscription.get("status"),
+        # Stripe can also schedule the end on a date of its own, with the flag false.
+        cancel_at_period_end=bool(subscription.get("cancel_at_period_end") or cancel_at),
+        entitlement_end=cancel_at or _stripe_ts(subscription.get("current_period_end")),
+        billing_cycle_anchor=_stripe_ts(subscription.get("billing_cycle_anchor")),
+    )
+    await db.flush()
+    # A DEFERRED downgrade must not pause the customer's scrapers yet — they
+    # keep the plan they paid for until the boundary, and the rollover triggers
+    # reconciliation then (via reconcile_quota_periods).
+    if outcome != "downgrade_pending":
+        from src.api.entitlements import apply_reconciliation_async
+        await apply_reconciliation_async(db, str(user.id), user.plan)
+    return outcome
 
 
 _REFERRAL_BONUS_CENTS = 2000  # $20 per successful referral
@@ -2561,7 +2608,7 @@ async def _handle_subscription_updated(
     # the newer state another delivery had just written. Locked first, the
     # handler that writes last is also the one that asked Stripe last. (Codex)
     result = await db.execute(
-        select(User).where(User.stripe_customer_id == customer_id).with_for_update()
+        select(User).where(User.stripe_customer_id == customer_id).with_for_update(key_share=True)
     )
     user = result.scalar_one_or_none()
 
@@ -2724,34 +2771,11 @@ async def _handle_subscription_updated(
         )
         return
 
-    # P4 / P5 / P6a: upgrades take effect now and keep both the window and the
-    # counter; downgrades are parked and applied at the next entitlement
-    # boundary so nobody is cut to a smaller cap on quota they already paid for;
-    # a scheduled cancellation records when paid access stops. The durable
-    # entitlement state (migration 077) is kept in sync throughout — an entitled
-    # status ends the app-side trial so expire_trials won't downgrade a payer.
-    outcome = apply_plan_change(
-        user,
-        plan=plan_name,
-        records_limit=records_limit,
-        subscription_id=data.get("id"),
-        status=data.get("status"),
-        cancel_at_period_end=bool(data.get("cancel_at_period_end")),
-        entitlement_end=_stripe_ts(data.get("cancel_at"))
-        or _stripe_ts(data.get("current_period_end")),
-        billing_cycle_anchor=_stripe_ts(data.get("billing_cycle_anchor")),
-    )
-    await db.flush()
+    outcome = await _apply_subscription(db, user, data, plan_name, records_limit)
     _logger.info(
         "customer.subscription.updated: user %s -> %s (%s)",
         user.id, plan_name, outcome,
     )
-    # A DEFERRED downgrade must not pause the customer's scrapers yet — they
-    # keep the plan they paid for until the boundary, and the rollover triggers
-    # reconciliation then (via reconcile_quota_periods).
-    if outcome != "downgrade_pending":
-        from src.api.entitlements import apply_reconciliation_async
-        await apply_reconciliation_async(db, str(user.id), user.plan)
 
 
 async def _handle_subscription_deleted(data: dict, db: AsyncSession) -> None:
@@ -2776,7 +2800,7 @@ async def _handle_subscription_deleted(data: dict, db: AsyncSession) -> None:
     # overwritten with stale state after a concurrent update committed, and
     # a live payer downgraded. (Codex)
     result = await db.execute(
-        select(User).where(User.stripe_customer_id == customer_id).with_for_update()
+        select(User).where(User.stripe_customer_id == customer_id).with_for_update(key_share=True)
     )
     user = result.scalar_one_or_none()
     if user:
@@ -2790,18 +2814,22 @@ async def _handle_subscription_deleted(data: dict, db: AsyncSession) -> None:
         try:
             # Every subscription, not the first non-terminal one: an `incomplete`
             # stray listed ahead of the active subscription must not hide it. A
-            # survivor must carry a price we sell, or it grants nothing.
-            survivor = await off_loop(lambda: next(
-                (
-                    s for s in stripe.Subscription.list(
-                        customer=customer_id, status="all", limit=100,
-                    ).auto_paging_iter()
-                    if s.get("id") != deleted_id
-                    and s.get("status") in _ENTITLED_CHECKOUT_STATUSES
-                    and _plan_item_price_id(((s.get("items") or {}).get("data")) or [])
-                ),
-                None,
-            ))
+            # survivor must carry a price we sell, or it grants nothing. Of several,
+            # the largest plan; the recorded one when they are the same size.
+            recorded_id = user.stripe_subscription_id
+            remaining = await off_loop(lambda: [
+                s for s in stripe.Subscription.list(
+                    customer=customer_id, status="all", limit=100,
+                ).auto_paging_iter()
+                if s.get("id") != deleted_id
+                and s.get("status") not in _TERMINAL_SUBSCRIPTION_STATUSES
+                and _plan_item_price_id(((s.get("items") or {}).get("data")) or [])
+            ])
+            survivor = max(
+                (s for s in remaining if s.get("status") in _ENTITLED_CHECKOUT_STATUSES),
+                key=lambda s: (_subscription_rank(s, 0), s.get("id") == recorded_id),
+                default=None,
+            )
         except Exception as exc:  # noqa: BLE001 - unknown must not read as "none left"
             _logger.error(
                 "customer.subscription.deleted: %s ended for user %s and Stripe "
@@ -2820,6 +2848,11 @@ async def _handle_subscription_deleted(data: dict, db: AsyncSession) -> None:
                 await _handle_subscription_updated(
                     {"id": survivor.get("id"), "customer": customer_id}, db
                 )
+            return
+        if any(s.get("id") == recorded_id for s in remaining):
+            # The recorded one is late, not over: its own events run its grace and its end.
+            _logger.warning("customer.subscription.deleted: %s ended; user %s stays on %s, which "
+                            "is not paid up but not over", deleted_id, user.id, recorded_id)
             return
         end_subscription(user)
         await db.flush()
@@ -2876,7 +2909,7 @@ async def _handle_payment_failed(data: dict, db: AsyncSession) -> list[Callable[
         return []
 
     result = await db.execute(
-        select(User).where(User.stripe_customer_id == customer_id).with_for_update()
+        select(User).where(User.stripe_customer_id == customer_id).with_for_update(key_share=True)
     )
     user = result.scalar_one_or_none()
     if not user:

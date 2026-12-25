@@ -30,6 +30,7 @@ from src.api.quota_window import (
 from src.api.run_breakdown import completion_message
 from src.config.constants import (
     API_TRIGGER,
+    DELIVERY_CHANNELS,
     RUN_SCRAPE_SOFT_TIME_LIMIT_S,
     RUN_SCRAPE_TIME_LIMIT_S,
     SCRAPE_QUEUE_DEFAULT,
@@ -126,19 +127,246 @@ _R2_UPLOAD_ATTEMPTS = 3
 _R2_UPLOAD_BACKOFF = 2  # seconds, multiplied by attempt number (2s, 4s)
 
 
-def _delivery_warning(db, r, job_id: str, message: str) -> None:
-    """Record a post-DONE delivery warning without ever raising: the run is already
-    delivered and billed, and the next channel must still be attempted (Codex)."""
+def _log_after_done(db, r, job_id: str, level: str, message: str) -> None:
+    """A job-log line for a run that is already done and billed. Never raises: the email
+    and webhook that follow must still be attempted (Codex)."""
     try:
-        db.rollback()  # a failed read or enqueue may have aborted the transaction
-        _publish_log(r, job_id, "warning", message, db=db)
+        _publish_log(r, job_id, level, message, db=db)
     except Exception as log_exc:  # noqa: BLE001
+        reraise_time_limit(log_exc)
         try:
             db.rollback()
         except Exception:  # noqa: BLE001
             pass
-        _logger.warning("Delivery warning not recorded for job %s: %s",
+        _logger.warning("Log line not recorded for finished job %s: %s",
                         job_id, type(log_exc).__name__)
+
+
+def _announce_done(db, r, job_id: str, user, display_count: int, frozen) -> None:
+    """What a finished run's page shows first: any overage, the summary, the done event."""
+    if user.records_limit != -1 and user.records_used > user.records_limit:
+        overage = user.records_used - user.records_limit
+        _log_after_done(db, r, job_id, "warning",
+                        f"Plan limit exceeded by {overage} records. Upgrade to keep scraping.")
+    # Built from the frozen breakdown so the log, the page and the bill say the
+    # same thing; with no snapshot it states only the charge.
+    _log_after_done(db, r, job_id, "success", completion_message(display_count, frozen))
+    try:
+        r.publish(f"job_logs:{job_id}", json.dumps({"type": "done", "record_count": display_count}))
+    except Exception as exc:  # noqa: BLE001 -- the page reads the job's status as well
+        reraise_time_limit(exc)
+        _logger.warning("Done event not published for job %s: %s", job_id, type(exc).__name__)
+
+
+def _delivery_warning(db, r, job_id: str, message: str) -> None:
+    """Record a post-DONE delivery warning without ever raising."""
+    try:
+        db.rollback()  # a failed read or enqueue may have aborted the transaction
+    except Exception:  # noqa: BLE001
+        pass
+    _log_after_done(db, r, job_id, "warning", message)
+
+
+def _channel_settled(db, job, channel: str) -> None:
+    """This channel is queued, or has nothing to send: the sweep need not look at it."""
+    try:
+        db.execute(sa_text(
+            "UPDATE jobs SET delivery_channels = array_remove(delivery_channels, :c), "
+            " delivery_due_at = CASE WHEN array_remove(delivery_channels, :c) <> '{}' "
+            "                        THEN delivery_due_at END "
+            "WHERE id = CAST(:j AS uuid) AND user_id = CAST(:u AS uuid)"),
+            {"c": channel, "j": str(job.id), "u": str(job.user_id)})
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 -- it is queued; the sweep may repeat it
+        reraise_time_limit(exc)
+        db.rollback()
+        _logger.warning("Job %s: %s not marked as queued: %s", job.id, channel, type(exc).__name__)
+
+
+def _queue_deliveries(db, r, job, config, fmt: str, channels=DELIVERY_CHANNELS, *, again=False) -> None:
+    """Queue a finished run's email and webhook, settling each (delivery_channels) as it goes.
+
+    One that could not be queued, or a worker that dies in here, leaves its mark and
+    queue_missed_deliveries tries it ``again``: at worst that channel is sent twice, never
+    not at all. The customer's log gets a failure once."""
+    from src.workers.delivery import deliver_job_email
+
+    def warn(message: str) -> None:
+        db.rollback() if again else _delivery_warning(db, r, job_id, message)
+
+    job_id, object_key, display_count = str(job.id), job.export_key, job.record_count
+    # ── EMAIL DELIVERY ─────────────────────────────────────────────────────
+    # Build the tokenized 48h download link here (it needs the worker's
+    # exporter + API_BASE_URL), then enqueue the send on Celery so a transient
+    # Resend blip is RETRIED off the scrape task instead of dropped on the
+    # first failure (Fix 3). Building the URL can still raise in prod when
+    # API_BASE_URL is unset — that's a delivery-config failure, kept non-fatal
+    # for the (already-done) scrape job and surfaced to ops.
+    if object_key and "email" in channels:
+        try:
+            # Destinations and generation as they stand NOW, in one read; the
+            # export-time config is not consulted (Codex).
+            _deliver_now, _cg, _plan = delivery_snapshot(db, config.id, job.user_id)
+            db.commit()  # end the read before publishing (expire_on_commit=False)
+            emails = _deliver_now.get("emails", [])
+            if emails:
+                download_url = _delivery_download_url(job_id, job.user_id, _cg)
+                from src.utils.crypto import seal_task_args
+
+                # P0-04b: recipients and the tokenized link travel sealed; only
+                # the job id is readable in the broker.
+                deliver_job_email.delay(job_id=job_id, sealed=seal_task_args({
+                    "scraper_name": config.name,
+                    "record_count": display_count,
+                    "download_url": download_url,
+                    "recipient_emails": emails,
+                    "fmt": fmt,
+                }))
+            _channel_settled(db, job, "email")
+        except Exception as email_exc:
+            reraise_time_limit(email_exc)
+            # Most common cause: API_BASE_URL unset in prod (the URL builder
+            # raises). Was silently swallowed — now surfaced to ops so a
+            # configured-but-undelivered email is never invisible.
+            _logger.warning("Email delivery enqueue failed (non-fatal): %s", email_exc)
+            warn("Email delivery unavailable")
+            from src.workers.ops_alerts import send_ops_alert
+            send_ops_alert(
+                "email_enqueue", job_id,
+                "Lead email could not be queued",
+                f"Could not queue the delivery email for job {job_id}: "
+                f"{str(email_exc)[:200]}",
+            )
+
+    # ── SPRINT 6.5: WEBHOOK DELIVERY ───────────────────────────────────────
+    # Business+ plan feature (gated at scraper config creation time).
+    # Fire-and-forget via Celery so retries happen on the celery queue
+    # independently of the scrape job. Non-fatal: webhook failures
+    # must never mark the scrape job as errored.
+    from src.config.constants import BUSINESS_FEATURES_PLANS
+    # Same single fresh read as the email, and it alone decides (Codex).
+    webhook_url, webhook_secret, _wh_cg, _wh_plan = None, None, 0, "starter"
+    _wh_read = False
+    if object_key and "webhook" in channels:
+        try:
+            _deliver_now, _wh_cg, _wh_plan = delivery_snapshot(db, config.id, job.user_id)
+            db.commit()  # end the read before publishing (expire_on_commit=False)
+            webhook_url = _deliver_now.get("webhook_url")
+            webhook_secret = _deliver_now.get("webhook_secret")
+            _wh_read = True
+        except Exception as snap_exc:  # noqa: BLE001 -- never fails a delivered run
+            reraise_time_limit(snap_exc)
+            _logger.warning("Webhook destination read failed (non-fatal) for job %s: %s",
+                            job_id, type(snap_exc).__name__)
+            warn("Webhook queue unavailable. Your job completed successfully.")
+            try:
+                from src.workers.ops_alerts import send_ops_alert
+                send_ops_alert(
+                    "webhook_enqueue", job_id, "Webhook could not be queued",
+                    f"Could not read the webhook destination for job {job_id}: "
+                    f"{type(snap_exc).__name__}",
+                )
+            except Exception:  # noqa: BLE001 -- best effort; already logged
+                pass
+    _wh_plan_ok = _wh_plan.lower() in BUSINESS_FEATURES_PLANS
+    if webhook_url and object_key and not _wh_plan_ok:
+        warn("Webhook delivery skipped. Webhooks require the Business plan.")
+    if _wh_read and not (webhook_url and _wh_plan_ok):
+        _channel_settled(db, job, "webhook")
+    if webhook_url and object_key and _wh_plan_ok:
+        _wh_queued = False
+        try:
+            from src.workers.webhook_delivery import (
+                build_webhook_payload,
+                deliver_job_webhook,
+            )
+            signed_download = _delivery_download_url(job_id, job.user_id, _wh_cg)
+            payload = build_webhook_payload(
+                job_id=job_id,
+                scraper_config_id=str(config.id),
+                scraper_name=config.name,
+                county=config.county,
+                state=config.state,
+                record_type=config.record_type,
+                status="done",
+                # Same deliverable count as the job/email/UI (non-duplicate,
+                # actionable) — len(records) included duplicates and
+                # unactionable rows (Codex).
+                record_count=display_count,
+                started_at=job.started_at,
+                finished_at=job.finished_at,
+                export_key=object_key,
+                fmt=fmt,
+                download_url=signed_download,
+                webhook_secret=webhook_secret,
+            )
+            from src.utils.crypto import seal_task_args
+
+            # P0-04b: the URL (can carry a secret) and the signed download link
+            # in the payload travel sealed.
+            deliver_job_webhook.delay(
+                job_id, sealed=seal_task_args({"url": webhook_url, "payload": payload}))
+            _wh_queued = True
+        except Exception as webhook_exc:
+            reraise_time_limit(webhook_exc)
+            _logger.warning(
+                "Webhook enqueue failed (non-fatal) for job %s: %s",
+                job_id, str(webhook_exc)[:200],
+            )
+            warn("Webhook queue unavailable. Your job completed successfully.")
+            from src.workers.ops_alerts import send_ops_alert
+            send_ops_alert(
+                "webhook_enqueue", job_id,
+                "Webhook could not be queued",
+                f"Could not queue the completion webhook for job {job_id}: "
+                f"{str(webhook_exc)[:200]}",
+            )
+        if _wh_queued:
+            _channel_settled(db, job, "webhook")
+            # Outside the enqueue handler: a failed log write is not a failed
+            # enqueue (Codex). Host-only — a webhook URL can carry secrets in its
+            # path/query, and this line is surfaced to the user's job log (Codex).
+            try:
+                from src.utils.pinned_http import log_host
+
+                _log_after_done(db, r, job_id, "info",
+                                f"Webhook queued for delivery to {log_host(webhook_url)}")
+            except Exception as log_exc:  # noqa: BLE001
+                _logger.warning("Webhook queued but not logged for job %s: %s",
+                                job_id, type(log_exc).__name__)
+
+
+@app.task(name="src.workers.tasks.queue_missed_deliveries", ignore_result=True)
+def queue_missed_deliveries() -> int:
+    """Queue what finished runs still owe: their worker died before queueing it, or the
+    broker was down."""
+    from src.db.models import Job, ScraperConfig
+    from src.db.session import system_sync_session
+
+    r, queued = _redis(), 0
+    with system_sync_session() as db:
+        # Leased, so a crash in here is retried later, for a day: the link lasts two.
+        due = db.execute(sa_text(
+            "UPDATE jobs SET delivery_due_at = now() + interval '30 minutes' WHERE id IN ("
+            " SELECT id FROM jobs WHERE delivery_due_at <= now() AND status = 'done'"
+            "  AND finished_at > now() - interval '1 day'"
+            "  ORDER BY delivery_due_at LIMIT 100 FOR UPDATE SKIP LOCKED) RETURNING id")).scalars().all()
+        db.commit()
+        for job_id in due:
+            try:
+                job = db.get(Job, str(job_id))
+                config = db.get(ScraperConfig, job.scraper_config_id)
+                suffix = (job.export_key or "").rsplit(".", 1)[-1]
+                _queue_deliveries(db, r, job, config, "excel" if suffix == "xlsx" else suffix,
+                                  job.delivery_channels or DELIVERY_CHANNELS, again=True)
+                queued += 1
+            except Exception as exc:  # noqa: BLE001 -- one run must not stop the others
+                reraise_time_limit(exc)
+                db.rollback()
+                _logger.error("Missed delivery of job %s not queued: %s", job_id, type(exc).__name__)
+    if queued:
+        _logger.warning("Went over the email/webhook still owed by %d finished run(s)", queued)
+    return queued
 
 
 def _upload_export_with_retry(exporter, local_file, object_key, owned=None) -> tuple[bool, Exception | None]:
@@ -346,7 +574,7 @@ def run_grant(db, *, job_id: str, user_id, attempt_token, want: int) -> int:
         raise RuntimeError("attempt token changed during the plan cap")
     # One clock for everything below: a second read could cross a grace deadline and freeze
     # the account after its old reservation was already cleared (Codex).
-    state = block, now = account_charge_state(db, user_id, lock="FOR UPDATE")
+    state = block, now = account_charge_state(db, user_id, lock="FOR NO KEY UPDATE")
     if block:  # before any reservation an earlier attempt left: billing hands that back
         _logger.warning(
             "Job %s: account %s froze or ended during the run; granting 0 records",
@@ -402,7 +630,7 @@ def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False, cha
     #    every row is capped, so nothing is delivered, billed or traced. `at` is
     #    the clock read under that lock: the decision, the window and the
     #    caller's record all use this one instant.
-    block, at = charge_state or account_charge_state(db, user_id, lock="FOR UPDATE")
+    block, at = charge_state or account_charge_state(db, user_id, lock="FOR NO KEY UPDATE")
     if block:
         want = 0
     # 2. Compute the grant and consume it in ONE statement. FOR UPDATE serialises
@@ -424,7 +652,7 @@ def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False, cha
             "         u.quota_period_end, u.subscription_status,"
             "         u.entitlement_grace_ends_at, u.entitlement_ends_at,"
             "         u.pending_plan, u.pending_records_limit"
-            "  FROM users u WHERE u.id = CAST(:uid AS uuid) FOR UPDATE"
+            "  FROM users u WHERE u.id = CAST(:uid AS uuid) FOR NO KEY UPDATE"
             "), w AS ("
             "  SELECT cur.*, " + window_cte_sql() + " FROM cur"
             "), g AS ("
@@ -743,7 +971,6 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         resolve_export_layout,
         resolve_hidden_output_fields,
     )
-    from src.workers.delivery import deliver_job_email
 
     r = _redis()
     cap = account_slot_cap()
@@ -2837,13 +3064,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     f"({type(exc).__name__}) and the degraded marker could not be written.",
                 )
 
-        if user.records_limit != -1 and user.records_used > user.records_limit:
-            overage = user.records_used - user.records_limit
-            _publish_log(r, job_id, "warning", f"Plan limit exceeded by {overage} records. Upgrade to keep scraping.", db=db)
-        # Built from the frozen breakdown so the log, the page and the bill say the
-        # same thing; with no snapshot it states only the charge.
-        _publish_log(r, job_id, "success", completion_message(display_count, _outcome.frozen), db=db)
-        r.publish(f"job_logs:{job_id}", json.dumps({"type": "done", "record_count": display_count}))
+        _announce_done(db, r, job_id, user, display_count, _outcome.frozen)
 
         # ── IN-APP NOTIFICATION (best-effort; gated by CAS already confirmed above) ──
         emit_job_completed(job, config, job_id, display_count)
@@ -2852,148 +3073,12 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # skip-trace enqueue above refused it on its own.
         _api_run = job.trigger == API_TRIGGER
         if _api_run:
-            _publish_log(r, job_id, "info",
-                         "Started through the API: leads are not emailed, sent to a "
-                         "webhook or dialer, or looked up.", db=db)
+            _log_after_done(db, r, job_id, "info",
+                            "Started through the API: leads are not emailed, sent to a "
+                            "webhook or dialer, or looked up.")
 
-        # ── EMAIL DELIVERY ─────────────────────────────────────────────────────
-        # Build the tokenized 48h download link here (it needs the worker's
-        # exporter + API_BASE_URL), then enqueue the send on Celery so a transient
-        # Resend blip is RETRIED off the scrape task instead of dropped on the
-        # first failure (Fix 3). Building the URL can still raise in prod when
-        # API_BASE_URL is unset — that's a delivery-config failure, kept non-fatal
-        # for the (already-done) scrape job and surfaced to ops.
-        if object_key and not _api_run:
-            try:
-                # Destinations and generation as they stand NOW, in one read; the
-                # export-time config is not consulted (Codex).
-                _deliver_now, _cg, _plan = delivery_snapshot(db, config.id)
-                db.commit()  # end the read before publishing (expire_on_commit=False)
-                emails = _deliver_now.get("emails", [])
-                if emails:
-                    download_url = _delivery_download_url(job_id, job.user_id, _cg)
-                    from src.utils.crypto import seal_task_args
-
-                    # P0-04b: recipients and the tokenized link travel sealed; only
-                    # the job id is readable in the broker.
-                    deliver_job_email.delay(job_id=job_id, sealed=seal_task_args({
-                        "scraper_name": config.name,
-                        "record_count": display_count,
-                        "download_url": download_url,
-                        "recipient_emails": emails,
-                        "fmt": fmt,
-                    }))
-            except Exception as email_exc:
-                # Most common cause: API_BASE_URL unset in prod (the URL builder
-                # raises). Was silently swallowed — now surfaced to ops so a
-                # configured-but-undelivered email is never invisible.
-                _logger.warning("Email delivery enqueue failed (non-fatal): %s", email_exc)
-                _delivery_warning(db, r, job_id, "Email delivery unavailable")
-                from src.workers.ops_alerts import send_ops_alert
-                send_ops_alert(
-                    "email_enqueue", job_id,
-                    "Lead email could not be queued",
-                    f"Could not queue the delivery email for job {job_id}: "
-                    f"{str(email_exc)[:200]}",
-                )
-
-        # ── SPRINT 6.5: WEBHOOK DELIVERY ───────────────────────────────────────
-        # Business+ plan feature (gated at scraper config creation time).
-        # Fire-and-forget via Celery so retries happen on the celery queue
-        # independently of the scrape job. Non-fatal: webhook failures
-        # must never mark the scrape job as errored.
-        from src.config.constants import BUSINESS_FEATURES_PLANS
-        # Same single fresh read as the email, and it alone decides (Codex).
-        webhook_url, webhook_secret, _wh_cg, _wh_plan = None, None, 0, "starter"
-        if object_key and not _api_run:
-            try:
-                _deliver_now, _wh_cg, _wh_plan = delivery_snapshot(db, config.id)
-                db.commit()  # end the read before publishing (expire_on_commit=False)
-                webhook_url = _deliver_now.get("webhook_url")
-                webhook_secret = _deliver_now.get("webhook_secret")
-            except Exception as snap_exc:  # noqa: BLE001 -- never fails a delivered run
-                _logger.warning("Webhook destination read failed (non-fatal) for job %s: %s",
-                                job_id, type(snap_exc).__name__)
-                _delivery_warning(db, r, job_id,
-                                  "Webhook queue unavailable. Your job completed successfully.")
-                try:
-                    from src.workers.ops_alerts import send_ops_alert
-                    send_ops_alert(
-                        "webhook_enqueue", job_id, "Webhook could not be queued",
-                        f"Could not read the webhook destination for job {job_id}: "
-                        f"{type(snap_exc).__name__}",
-                    )
-                except Exception:  # noqa: BLE001 -- best effort; already logged
-                    pass
-        _wh_plan_ok = _wh_plan.lower() in BUSINESS_FEATURES_PLANS
-        if webhook_url and object_key and not _wh_plan_ok:
-            _delivery_warning(db, r, job_id,
-                              "Webhook delivery skipped. Webhooks require the Business plan.")
-        if webhook_url and object_key and _wh_plan_ok:
-            _wh_queued = False
-            try:
-                from src.workers.webhook_delivery import (
-                    build_webhook_payload,
-                    deliver_job_webhook,
-                )
-                signed_download = _delivery_download_url(job_id, job.user_id, _wh_cg)
-                payload = build_webhook_payload(
-                    job_id=job_id,
-                    scraper_config_id=str(config.id),
-                    scraper_name=config.name,
-                    county=config.county,
-                    state=config.state,
-                    record_type=config.record_type,
-                    status="done",
-                    # Same deliverable count as the job/email/UI (non-duplicate,
-                    # actionable) — len(records) included duplicates and
-                    # unactionable rows (Codex).
-                    record_count=display_count,
-                    started_at=job.started_at,
-                    finished_at=_now(),
-                    export_key=object_key,
-                    fmt=fmt,
-                    download_url=signed_download,
-                    webhook_secret=webhook_secret,
-                )
-                from src.utils.crypto import seal_task_args
-
-                # P0-04b: the URL (can carry a secret) and the signed download link
-                # in the payload travel sealed.
-                deliver_job_webhook.delay(
-                    job_id, sealed=seal_task_args({"url": webhook_url, "payload": payload}))
-                _wh_queued = True
-            except Exception as webhook_exc:
-                _logger.warning(
-                    "Webhook enqueue failed (non-fatal) for job %s: %s",
-                    job_id, str(webhook_exc)[:200],
-                )
-                _delivery_warning(db, r, job_id,
-                                  "Webhook queue unavailable. Your job completed successfully.")
-                from src.workers.ops_alerts import send_ops_alert
-                send_ops_alert(
-                    "webhook_enqueue", job_id,
-                    "Webhook could not be queued",
-                    f"Could not queue the completion webhook for job {job_id}: "
-                    f"{str(webhook_exc)[:200]}",
-                )
-            if _wh_queued:
-                # Outside the enqueue handler: a failed log write is not a failed
-                # enqueue (Codex). Host-only — a webhook URL can carry secrets in its
-                # path/query, and this line is surfaced to the user's job log (Codex).
-                try:
-                    from src.utils.pinned_http import log_host
-
-                    _publish_log(r, job_id, "info",
-                                 f"Webhook queued for delivery to {log_host(webhook_url)}",
-                                 db=db)
-                except Exception as log_exc:  # noqa: BLE001
-                    try:
-                        db.rollback()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    _logger.warning("Webhook queued but not logged for job %s: %s",
-                                    job_id, type(log_exc).__name__)
+        if not _api_run:
+            _queue_deliveries(db, r, job, config, fmt)
 
         # ── PHASE 5: DIALER PUSH ──────────────────────────────────────────────
         # NOT triggered here. Skip-trace is async (cache-miss rows are filled in

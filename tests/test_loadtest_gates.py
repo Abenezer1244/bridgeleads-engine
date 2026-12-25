@@ -242,3 +242,24 @@ async def test_verify_db_reports_an_account_older_than_the_run(account):
     uid, made = account
     problems = _verify([uid], [], made + timedelta(minutes=1), made + timedelta(minutes=2))
     assert len(problems) == 1 and "not during the run" in problems[0]
+
+
+@pytest.mark.parametrize("name", ["fault-postgres", "fault-exhaust"])
+def test_a_database_fault_nobody_read_through_is_not_evidence(name):
+    def down(t):
+        return [_row("read/jobs", t, "503:Service temporarily unavailable")]
+
+    assert _verdict(name, _outage(down))["verdict"] == "PASS"
+    out = _verdict(name, _outage(lambda t: down(t) if t == DOWN else []))
+    assert out["verdict"] == "INVALID" and any("while the fault was in effect" in p for p in out["problems"])
+
+
+def test_two_traffic_signups_answered_with_one_account_fail_the_tier():
+    gate = dict(compare.TIER_GATES)["every signup that got a 201 is an account of its own"]
+    rows = [{"op": "signup", "status": s} for s in (201, 201, "503:auth-busy")]
+
+    def ok(created, seeded=("s1",)):
+        return gate({"rows": rows, "created_user_ids": created, "seeded_user_ids": list(seeded)}, None, None, None)
+
+    assert ok(["a", "b"])
+    assert not ok(["a", "a"]) and not ok(["a", "s1"]) and not ok(["a"])

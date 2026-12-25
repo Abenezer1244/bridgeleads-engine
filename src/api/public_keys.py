@@ -218,9 +218,10 @@ async def lock_owner(db: AsyncSession, user_id: str, session_generation: int, *,
     """Lock the user row and recheck everything a revoke-everything could change.
     ``entitled=False`` leaves the plan to the caller (src/api/webhook_endpoints.py)."""
     user = (await db.execute(
-        # populate_existing: the session may already hold this User from an earlier
+        # key_share: an ending run checks the account FOR KEY SHARE to record its webhook
+        # event and gives up after 250 ms. populate_existing: the session may already hold this User from an earlier
         # read (expire_on_commit=False); the decision must use the locked row.
-        select(User).where(User.id == user_id).with_for_update()
+        select(User).where(User.id == user_id).with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )).scalar_one_or_none()
     if user is None or not user.is_active or user.deletion_state is not None:
@@ -236,7 +237,7 @@ async def lock_presenting_key(db: AsyncSession, user_id: str, api_key_id: str, s
     """lock_owner() for a request made with a key: the account, then the key itself, both
     held to the commit. revoke_key() takes no account lock, so the key needs its own."""
     user = (await db.execute(
-        select(User).where(User.id == user_id).with_for_update()
+        select(User).where(User.id == user_id).with_for_update(key_share=True)
         .execution_options(populate_existing=True))).scalar_one_or_none()
     if user is None or not user.is_active or user.deletion_state is not None:
         raise KeyRefusedError("key_revoked", "The API key is not valid.")

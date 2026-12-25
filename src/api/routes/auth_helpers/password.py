@@ -61,22 +61,37 @@ async def _commit_new_password(
     return True
 
 
-async def _check_reuse(user: User, new_password: str, db: AsyncSession) -> None:
-    """Reject the current password and any of the last 5 (bcrypt off the loop)."""
+async def check_current_password(request: Request, user: User, password: str) -> None:
+    """The account's password, or a 400. The caller holds a password_work_slot: a busy
+    refusal must not spend the account's guesses, which every such check shares."""
+    await rate_limit(request, zone="auth", identifier=f"reauth:{user.id}")
+    if not await verify_password_async(password, user.password_hash):
+        audit_log(request, "reauth_failed", user.id)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect.",
+        )
+
+
+async def _last_password_hashes(user_id: str, db: AsyncSession) -> list[str]:
     from src.db.models import PasswordHistory
 
-    if await verify_password_async(new_password, user.password_hash):
+    return list((await db.execute(
+        select(PasswordHistory.password_hash)
+        .where(PasswordHistory.user_id == user_id)
+        .order_by(PasswordHistory.created_at.desc())
+        .limit(5)
+    )).scalars())
+
+
+async def _check_reuse(new_password: str, current: str, previous: list[str]) -> None:
+    """Reject the current password and any of the last 5 (bcrypt off the loop)."""
+    if await verify_password_async(new_password, current):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="New password cannot be the same as your current password.",
         )
-    history = (await db.execute(
-        select(PasswordHistory.password_hash)
-        .where(PasswordHistory.user_id == user.id)
-        .order_by(PasswordHistory.created_at.desc())
-        .limit(5)
-    )).scalars().all()
-    for old in history:
+    for old in previous:
         if await verify_password_async(new_password, old):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -107,13 +122,14 @@ async def change_user_password(
             detail="Your account changed while this request ran. Sign in and try again.",
         )
 
+    previous = await _last_password_hashes(user.id, db)
+    # Only read so far: no connection is held while the hashes wait and run. What was
+    # read is judged again by _commit_new_password.
+    await db.commit()
+
     async with password_work_slot("login", detail=PASSWORD_BUSY):
-        if not await verify_password_async(body.current_password, user.password_hash):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Current password is incorrect.",
-            )
-        await _check_reuse(user, body.new_password, db)
+        await check_current_password(request, user, body.current_password)
+        await _check_reuse(body.new_password, user.password_hash, previous)
         new_hash = await hash_password_async(body.new_password, kind="login")
 
     # A2: a password change evicts every session, refresh token and the API key,
@@ -289,8 +305,10 @@ async def reset_user_password(
 
     # Reuse policy (mirrors change_password): a reset link must NOT be a way
     # around the password-reuse rules. A rejection does NOT consume the link.
+    previous = await _last_password_hashes(user.id, db)
+    await db.commit()  # as in change_user_password
     async with password_work_slot("login", detail=PASSWORD_BUSY):
-        await _check_reuse(user, body.new_password, db)
+        await _check_reuse(body.new_password, user.password_hash, previous)
         new_hash = await hash_password_async(body.new_password, kind="login")
 
     # A reset is the canonical "I've been compromised" action: new password,

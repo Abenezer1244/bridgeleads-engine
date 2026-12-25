@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import base64
 import json
+import math
 import os
 import random
 import statistics
@@ -673,6 +674,9 @@ async def main() -> None:
     if args.shard_child:  # a generator shard: the parent holds the locks and did every check
         await shard_child(args.shard_child)
         return
+    if not all(math.isfinite(v) and v > 0 for v in (
+            args.accounts, args.fault_s, args.recovery, args.ramp, args.steady, args.cycle)):
+        ap.error("--accounts, --fault-s, --recovery, --ramp, --steady and --cycle must be above zero")
     if args.dry_run:
         await dry_run(args)
         return

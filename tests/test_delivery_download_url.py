@@ -100,7 +100,7 @@ async def test_delivery_reads_destinations_and_generation_as_they_stand_now(
         "WHERE id = :u"), {"u": starter_user.id})
     await db.commit()
     with rls_sync_session(str(starter_user.id)) as s:
-        deliver, cg, plan = delivery_snapshot(s, scraper_config.id)
+        deliver, cg, plan = delivery_snapshot(s, scraper_config.id, scraper_config.user_id)
     assert deliver.get("emails") == []
     assert cg == starter_user.credential_generation + 1
     assert plan == "business"
@@ -109,4 +109,4 @@ async def test_delivery_reads_destinations_and_generation_as_they_stand_now(
                      {"u": starter_user.id})
     await db.commit()
     with rls_sync_session(str(starter_user.id)) as s:
-        assert delivery_snapshot(s, scraper_config.id) == ({}, 0, "starter")
+        assert delivery_snapshot(s, scraper_config.id, scraper_config.user_id) == ({}, 0, "starter")

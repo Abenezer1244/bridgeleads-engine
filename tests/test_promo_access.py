@@ -611,7 +611,8 @@ async def test_deleting_the_recorded_subscription_rebinds_to_a_surviving_one(
     )
     monkeypatch.setattr(
         b.stripe.Subscription, "retrieve",
-        lambda sid, **kw: _agency_subscription(sub_id=sid, discounts=[]),
+        lambda sid, **kw: _agency_subscription(
+            status="canceled" if sid == "sub_promo" else "active", sub_id=sid, discounts=[]),
     )
     user = await _trial_user(
         db, plan="agency", records_limit=-1, trial_ends_at=None, records_used=77,
@@ -1649,3 +1650,206 @@ async def test_the_user_row_is_locked_before_stripe_is_asked(db, monkeypatch, ev
     await db.commit()
 
     assert locked_at_read and all(locked_at_read), locked_at_read
+
+
+# ─── checkout.session.completed arriving after the customer moved on ──────────
+
+async def _paying_business_user(db: AsyncSession, **overrides) -> User:
+    now = datetime.now(UTC)
+    return await _trial_user(db, **{
+        "plan": "business", "records_limit": 5000, "records_used": 2000,
+        "trial_ends_at": None, "trial_consumed_at": now - timedelta(days=9),
+        "quota_period_end": now + timedelta(days=21),
+        "stripe_subscription_id": "sub_promo", "subscription_status": "active",
+        "first_paid_at": now - timedelta(days=9), **overrides,
+    })
+
+
+def _plan_subscription(plan: str, sub_id: str = "sub_promo", **fields) -> dict:
+    sub = _agency_subscription(sub_id=sub_id)
+    return {**sub, "items": {"data": [{"id": "si", "price": {"id": _price(plan, "month")}}]},
+            **fields}
+
+
+async def _late_checkout(db, monkeypatch, user, sub: dict) -> User:
+    b = _billing()
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", lambda sid, **kw: sub)
+    await b._handle_checkout_completed(_zero_dollar_session(user.id, sub["id"]), db)
+    await db.commit()
+    return await _reload(db, user.id)
+
+
+@pytest.mark.asyncio
+async def test_a_late_checkout_event_keeps_a_parked_downgrade_parked(db, monkeypatch):
+    user = await _paying_business_user(db, pending_plan="pro", pending_records_limit=1000)
+    before = user.quota_period_end
+    user = await _late_checkout(db, monkeypatch, user, _plan_subscription("pro"))
+    assert (user.plan, user.records_limit, user.records_used) == ("business", 5000, 2000)
+    assert (user.pending_plan, user.pending_records_limit) == ("pro", 1000)
+    assert user.quota_period_end == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_period_end", [True, False])  # False: ends on a chosen date
+async def test_a_late_checkout_event_keeps_a_scheduled_cancellation(
+    db, monkeypatch, at_period_end
+):
+    ends = int(time.time()) + 21 * 86400
+    user = await _paying_business_user(db)
+    user = await _late_checkout(db, monkeypatch, user, _plan_subscription(
+        "business", cancel_at_period_end=at_period_end, cancel_at=ends))
+    assert int(user.entitlement_ends_at.timestamp()) == ends
+
+
+@pytest.mark.asyncio
+async def test_a_late_checkout_event_does_not_reset_a_payer_recorded_before_first_paid_at(
+    db, monkeypatch
+):
+    user = await _paying_business_user(db, first_paid_at=None)
+    user = await _late_checkout(db, monkeypatch, user, _plan_subscription("business"))
+    assert user.records_used == 2000
+
+
+def _two_subscriptions(monkeypatch, recorded: dict, second: dict) -> list:
+    """Stripe holding both; returns the alerts sent."""
+    b, alerts = _billing(), []
+    subs = {s["id"]: s for s in (recorded, second)}
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", lambda sid, **kw: subs[sid])
+    monkeypatch.setattr(b, "_alert_billing_gap", lambda *a, **kw: alerts.append((a, kw)))
+    return alerts
+
+
+async def _event(db, user_id, sub_id: str, kind: str) -> User:
+    b = _billing()
+    if kind == "checkout":
+        await b._handle_checkout_completed(_zero_dollar_session(user_id, sub_id), db)
+    else:
+        await b._handle_subscription_updated({"id": sub_id, "customer": "cus_promo"}, db)
+    await db.commit()
+    return await _reload(db, user_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["checkout", "updated"])
+async def test_a_second_live_subscription_leaves_the_larger_recorded_one_alone(
+    db, monkeypatch, kind
+):
+    ends = datetime.now(UTC) + timedelta(days=21)
+    uid = (await _paying_business_user(
+        db, first_paid_at=None, entitlement_ends_at=ends, stripe_customer_id="cus_promo")).id
+    alerts = _two_subscriptions(monkeypatch, _plan_subscription("business"),
+                                _plan_subscription("pro", "sub_second"))
+    user = await _event(db, uid, "sub_second", kind)
+    assert (user.plan, user.records_limit, user.records_used) == ("business", 5000, 2000)
+    assert (user.stripe_subscription_id, user.pending_plan) == ("sub_promo", None)
+    assert user.entitlement_ends_at == ends
+    assert len(alerts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_second_live_subscription_for_a_larger_plan_is_followed_in_any_order(
+    db, monkeypatch
+):
+    uid = (await _paying_business_user(db, stripe_customer_id="cus_promo")).id
+    alerts = _two_subscriptions(monkeypatch, _plan_subscription("business"),
+                                _agency_subscription(sub_id="sub_second"))
+    user = await _event(db, uid, "sub_second", "checkout")
+    assert (user.plan, user.stripe_subscription_id) == ("agency", "sub_second")
+    assert len(alerts) == 1
+    user = await _event(db, uid, "sub_promo", "updated")  # the smaller one speaks last
+    assert (user.plan, user.stripe_subscription_id) == ("agency", "sub_second")
+
+
+@pytest.mark.asyncio
+async def test_a_parked_downgrade_does_not_hide_a_larger_second_subscription(db, monkeypatch):
+    """Agency until the boundary, then the Business being paid for, not the Pro."""
+    uid = (await _paying_business_user(
+        db, plan="agency", records_limit=-1, stripe_customer_id="cus_promo",
+        pending_plan="pro", pending_records_limit=1000)).id
+    _two_subscriptions(monkeypatch, _plan_subscription("pro"),
+                       _plan_subscription("business", "sub_second"))
+    for sub_id in ("sub_second", "sub_promo"):  # whichever speaks last
+        user = await _event(db, uid, sub_id, "updated")
+        assert (user.plan, user.records_limit) == ("agency", -1)
+        assert (user.pending_plan, user.stripe_subscription_id) == ("business", "sub_second")
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_recorded_subscription_follows_the_largest_survivor(db, monkeypatch):
+    b = _billing()
+    subs = {s["id"]: s for s in (
+        _agency_subscription(status="canceled"), _plan_subscription("pro", "sub_pro"),
+        _plan_subscription("business", "sub_business"))}
+    monkeypatch.setattr(b.stripe.Subscription, "list", lambda **kw: _List(list(subs.values())))
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", lambda sid, **kw: subs[sid])
+    uid = (await _paying_business_user(
+        db, plan="agency", records_limit=-1, stripe_customer_id="cus_promo")).id
+    await b._handle_subscription_deleted({"id": "sub_promo", "customer": "cus_promo"}, db)
+    await db.commit()
+    user = await _reload(db, uid)
+    assert (user.stripe_subscription_id, user.pending_plan) == ("sub_business", "business")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["missing", "bad_request", "down"])
+async def test_only_a_subscription_stripe_says_is_gone_is_replaced_without_asking(
+    db, monkeypatch, answer
+):
+    """Anything else raises, which hands the event back to Stripe's retry."""
+    b = _billing()
+    uid, sub = (await _paying_business_user(db)).id, _plan_subscription("pro", "sub_second")
+    error = {
+        "missing": b.stripe.error.InvalidRequestError("gone", "id", code="resource_missing"),
+        "bad_request": b.stripe.error.InvalidRequestError("bad expand", "expand"),
+        "down": b.stripe.error.APIConnectionError("down"),
+    }[answer]
+
+    def _retrieve(sid, **kw):
+        if sid == "sub_promo":
+            raise error
+        return sub
+
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", _retrieve)
+    if answer == "missing":
+        await b._handle_checkout_completed(_zero_dollar_session(uid, "sub_second"), db)
+        await db.commit()
+    else:
+        with pytest.raises(type(error)):
+            await b._handle_checkout_completed(_zero_dollar_session(uid, "sub_second"), db)
+        await db.rollback()
+    expected = "sub_second" if answer == "missing" else "sub_promo"
+    assert (await _reload(db, uid)).stripe_subscription_id == expected
+
+
+@pytest.mark.asyncio
+async def test_a_first_conversion_already_set_to_cancel_keeps_its_end_date(db, monkeypatch):
+    ends = int(time.time()) + 21 * 86400
+    user = await _late_checkout(db, monkeypatch, await _trial_user(db), _plan_subscription(
+        "business", cancel_at_period_end=True, cancel_at=ends))
+    assert (user.plan, user.records_used) == ("business", 0)
+    assert int(user.entitlement_ends_at.timestamp()) == ends
+    # A paid month from the conversion, not what was left of the trial's window.
+    assert user.quota_period_end - user.quota_period_start >= timedelta(days=28)
+    assert user.quota_period_end > datetime.now(UTC) + timedelta(days=27)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sold, plan", [(True, "agency"), (False, "starter")])
+async def test_deleting_a_stray_leaves_a_late_payer_their_grace(db, monkeypatch, sold, plan):
+    """The recorded subscription is past due, not over: its own events end it. One on a
+    price we do not sell grants nothing, as anywhere else."""
+    b = _billing()
+    monkeypatch.setattr(b.stripe.Subscription, "list",
+                        lambda **kw: _List([_listed("sub_promo", "past_due", plan_price=sold)]))
+    grace = datetime.now(UTC) + timedelta(days=5)
+    user = await _trial_user(
+        db, plan="agency", records_limit=-1, trial_ends_at=None, stripe_subscription_id="sub_promo",
+        subscription_status="past_due", entitlement_grace_ends_at=grace)
+
+    await b._handle_subscription_deleted({"id": "sub_stray", "customer": "cus_promo"}, db)
+    await db.commit()
+
+    user = await _reload(db, user.id)
+    assert user.plan == plan
+    if sold:
+        assert (user.stripe_subscription_id, user.entitlement_grace_ends_at) == ("sub_promo", grace)

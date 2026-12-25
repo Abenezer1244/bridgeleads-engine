@@ -46,10 +46,11 @@ def test_finalization_bills_and_freezes_from_one_partition():
 
 
 def test_run_scrape_job_logs_completion_from_the_frozen_breakdown():
-    from src.workers.tasks import run_scrape_job
+    from src.workers.tasks import _announce_done, run_scrape_job
 
     body = _live(inspect.getsource(run_scrape_job.__wrapped__))
-    assert "completion_message(display_count, _outcome.frozen)" in body
+    assert "_announce_done(db, r, job_id, user, display_count, _outcome.frozen)" in body
+    assert "completion_message(display_count, frozen)" in inspect.getsource(_announce_done)
     assert "duplicates filtered" not in body
 
 

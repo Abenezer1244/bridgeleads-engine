@@ -12,6 +12,8 @@ Real app, real test Postgres, no mocks: the commit failure is a real deferred co
 trigger raising at COMMIT.
 """
 
+import asyncio
+
 import pytest
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient
@@ -21,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from src.db import ScraperConfig, get_db
 from src.db import session as db_session
+from src.db.models import AuditEvent
 
 # (path, method) of routes allowed to keep get_db open past the response. Empty, and meant
 # to stay so: a response is sent after its session is closed.
@@ -124,3 +127,62 @@ async def test_a_failed_commit_is_an_error_not_a_success(db, scraper_config, sta
         name = (await other.execute(
             select(ScraperConfig.name).where(ScraperConfig.id == scraper_config.id))).scalar_one()
     assert name == scraper_config.name  # nothing half-saved
+
+
+@pytest.fixture
+async def account_update_fails_at_commit(db):
+    await db.execute(text(
+        "CREATE OR REPLACE FUNCTION pg_temp_fail_at_commit() RETURNS trigger LANGUAGE plpgsql "
+        "AS $$ BEGIN RAISE EXCEPTION 'refused at commit (test)'; END $$"))
+    await db.execute(text(
+        "CREATE CONSTRAINT TRIGGER t_fail_at_commit AFTER UPDATE OF api_key_hash ON users "
+        "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp_fail_at_commit()"))
+    await db.commit()
+    try:
+        yield
+    finally:
+        await db.execute(text("DROP TRIGGER IF EXISTS t_fail_at_commit ON users"))
+        await db.execute(text("DROP FUNCTION IF EXISTS pg_temp_fail_at_commit()"))
+        await db.commit()
+
+
+async def _recorded(db, user_id) -> set[str]:
+    from src.api.middleware import security
+
+    await asyncio.gather(*list(security._audit_tasks))
+    return set((await db.execute(
+        select(AuditEvent.event).where(AuditEvent.user_id == user_id))).scalars())
+
+
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+async def test_a_key_change_that_failed_is_not_in_the_history(
+        db, business_user, business_token, method, account_update_fails_at_commit):
+    if method == "DELETE":
+        await db.execute(text("ALTER TABLE users DISABLE TRIGGER t_fail_at_commit"))
+        await db.execute(text("UPDATE users SET api_key_hash = 'x' WHERE id = :u"),
+                         {"u": business_user.id})
+        await db.execute(text("ALTER TABLE users ENABLE TRIGGER t_fail_at_commit"))
+        await db.commit()
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False),
+                           base_url="http://test") as c:
+        r = await c.request(method, "/auth/api-key", headers=_auth(business_token),
+                            json={"current_password": "TestPass123!"} if method == "POST" else None)
+    assert r.status_code == 500, r.text
+    assert not await _recorded(db, business_user.id) & {"api_key_created", "api_key_revoked"}
+
+
+@pytest.mark.parametrize("change", ["edit", "layout", "delete"])
+async def test_a_scraper_change_that_failed_is_not_in_the_history(
+        db, scraper_config, starter_user, starter_token, update_fails_at_commit, change):
+    url, sent = f"/scrapers/{scraper_config.id}", {"updated_at": scraper_config.updated_at.isoformat()}
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False),
+                           base_url="http://test") as c:
+        if change == "delete":
+            r = await c.delete(url, headers=_auth(starter_token))
+        elif change == "layout":
+            r = await c.put(f"{url}/csv-layout", headers=_auth(starter_token),
+                              json={"csv_layout": "legacy_v1"})
+        else:
+            r = await c.patch(url, headers=_auth(starter_token), json={**sent, "name": "lost"})
+    assert r.status_code == 500, r.text
+    assert not await _recorded(db, starter_user.id) & {"scraper_updated", "scraper_deleted"}

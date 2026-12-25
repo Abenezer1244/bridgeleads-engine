@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from sqlalchemy import event as sa_event
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from src.api.middleware.security import _ip_is_blocked
@@ -165,6 +165,10 @@ def _endpoint(uid, url="https://hooks.example.com/x", **kw) -> str:
 
 
 def _event(uid, type="run.completed", **kw) -> str:
+    """As the trigger records it: for every endpoint the account has on right now."""
+    with SyncSessionLocal() as s:
+        kw.setdefault("recipients", s.execute(select(WebhookEndpoint.activation).where(
+            WebhookEndpoint.user_id == uid, WebhookEndpoint.enabled)).scalars().all())
     return _add(WebhookEvent(user_id=uid, type=type, source_id=str(uuid.uuid4()),
                              data={"run_id": "r1", "new_leads": 3}, **kw))
 
@@ -686,9 +690,9 @@ def test_fan_out_matches_subscriptions_and_settles_everything_else(accounts, que
     wanted = _endpoint(uid)
     _endpoint(uid, event_types=["run.failed"])
     _endpoint(uid, enabled=False)
-    _endpoint(uid, created_at=datetime.now(UTC) + timedelta(minutes=1))  # made after the event
     _endpoint(free)
     events = [_event(uid), _event(uid, "batch.failed"), _event(free)]
+    _endpoint(uid)  # made after the events
     W.dispatch_webhooks()
     assert [r[1] for r in _ours(uid)] == [wanted] and _ours(free) == []
     assert all(_get(WebhookEvent, e).fanned_out_at for e in events)
@@ -816,10 +820,9 @@ def test_a_timed_out_dispatcher_stops(accounts, queued, monkeypatch, owner, name
 
 def test_an_account_being_deleted_waits_alone(accounts, queued):
     busy, other = sorted((accounts(), accounts()))  # fan-out reaches the locked one first
-    waiting = _event(busy)
     for uid in (busy, other):
         _endpoint(uid)
-    done = _event(other)
+    waiting, done = _event(busy), _event(other)
     with sync_engine.connect() as c, c.begin():
         c.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": busy})
         started = time.monotonic()
@@ -905,7 +908,8 @@ def test_the_system_role_can_do_all_of_it_under_forced_rls(receiver):
         ep = WebhookEndpoint(user_id=uid, url=receiver.url, event_types=["run.completed"], secret=wh.new_secret())
         db.add(ep)
         db.commit()
-        db.add_all([WebhookEvent(user_id=uid, type="run.completed", source_id=str(uuid.uuid4()), data={})
+        db.add_all([WebhookEvent(user_id=uid, type="run.completed", source_id=str(uuid.uuid4()), data={},
+                                 recipients=[ep.activation])
                     for _ in range(2)])
         db.commit()
         conn.execute(text("SET LOCAL ROLE bridgeleads_system"))
@@ -968,10 +972,10 @@ def test_history_goes_after_thirty_days_unless_still_being_delivered(accounts):
     active, unfanned = _event(uid, created_at=old, fanned_out_at=old), _event(uid, created_at=old)
     _delivery(uid, ep, active)
     recent = _event(uid, fanned_out_at=now)
-    assert W.purge_webhook_history(batch=2) == 3  # two batches
+    assert W.purge_webhook_history(batch=2) == 4  # never fanned out (the API was off) goes too
     with sync_engine.connect() as c:
         left = set(c.execute(text("SELECT id::text FROM webhook_events WHERE user_id = :u"), {"u": uid}).scalars())
-    assert left == {active, unfanned, recent} and len(_ours(uid)) == 1
+    assert unfanned not in left and left == {active, recent} and len(_ours(uid)) == 1
 
 
 def test_a_backlog_is_measured_and_alerted(accounts, queued):
@@ -1026,3 +1030,40 @@ def test_old_idempotency_records_go_whether_or_not_events_do(accounts):
         left = c.execute(text("SELECT idempotency_key FROM webhook_requests WHERE user_id = ANY(CAST(:o AS uuid[]))"),
                          {"o": owners}).scalars().all()
     assert left == ["key-29", "key-29"]
+
+
+def test_retention_spares_an_event_fanned_out_while_it_was_choosing(accounts):
+    """Both hold the account FOR KEY SHARE, so a delivery can commit after the choice was
+    read. Put there by the same connection: the race itself is inside one statement."""
+    uid = accounts()
+    ep, old = _endpoint(uid), datetime.now(UTC) - timedelta(days=31)
+    late = _event(uid, created_at=old)
+    fanned: list[str] = []
+
+    def fan_out(conn, _cur, statement, *_rest):
+        if "FROM webhook_events" in statement and "SKIP LOCKED" in statement and not fanned:
+            fanned.append(str(uuid.uuid4()))
+            conn.execute(text("INSERT INTO webhook_deliveries (id, user_id, event_id, endpoint_id) "
+                              "VALUES (:d, :u, :e, :p)"), {"d": fanned[0], "u": uid, "e": late, "p": ep})
+
+    sa_event.listen(sync_engine, "after_cursor_execute", fan_out)
+    try:
+        with SyncSessionLocal() as db:
+            W._purge_owner(db, uid, 10)
+            db.commit()
+    finally:
+        sa_event.remove(sync_engine, "after_cursor_execute", fan_out)
+    assert fanned and [r[0] for r in _ours(uid)] == fanned
+
+
+def test_an_event_past_retention_is_stamped_and_never_sent(accounts, queued):
+    """The API was off for longer than that and is back before the daily cleanup."""
+    uid = accounts()
+    _endpoint(uid)
+    old = _event(uid, created_at=datetime.now(UTC) - timedelta(days=31))
+    recent = _event(uid, created_at=datetime.now(UTC) - timedelta(days=29))
+    W.dispatch_webhooks()
+    with sync_engine.connect() as c:
+        sent = c.execute(text("SELECT event_id::text FROM webhook_deliveries WHERE user_id = :u"),
+                         {"u": uid}).scalars().all()
+    assert sent == [recent] and _get(WebhookEvent, old).fanned_out_at is not None

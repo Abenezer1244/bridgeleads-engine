@@ -466,7 +466,8 @@ def test_runtime_roles_can_end_runs_but_never_write_events(conn, order):
         chain = [_migration(m) for m in (
             "196_webhook_tables", "197_webhook_event_triggers",
             "198_webhook_delivery_owner_due_index", "199_webhook_endpoint_management",
-            "200_webhook_requests", "201_webhook_test_and_retry", "202_webhook_slow_endpoints")]
+            "200_webhook_requests", "201_webhook_test_and_retry", "202_webhook_slow_endpoints",
+            "204_webhook_event_recipients")]
         with Operations.context(MigrationContext.configure(conn)):
             for m in reversed(chain):
                 m.downgrade()
@@ -564,3 +565,77 @@ def test_the_catalog_matches_the_database(conn):
     with pytest.raises(DBAPIError):
         conn.execute(WebhookEvent.__table__.insert().values(
             id=str(uuid.uuid4()), user_id=uid, type="run.started", source_id=str(uuid.uuid4()), data={}))
+
+
+def _recorded(conn, uid: str, monkeypatch) -> list:
+    """What the dispatcher would send, as endpoint ids."""
+    from sqlalchemy.orm import Session
+
+    from src.workers import webhooks as W
+
+    monkeypatch.setattr(W, "_owner_ok", lambda user: True)
+    with Session(bind=conn, join_transaction_mode="create_savepoint") as db:
+        W._fan_out_owner(db, uid, 100)
+        db.commit()
+    return conn.execute(text("SELECT endpoint_id::text FROM webhook_deliveries WHERE user_id = :u"),
+                        {"u": uid}).scalars().all()
+
+
+def test_an_event_goes_only_to_endpoints_that_wanted_it_when_it_happened(conn, monkeypatch):
+    uid = _user(conn)
+    cid = _config(conn, uid)
+    steady = _endpoint(conn, uid, ["run.completed"])
+    bounced, widened = _endpoint(conn, uid, ["run.completed"]), _endpoint(conn, uid, ["run.failed"])
+    _set(conn, "jobs", _job(conn, uid, cid), status="done")
+    for on in (False, True):  # off and on again before the next tick
+        _set(conn, "webhook_endpoints", bounced, enabled=on)
+    conn.execute(text("UPDATE webhook_endpoints SET event_types = '[\"run.failed\", \"run.completed\"]' "
+                      "WHERE id = :e"), {"e": widened})
+    _endpoint(conn, uid, ["run.completed"])  # made later
+    assert _recorded(conn, uid, monkeypatch) == [steady]
+    _set(conn, "jobs", _job(conn, uid, cid), status="done")
+    assert len(_recorded(conn, uid, monkeypatch)) == 1 + 4  # now all of them
+
+
+def test_an_ending_still_in_flight_when_an_endpoint_is_switched_off_never_reaches_it(committed, monkeypatch):
+    """Off and on while the run's transaction is open: its event names the old activation."""
+    uid, jid = committed
+    with sync_engine.connect() as ending, ending.begin():
+        _set(ending, "jobs", jid, status="done")
+        for on in ("false", "true"):
+            with sync_engine.begin() as c:
+                c.execute(text(f"UPDATE webhook_endpoints SET enabled = {on} WHERE user_id = :u"), {"u": uid})
+    with sync_engine.begin() as c:
+        assert len(_events(c, uid)) == 1
+        assert _recorded(c, uid, monkeypatch) == []
+
+
+async def test_managing_keys_or_endpoints_does_not_cost_an_event(committed):
+    """The account is held far longer than the 250 ms a recording waits."""
+    from src.api import public_keys as pk
+    from src.db.session import AsyncSessionLocal
+
+    uid, jid = committed
+    async with AsyncSessionLocal() as holder:
+        await pk.lock_owner(holder, uid, 0, entitled=False)
+        with sync_engine.begin() as c:
+            c.execute(text("SET LOCAL lock_timeout = '4s'"))
+            _set(c, "jobs", jid, status="done")
+        await holder.rollback()
+    with sync_engine.connect() as c:
+        assert [e.type for e in _events(c, uid)] == ["run.completed"]
+
+
+def test_migration_204_goes_down_and_up(conn):
+    mig = _migration("204_webhook_event_recipients")
+    with Operations.context(MigrationContext.configure(conn)):
+        mig.downgrade()
+        uid = _user(conn)
+        conn.execute(text("INSERT INTO webhook_endpoints (id, user_id, url, event_types, secret) VALUES "
+                          "(gen_random_uuid(), :u, 'x', '[\"run.completed\"]', 'x')"), {"u": uid})
+        _set(conn, "jobs", _job(conn, uid, _config(conn, uid)), status="done")
+        assert len(_events(conn, uid)) == 1
+        mig.upgrade()
+    _set(conn, "jobs", _job(conn, uid, _config(conn, uid)), status="done")
+    assert conn.execute(text("SELECT max(cardinality(recipients)) FROM webhook_events WHERE user_id = :u"),
+                        {"u": uid}).scalar() == 1

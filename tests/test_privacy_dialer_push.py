@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, select, text
 
 import src.privacy.authorize as authorize_mod
 import src.workers.webhook_delivery as wd
 from src.config import settings
 from src.db.models import Job, Result, ScraperConfig, User
+from src.db.session import SyncSessionLocal
 from src.privacy import keys
 from src.privacy.authorize import RuleSnapshotError, build_snapshot
 from src.privacy.subjects import NORMALIZATION_VERSION, subject_key_values
@@ -281,3 +283,119 @@ async def test_late_delivery_claims_no_push_when_rules_cannot_load(
     assert (stats["delivered"], stats["contacts_requested"], stats["dialer_pushed"],
             stats["notified_accounts"]) == (0, 0, 0, 0)
     assert await _late_dialer(db, rid) == "pending" and enqueued == []
+
+
+async def test_a_generic_push_cut_off_before_its_claim_is_sent_again(
+    db, business_user, enqueued, monkeypatch,
+):
+    """Repeated, for the receiver to drop by batch.id, where it used to be lost."""
+    job, _, ids = await _job(db, business_user, ("DOE JANE", "9876543210"))
+    real = wd.deliver_dialer_push.delay
+
+    def killed(*args, **kw):
+        real(*args, **kw)
+        raise SystemExit
+
+    with monkeypatch.context() as m:
+        m.setattr(wd.deliver_dialer_push, "delay", killed)
+        with pytest.raises(SystemExit):
+            dialer._dialer_push_sweep_impl()
+    assert await _pushed_at(db, job) is None
+    dialer._dialer_push_sweep_impl()
+    assert await _pushed_at(db, job) is not None
+    assert enqueued == [(job, {"result_ids": [ids["DOE JANE"]], "total": 1})] * 2
+    dialer._dialer_push_sweep_impl()
+    assert len(enqueued) == 2
+
+
+async def test_withheld_rows_do_not_use_up_the_cap(db, business_user, enqueued, monkeypatch):
+    """The cap counts rows that may be sent: a job is only ever claimed once."""
+    job, _, ids = await _job(db, business_user, *[(f"DOE P{i}", f"98765432{i:02d}") for i in range(5)])
+    order = sorted(ids.values())
+    withheld = set(order[:3])
+    monkeypatch.setattr(wd, "DIALER_PUSH_CAP", 2)
+    monkeypatch.setattr(authorize_mod, "authorize", lambda snapshot, row, **kw: SimpleNamespace(
+        deliverable=row.id not in withheld))
+    dialer._dialer_push_sweep_impl()
+    assert enqueued == [(job, {"result_ids": order[3:], "total": 2})]
+
+
+async def test_the_transport_follows_a_destination_changed_during_the_sweep(
+    db, business_user, enqueued, monkeypatch,
+):
+    from src.db.models import DialerDelivery
+    from src.workers import dialer_outbox
+
+    drains: list[str] = []
+    monkeypatch.setattr(dialer_outbox.process_dialer_outbox, "delay", drains.append)
+    job, cfg, ids = await _job(db, business_user, ("DOE JANE", "9876543210"))
+    real = dialer._alert_rows_naming_missing_queues
+
+    def candidates_read(session, *args, **kw):  # the first UPDATE is the claim: edit just before it
+        if session.info.pop("edit", None):
+            with SyncSessionLocal() as other:
+                other.execute(text("UPDATE scraper_configs SET deliver = CAST(:d AS json) WHERE id = :c"),
+                              {"c": cfg, "d": '{"dialer_type": "phoneburner", "phoneburner_owner_id": "1", '
+                                              '"phoneburner_access_token": "test-token"}'})
+                other.commit()
+
+    def arm(session):
+        session.info["edit"] = True
+        event.listen(session, "do_orm_execute", lambda st: st.is_update and candidates_read(st.session))
+        return real(session)
+
+    monkeypatch.setattr(dialer, "_alert_rows_naming_missing_queues", arm)
+    dialer._dialer_push_sweep_impl()
+    assert enqueued == [] and drains == [job]
+    rows = (await db.execute(select(DialerDelivery.result_id).where(
+        DialerDelivery.job_id == job))).scalars().all()
+    assert rows == list(ids.values())
+
+
+async def test_a_push_queued_before_the_owner_went_native_follows_them(
+    db, business_user, enqueued, monkeypatch,
+):
+    from src.db.models import DialerDelivery
+    from src.workers import dialer_outbox
+
+    drains: list[str] = []
+    monkeypatch.setattr(dialer_outbox.process_dialer_outbox, "delay", drains.append)
+    job, cfg, ids = await _job(db, business_user, ("DOE JANE", "9876543210"))
+    dialer._dialer_push_sweep_impl()
+    ((_, args),) = enqueued
+    await db.execute(text("UPDATE scraper_configs SET deliver = CAST(:d AS json) WHERE id = :c"),
+                     {"c": cfg, "d": '{"dialer_type": "phoneburner"}'})
+    await db.commit()
+    assert wd.deliver_dialer_push.run(job, **args)["status"] == "moved"
+    assert drains == [job]
+    assert (await db.execute(select(DialerDelivery.result_id).where(
+        DialerDelivery.job_id == job))).scalars().all() == list(ids.values())
+
+
+async def test_a_destination_saved_while_the_rows_load_is_never_sent_to_the_old_one(
+    db, business_user, enqueued, monkeypatch,
+):
+    from celery.exceptions import Retry
+
+    posts = []
+    monkeypatch.setattr(wd, "_post", lambda *a, **kw: posts.append(a))
+    job, cfg, _ = await _job(db, business_user, ("DOE JANE", "9876543210"))
+    dialer._dialer_push_sweep_impl()
+    ((_, args),) = enqueued
+    real = wd.load_rule_snapshot
+
+    def edited(session):
+        with SyncSessionLocal() as other:
+            other.execute(text("SET LOCAL lock_timeout = '2s'"))
+            other.execute(text("UPDATE scraper_configs SET deliver = CAST(:d AS json) WHERE id = :c"),
+                          {"c": cfg, "d": '{"dialer_webhook_url": "https://new.example/hook"}'})
+            other.commit()
+        return real(session)
+
+    with monkeypatch.context() as m:
+        m.setattr(wd, "load_rule_snapshot", edited)
+        with pytest.raises(Retry):
+            wd.deliver_dialer_push.apply(args=[job], kwargs=args, throw=True)
+    assert posts == []
+    wd.deliver_dialer_push.apply(args=[job], kwargs=args)
+    assert [p[2] for p in posts] == ["https://new.example/hook"]

@@ -549,3 +549,23 @@ async def test_a_stream_redis_never_confirms_ends_so_the_client_reconnects(
                            headers={"Authorization": f"Bearer {starter_token}"})
     assert _events(resp.text) == [{"type": "timeout"}]
     assert await _wait_for_active(str(starter_user.id), 0) == 0
+
+
+@pytest.mark.parametrize("fault", ["stalls", "fails"])
+async def test_admission_that_redis_cannot_answer_is_a_503_to_retry(
+    client: AsyncClient, starter_token: str, pending_job: Job, monkeypatch, fault,
+):
+    from src.api.routes import jobs as jobs_routes
+
+    async def acquire(user_id):
+        if fault == "fails":
+            raise sync_redis.exceptions.ConnectionError("gone")
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(jobs_routes, "_SSE_ADMISSION_SECONDS", 0.2)
+    monkeypatch.setattr(sse_leases, "acquire", acquire)
+    resp = await asyncio.wait_for(client.get(
+        f"/jobs/{pending_job.id}/logs",
+        headers={"Authorization": f"Bearer {starter_token}", "Accept": "text/event-stream"},
+    ), 5)
+    assert (resp.status_code, resp.headers["Retry-After"]) == (503, "5")
