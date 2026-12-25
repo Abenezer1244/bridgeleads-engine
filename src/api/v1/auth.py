@@ -85,7 +85,7 @@ def require_api_key(scope: str | None = None, *, contacts_param: bool = False):
                          bound=_LIMIT_BOUND_S)
         auth = replace(auth, at=datetime.now(UTC))
         if not pk.plan_allows_api(auth.user, auth.at):
-            raise V1Error(403, "plan_required", "API access requires an active Business or Agency plan.")
+            raise V1Error(403, "plan_required", pk.no_access_message(auth.user))
         if scope is not None and scope not in auth.scopes:
             raise V1Error(403, "insufficient_scope", f"This API key lacks the {scope} scope.")
         if extra_scope is not None and extra_scope not in auth.scopes:

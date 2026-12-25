@@ -198,6 +198,26 @@ def test_webhook_dispatch_is_scheduled_only_while_the_public_api_is_on(switch):
     out = subprocess.run(
         [sys.executable, "-c", "from src.workers.scheduler import app; "
                                "print('dispatch-webhooks' in app.conf.beat_schedule)"],
-        env={**os.environ, "PUBLIC_API_ENABLED": switch}, capture_output=True, text=True, timeout=60)
+        env={**os.environ, "PUBLIC_API_ENABLED": switch, "PUBLIC_API_ALLOWED_ACCOUNTS": "*"}, capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     assert out.stdout.split()[-1] == str(switch == "true")
+
+
+@pytest.mark.parametrize("on, accounts, starts", [
+    ("true", "", False), ("true", "everyone", False), ("true", "*, *", False),
+    ("true", "0b0f1c1e-0000-4000-8000-000000000001,", False),
+    ("true", " * ", True), ("true", "0b0f1c1e-0000-4000-8000-000000000001, 0B0F1C1E-0000-4000-8000-000000000002", True),
+    ("false", "", True)])
+def test_a_service_with_the_api_on_and_no_readable_rollout_list_does_not_start(on, accounts, starts):
+    from src.config.settings import Settings
+
+    values = {"PUBLIC_API_ENABLED": on, "PUBLIC_API_ALLOWED_ACCOUNTS": accounts}
+    if starts:
+        assert Settings(**values).PUBLIC_API_ENABLED is (on == "true")
+        values["PUBLIC_API_ALLOWED_ACCOUNTS"] = "0B0F1C1E000040008000000000000001 , {0b0f1c1e-0000-4000-8000-000000000002}"
+        if on == "true":  # accepted, so it must also match users.id
+            assert Settings(**values).PUBLIC_API_ALLOWED_ACCOUNTS == (
+                "0b0f1c1e-0000-4000-8000-000000000001,0b0f1c1e-0000-4000-8000-000000000002")
+    else:
+        with pytest.raises(ValueError, match="PUBLIC_API_ALLOWED_ACCOUNTS"):
+            Settings(**values)

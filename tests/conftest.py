@@ -28,7 +28,10 @@ from tests._redis_safety import enforce_test_redis
 TEST_REDIS_URL = enforce_test_redis()
 
 import json
+import os
 import uuid
+
+os.environ["PUBLIC_API_ALLOWED_ACCOUNTS"] = "*"  # the rollout list; its own tests narrow it
 
 import pytest
 import pytest_asyncio

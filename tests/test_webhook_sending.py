@@ -406,6 +406,19 @@ def test_what_changed_since_it_was_queued_stops_the_send(accounts, receiver, que
     assert (row.status, row.last_error, row.attempts, receiver.requests) == ("cancelled", why, 0, [])
 
 
+def test_only_accounts_on_the_rollout_list_are_sent_webhooks(accounts, receiver, queued, monkeypatch):
+    listed, other = accounts(), accounts()
+    late = _delivery(other, _endpoint(other, receiver.url))  # queued before the account was taken off
+    monkeypatch.setattr(settings, "PUBLIC_API_ALLOWED_ACCOUNTS", listed)
+    _send_once(late)
+    assert (_get(WebhookDelivery, late).status, receiver.requests) == ("cancelled", [])
+    for uid in (listed, other):
+        _endpoint(uid, receiver.url)
+        _event(uid)
+    W.dispatch_webhooks()
+    assert (len(_ours(listed)), len(_ours(other))) == (1, 1)  # the other's is the cancelled one
+
+
 def test_a_test_event_needs_no_subscription(accounts, receiver, queued):
     uid = accounts()
     _send_once(_delivery(uid, _endpoint(uid, receiver.url),
