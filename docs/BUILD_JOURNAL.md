@@ -19,6 +19,23 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-25 — Reliability fixes across billing, sign-in, delivery and webhooks
+
+**Built:** BE branch `fix/review-findings`, migrations 203 and 204. Each part had a Codex plan check and review.
+- **Billing/quota:** the account follows the larger of two live subscriptions, whatever order Stripe's events arrive in; a run is settled against the window current once the users row is held.
+- **Requests:** no database connection is held while a password is checked or a photo is read; a CSV download has a deadline per piece and in total; live-log admission answers 503 when Redis cannot.
+- **Run delivery:** `jobs.delivery_channels` (203) is set with `done` and names what the run still has to queue; each channel leaves it once queued, and `queue_missed_deliveries` queues the rest (every 5 minutes, for a day).
+- **Dialer:** the claim commits with its outbox rows, the cap counts sendable leads only, and the destination is read again before a send.
+- **Webhooks:** an event names its recipients when it is recorded (204, `webhook_endpoints.activation`), so switching an endpoint off and on, or adding a type, never sends what came before.
+
+**Tried / Decided:** ordinary account locks are now `FOR NO KEY UPDATE`: they still exclude each other but no longer block a foreign-key check or the webhook trigger (250 ms limit). Account deletion and email change (a unique column) keep `FOR UPDATE`. A customer's server is never called under a row lock. Delivery stays at-least-once.
+
+**Failed / Caught in review:** the first delivery mark was cleared even when the broker refused the message; the first per-account sign-in count could expire apart from the total it was part of. Both redone.
+
+**Facts learned:** a role created after migration 186 had no policy on `shared_scrapes`; the provisioning scripts now set it. Role tests skip on a cluster that already has the runtime roles, so run them on a fresh one.
+
+---
+
 ## 2026-12-23 — Public API and customer webhooks, shipped switched off
 
 **Built / Shipped:** `/api/v1` (scoped keys, counties, leads, scrapers, runs, usage) and customer webhooks (signed, retried, with delivery history, test sends and one manual retry), plus the dashboard routes to manage keys and endpoints. Migrations 192–201. `PUBLIC_API_ENABLED` is off: `/api/v1` answers 404, no key or endpoint can be created and nothing is sent. The settings page and developer docs are not built yet.

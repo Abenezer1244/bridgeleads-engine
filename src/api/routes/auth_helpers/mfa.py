@@ -8,7 +8,7 @@ from fastapi import HTTPException, Request, status
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.auth import PASSWORD_BUSY, password_work_slot, verify_password_async
+from src.api.auth import PASSWORD_BUSY, password_work_slot
 from src.api.middleware import MfaFailureGuard, audit_log, rate_limit
 from src.api.middleware.auth_hardening import revoke_in_transaction, under_user_lock
 from src.api.schemas import (
@@ -19,13 +19,15 @@ from src.api.schemas import (
 )
 from src.db import User
 
+from .password import check_current_password
+
 
 async def _lock_user(db: AsyncSession, user_id: str, authed: int) -> User:
     """Lock the account row for an MFA change, as committed (populate_existing: the
     request's User may already sit in the identity map), and refuse if a sign-out
     everywhere has bumped the generation since this session was authenticated."""
     user = (await db.execute(
-        select(User).where(User.id == user_id).with_for_update()
+        select(User).where(User.id == user_id).with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )).scalar_one()
     if user.credential_generation != authed:
@@ -143,16 +145,20 @@ async def mfa_disable_for_user(
     from src.utils.crypto import decrypt_field
     from src.utils.mfa import verify_backup_code_hash, verify_totp_counter
 
+    await db.commit()  # only read so far: no connection is held while the verify waits
     # The slot first: a busy refusal takes no account lock and spends no guess.
     async with password_work_slot("login", detail=PASSWORD_BUSY):
         # Per-user throttle (not just per-IP): caps 2nd-factor guessing across IPs
         # even after the password check passes.
         await rate_limit(request, zone="auth", identifier=f"mfa-user:{current_user.id}")
-        user = await _lock_user(db, current_user.id, authed)
-        if not user.mfa_enabled:
+        if not current_user.mfa_enabled:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not enabled.")
-        if not await verify_password_async(body.password, user.password_hash):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password is incorrect.")
+        await check_current_password(request, current_user, body.password)
+
+    # A password change since then bumped the generation, which this refuses.
+    user = await _lock_user(db, current_user.id, authed)
+    if not user.mfa_enabled:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not enabled.")
 
     # The same per-account second-factor lockout as the MFA login (A-3), or this
     # endpoint would be a second place to guess TOTP codes against the account.

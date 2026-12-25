@@ -66,9 +66,17 @@ TIER_GATES = [
      and op(s, "health-probe")["p99_ms"] < 250),
     ("every planned signup and login was sent (and at least one of each)", lambda d, s, n, st: auth_sent(d, s)),
     ("signups 201 or 503 auth-busy only", lambda d, s, n, st: only(s, "signup", {"201", "503:auth-busy"})),
+    ("every signup that got a 201 is an account of its own", lambda d, s, n, st: distinct_accounts(d)),
     ("logins 200 or 503 auth-busy only", lambda d, s, n, st: only(s, "login", {"200", "503:auth-busy"})),
     ("auth-busy <= 5% of signup+login attempts", lambda d, s, n, st: busy_share(s) <= 0.05),
 ]
+
+
+def distinct_accounts(data: dict) -> bool:
+    """As many different account ids as 201s in the whole run, none of them a seeded one."""
+    created = data["created_user_ids"]
+    acked = sum(1 for r in data["rows"] if r["op"] == "signup" and str(r["status"]) == "201")
+    return len(set(created) - set(data["seeded_user_ids"])) == len(created) == acked
 
 
 def auth_sent(data: dict, s: dict) -> bool:

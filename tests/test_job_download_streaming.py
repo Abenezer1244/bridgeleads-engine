@@ -21,6 +21,7 @@ from httpx import AsyncClient
 from main import app
 from sqlalchemy import create_engine, text
 from sqlalchemy.pool import NullPool
+from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
 
 from src.api import download_spool
@@ -279,3 +280,37 @@ async def test_a_file_past_the_memory_limit_is_still_complete(client, db, monkey
     spilled = await client.get(f"/jobs/{job_id}/download", headers=auth)
     assert spilled.status_code == 200
     assert spilled.content == whole.content
+
+
+async def _read(response, send) -> None:
+    async def receive():
+        await asyncio.sleep(3600)
+
+    await response({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}, receive, send)
+
+
+@pytest.mark.parametrize("client_kind", ["stalled", "trickling", "steady"])
+async def test_a_download_is_cut_only_when_its_reader_stops_or_never_ends(monkeypatch, client_kind):
+    """Stalled: no piece taken in time. Trickling: always one more piece, past the limit for
+    the whole file. Either way the disk share comes back and the file is not marked read."""
+    monkeypatch.setattr(download_spool, "_SEND_BYTES", 10)
+    monkeypatch.setattr(download_spool, "_SEND_STEP_SECONDS", 0.3)
+    monkeypatch.setattr(download_spool, "_SEND_MAX_SECONDS", 1.0 if client_kind == "trickling" else 60)
+    spool = download_spool.DownloadSpool()
+    spool.write(b"x" * 100)
+    spool.file.seek(0)
+    got, marked = [], []
+
+    async def send(message):
+        if message.get("body"):
+            await asyncio.sleep({"stalled": 30, "trickling": 0.2, "steady": 0.05}[client_kind])
+            got.append(message["body"])
+
+    async def mark() -> None:
+        marked.append(1)
+
+    await asyncio.wait_for(_read(download_spool.spooled_csv(
+        spool, "leads.csv", BackgroundTask(mark)), send), 10)
+    assert download_spool.DownloadSpool.total == 0
+    whole = b"".join(got) == b"x" * 100
+    assert (whole, marked) == ((True, [1]) if client_kind == "steady" else (False, []))

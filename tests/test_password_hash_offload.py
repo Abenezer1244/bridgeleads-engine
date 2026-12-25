@@ -9,14 +9,16 @@ real blocking job, so a request's verify is genuinely queued while the test
 acts; no part of the auth path is replaced.
 """
 import asyncio
+import sys
 import threading
 import time
 import uuid
 
 import pytest
+import pytest_asyncio
 from httpx import AsyncClient
-from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.api import auth as auth_module
 from src.api.auth import (
@@ -25,8 +27,11 @@ from src.api.auth import (
     verify_password,
     verify_password_async,
 )
+from src.api.middleware import security
 from src.config import settings
 from src.db import User
+from src.db import session as db_session
+from src.db.models import AuditEvent, PasswordHistory
 
 # A loop that is free ticks every ~5 ms; one bcrypt hash on the loop is ~200 ms.
 _STALL_MS = 100
@@ -375,3 +380,91 @@ async def test_a_queued_password_change_holds_its_slot_and_no_signup_slot(
     assert auth_module._hash_in_flight == {"signup": 0, "login": 0}
     renewed = await client.post("/auth/login", json={"email": email, "password": _NEW_PASSWORD})
     assert renewed.status_code == 200, renewed.text
+
+
+# ─── No database connection is held while a password is checked ───────────────
+
+async def audit_writes_done() -> None:
+    await asyncio.gather(*list(security._audit_tasks))
+
+
+@pytest_asyncio.fixture
+async def request_pool(monkeypatch):
+    """The API's own database pool, so a test can count the connections checked out."""
+    engine = create_async_engine(settings.DATABASE_URL, **db_session.api_pool_args(5, 1.0))
+    monkeypatch.setattr(db_session, "AsyncSessionLocal",
+                        async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False))
+    yield engine.pool
+    await engine.dispose()
+
+
+@pytest.mark.parametrize("path", [
+    "/auth/change-password", "/auth/reset-password", "/auth/mfa/disable", "/auth/email/change"])
+async def test_a_password_check_holds_no_database_connection(
+        client: AsyncClient, db: AsyncSession, request_pool, monkeypatch, path):
+    email, auth, user_id = await _signed_in(client, db)
+    if path == "/auth/mfa/disable":
+        await db.execute(update(User).where(User.id == user_id).values(mfa_enabled=True))
+    else:  # a history row, so the reuse check hashes more than once
+        db.add(PasswordHistory(user_id=user_id, password_hash=hash_password("An-0ld-Password!")))
+    await db.commit()
+    await audit_writes_done()
+    held: list[int] = []
+    real = auth_module._run_hash
+
+    async def counted(*args):
+        held.append(request_pool.checkedout())
+        return await real(*args)
+
+    monkeypatch.setattr(auth_module, "_run_hash", counted)
+    r = await client.post(path, json=_password_request(path, user_id), headers=auth)
+    assert r.status_code == {"/auth/change-password": 204, "/auth/reset-password": 200,
+                             "/auth/mfa/disable": 400, "/auth/email/change": 202}[path], r.text
+    assert held and set(held) == {0}
+
+
+async def test_a_refresh_that_lost_the_race_waits_without_a_connection(
+        client: AsyncClient, db: AsyncSession, request_pool, monkeypatch):
+    from src.api.routes.auth_helpers import login
+
+    email = await _register(client)
+    body = {"refresh_token": (await _login(client, email)).json()["refresh_token"]}
+    first = await client.post("/auth/refresh", json=body)
+    assert first.status_code == 200
+    await audit_writes_done()
+    held: list[int] = []
+    real = login._await_rotation_result
+
+    async def counted(jti):
+        held.append(request_pool.checkedout())
+        return await real(jti)
+
+    monkeypatch.setattr(login, "_await_rotation_result", counted)
+    again = await client.post("/auth/refresh", json=body)
+    assert again.json() == first.json()
+    assert held == [0]
+
+
+async def test_wrong_guesses_at_change_password_share_the_accounts_limit(
+        client: AsyncClient, db: AsyncSession, monkeypatch):
+    """Per account, not per address, and each one is on record."""
+    email, auth, user_id = await _signed_in(client, db)
+    path = "/auth/change-password"
+    guess = {**_password_request(path, user_id), "current_password": "not-it"}
+    addresses = iter(range(1, 100))  # a new address every time: only the account can stop it
+    monkeypatch.setattr(sys.modules["src.api.middleware.rate_limit"], "client_ip",
+                        lambda _request: f"10.0.0.{next(addresses)}")
+    answers = [(await client.post(path, json=guess, headers=auth)).status_code for _ in range(9)]
+    assert answers == [400] * 9
+    # The same account's guesses through any other password check count too.
+    await db.execute(update(User).where(User.id == user_id).values(mfa_enabled=True))
+    await db.commit()
+    other = _password_request("/auth/email/change", user_id) | {"current_password": "not-it"}
+    assert (await client.post("/auth/email/change", json=other, headers=auth)).status_code == 400
+    assert (await client.post("/auth/email/change", json=other, headers=auth)).status_code == 429
+    mfa = _password_request("/auth/mfa/disable", user_id) | {"password": "not-it"}
+    assert (await client.post("/auth/mfa/disable", json=mfa, headers=auth)).status_code == 429
+    await audit_writes_done()
+    recorded = (await db.execute(select(func.count()).select_from(AuditEvent).where(
+        AuditEvent.user_id == user_id, AuditEvent.event == "reauth_failed"))).scalar_one()
+    assert recorded == 10

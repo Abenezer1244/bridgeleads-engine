@@ -552,10 +552,12 @@ def test_run_scrape_job_passes_the_whole_token_everywhere():
     assert "if _outcome.kind is not FinalizeKind.DONE:" in body
     # Everything after DONE (email, webhook, dialer) is below that return.
     tail = body[body.index("if _outcome.kind is not FinalizeKind.DONE:"):]
-    for effect in ("deliver_job_email", "emit_job_completed(", "r.publish("):
+    for effect in ("_queue_deliveries(", "emit_job_completed(", "_announce_done("):
         assert effect in tail
     # The completed notification goes out once, through the helper (UX 2d), never inline.
     assert tail.count("emit_job_completed(") == 1
+    # Nothing below may raise on a log line: the email and webhook are still to come.
+    assert "_publish_log(" not in tail and "r.publish(" not in tail
     assert '"job_completed"' not in body and "'job_completed'" not in body
 
 
@@ -917,3 +919,55 @@ def test_every_early_return_in_run_scrape_job_tells_terminal_from_lost():
         at = body.index(f"_set_status(db, job, {status}")
         tail = body[at:body.index("return", at)]
         assert "_after_missed_write()" in tail, status
+
+
+def test_billing_is_dated_after_the_wait_for_the_users_row(run, redis_client):
+    """S4-06 for settlement: a wait across the window's end must not bill the old window."""
+    import time
+
+    done: list = []
+    with SyncSessionLocal() as holder, SyncSessionLocal() as probe:
+        me = holder.execute(text("SELECT pg_backend_pid()")).scalar()
+        holder.execute(text("SELECT 1 FROM users WHERE id = CAST(:u AS uuid) FOR UPDATE"),
+                       {"u": run["user_id"]})
+        thread = threading.Thread(
+            target=lambda: done.append(_finalize(run, run["a"], redis_client)))
+        thread.start()
+        deadline = time.monotonic() + 10
+        blocked = False
+        while time.monotonic() < deadline and not blocked:
+            blocked = bool(probe.execute(text(
+                "SELECT count(*) FROM pg_stat_activity WHERE :me = ANY(pg_blocking_pids(pid))"),
+                {"me": me}).scalar())
+            probe.rollback()  # pg_stat_activity is a snapshot per transaction
+            time.sleep(0.05)
+        assert blocked, "finalization never waited for the users row"
+        released_at = probe.execute(text("SELECT clock_timestamp()")).scalar()
+        holder.commit()
+        thread.join(timeout=30)
+    assert done[0].kind is FinalizeKind.DONE
+    with SyncSessionLocal() as db:
+        assert db.get(Job, run["job_id"]).billing_applied_at > released_at
+
+
+def test_a_finished_run_is_announced_even_when_redis_is_gone(run, monkeypatch):
+    """The email and webhook are queued after this: it must not raise, and what it can
+    still save (the job log) is saved."""
+    import redis
+
+    from src.workers.tasks import _announce_done, _log_after_done
+
+    class _Gone:
+        def publish(self, *args):
+            raise redis.exceptions.ConnectionError("gone")
+
+    with SyncSessionLocal() as db:
+        user = db.get(User, run["user_id"])
+        user.records_used, user.records_limit = 12, 10
+        db.commit()
+        _announce_done(db, _Gone(), run["job_id"], user, 2, None)
+        _log_after_done(db, _Gone(), run["job_id"], "info", "still going")
+        messages = list(db.execute(text("SELECT message FROM job_logs WHERE job_id = :j"),
+                                   {"j": run["job_id"]}).scalars())
+    assert any("exceeded by 2 records" in m for m in messages)
+    assert "still going" in messages and len(messages) == 3

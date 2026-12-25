@@ -8,11 +8,16 @@ is a durable 'pending' row keyed to the config. Mirrors test_batch_2b_scheduled.
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
+from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from src.api import quota
 from src.api.auth import hash_password
 from src.db.models import Job, ScraperConfig, User
 from src.db.session import SyncSessionLocal
+from src.workers.scheduler_helpers import dispatch
 from src.workers.scheduler_helpers.dispatch import _dispatch_due_jobs
 
 # Fixed tick: 2026-06-12 06:00 UTC — a Friday (weekday 4).
@@ -213,3 +218,66 @@ def test_null_occurrence_never_conflicts():
             )
         db.commit()
         assert len(_jobs(db, config.id)) == 3
+
+
+# ── The schedule is judged again, held, right before the run is created ───────
+
+def _edited_during_dispatch(monkeypatch, config_id: str, **values):
+    """Commit an edit after dispatch read the schedules, before it creates the run."""
+    real = dispatch._scheduled_dispatch_blockers
+
+    def edit_then_check(db, due, now):
+        with SyncSessionLocal() as other:
+            other.execute(update(ScraperConfig).where(ScraperConfig.id == config_id).values(**values))
+            other.commit()
+        return real(db, due, now)
+
+    monkeypatch.setattr(dispatch, "_scheduled_dispatch_blockers", edit_then_check)
+
+
+@pytest.mark.parametrize(("change", "runs"), [
+    ({"schedule": {"frequency": "manual"}}, 0),
+    ({"schedule": {"frequency": "daily", "run_at_hour": 9, "run_at_minute": 0}}, 0),
+    ({"active": False}, 0),
+    ({"name": "Renamed"}, 1),
+])
+def test_an_edit_saved_while_dispatch_runs_is_respected(monkeypatch, change, runs):
+    with SyncSessionLocal() as db:
+        config = _config(db, _user(db).id, {"frequency": "daily", "run_at_hour": 6, "run_at_minute": 0})
+        config_id = config.id
+        db.commit()
+        _edited_during_dispatch(monkeypatch, config_id, **change)
+        assert len(_dispatch_due_jobs(db, TICK)) == runs
+        assert len(_jobs(db, config_id)) == runs
+
+
+def _can_edit(config_id: str) -> bool:
+    with SyncSessionLocal() as other:
+        try:
+            other.execute(select(ScraperConfig.id).where(ScraperConfig.id == config_id)
+                          .with_for_update(nowait=True))
+            return True
+        except OperationalError:
+            return False
+
+
+def test_an_edit_waits_for_the_run_being_created_and_no_longer(monkeypatch):
+    during: list[bool] = []
+    with SyncSessionLocal() as db:
+        # Over its limit, so the chunk creates nothing and still has to let go.
+        user = _user(db, records_used=50, records_limit=50)
+        user_id = user.id
+        config_id = _config(db, user_id, {"frequency": "daily", "run_at_hour": 6,
+                                          "run_at_minute": 0}).id
+        db.commit()
+        real = quota.quota_block_reason
+
+        def seen(user):
+            if user.id == user_id:
+                during.append(_can_edit(config_id))
+            return real(user)
+
+        monkeypatch.setattr(quota, "quota_block_reason", seen)
+        assert _dispatch_due_jobs(db, TICK) == []
+        assert during == [False]
+        assert _can_edit(config_id)

@@ -8,10 +8,13 @@ import contextlib
 import logging
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 
 from fastapi import HTTPException, status
 from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
+from starlette.concurrency import iterate_in_threadpool
 
 _logger = logging.getLogger("api.download_spool")
 
@@ -19,6 +22,9 @@ _logger = logging.getLogger("api.download_spool")
 # disk past it.
 _SPOOL_BYTES = 2 * 1024 * 1024
 _SEND_BYTES = 64 * 1024
+# A client gets this long to take each piece, and this long for the whole file.
+_SEND_STEP_SECONDS = 60
+_SEND_MAX_SECONDS = 30 * 60
 # All files waiting in this process together: slow clients may fill this, never the disk.
 _SPOOL_TOTAL_BYTES = 512 * 1024 * 1024
 
@@ -90,3 +96,33 @@ class ClosingStreamingResponse(StreamingResponse):
             _logger.info("response cut: the client stopped reading")
         finally:
             await self._on_close()
+
+
+def spooled_csv(
+    spool: DownloadSpool, filename: str, background: BackgroundTask | None
+) -> ClosingStreamingResponse:
+    """The built file as a download. A client that stops reading is cut off, so what it
+    left behind does not use up everyone's _SPOOL_TOTAL_BYTES; ``background`` runs only
+    after the whole file went out."""
+    ends = time.monotonic() + _SEND_MAX_SECONDS
+
+    async def body():
+        async for chunk in iterate_in_threadpool(spool.chunks()):
+            response.extend(min(_SEND_STEP_SECONDS, ends - time.monotonic()))
+            yield chunk
+
+    async def close() -> None:
+        spool.close()
+
+    response = ClosingStreamingResponse(
+        body(), on_close=close, seconds=_SEND_STEP_SECONDS, media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            # The file is built LIVE (skip-trace phones, the scraper's CSV layout): a cached
+            # copy served a stale one for an hour (local browser check, 2026-09-15), and
+            # owner PII should not sit in a shared browser cache anyway.
+            "Cache-Control": "no-store",
+        },
+        background=background,
+    )
+    return response

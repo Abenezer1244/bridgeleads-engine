@@ -81,6 +81,29 @@ def _coerce_schedule_int(value: object, lo: int, hi: int, fallback: int) -> int:
         return fallback
 
 
+def _edited_since(config, at: datetime, now: datetime) -> bool:
+    """A missed time from before the config's last change was not its schedule yet."""
+    return _is_late(at, now) and max(config.created_at, config.updated_at) > at
+
+
+def _still_due(db, due: dict[str, datetime], now: datetime) -> list:
+    """The configs whose schedule, as committed now, still asks for that time. Held FOR
+    SHARE until the chunk commits: an edit takes FOR UPDATE, so it is either seen here
+    or waits and then finds the job (it answers 409)."""
+    from sqlalchemy import select
+
+    from src.db.models import ScraperConfig
+
+    configs = db.execute(
+        select(ScraperConfig).where(ScraperConfig.id.in_(due))
+        .order_by(ScraperConfig.id).with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    ).scalars()
+    return [c for c in configs
+            if c.active and _due_occurrence(c.schedule or {}, now) == due[c.id]
+            and not _edited_since(c, due[c.id], now)]
+
+
 def _dispatch_due_jobs(db, now: datetime, unavailable: list[dict] | None = None) -> list[str]:
     """Create a 'pending' Job for each active config whose schedule is due.
 
@@ -123,7 +146,7 @@ def _dispatch_due_jobs(db, now: datetime, unavailable: list[dict] | None = None)
         active_by_user.setdefault(c.user_id, []).append(ConfigRow(
             c.id, c.state, c.county, c.record_type, c.created_at, c.active, c.paused_reason))
         at = _due_occurrence(c.schedule or {}, now)
-        if at is None or (_is_late(at, now) and max(c.created_at, c.updated_at) > at):
+        if at is None or _edited_since(c, at, now):
             continue
         due[c.id] = at
         by_id[c.id] = c
@@ -135,7 +158,8 @@ def _dispatch_due_jobs(db, now: datetime, unavailable: list[dict] | None = None)
             # Cheap pre-check; the unique (scraper_config_id, scheduled_for) and the
             # one-active-run index are what two concurrent ticks cannot get past.
             blocked = _scheduled_dispatch_blockers(db, chunk, now)
-            ready = [by_id[cid] for cid in chunk if cid not in blocked]
+            ready = _still_due(db, {cid: at for cid, at in chunk.items() if cid not in blocked},
+                               now)
             users = {u.id: u for u in db.execute(
                 select(User).where(User.id.in_({c.user_id for c in ready}))
             ).scalars()}
@@ -183,6 +207,7 @@ def _dispatch_due_jobs(db, now: datetime, unavailable: list[dict] | None = None)
                     "scheduled_for": at,
                 })
             if not rows:
+                db.commit()  # lets go of the chunk's schedules
                 continue
             # DO NOTHING has no target: an occurrence another tick already dispatched, or a
             # run of this config that started meanwhile, is skipped either way.

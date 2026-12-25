@@ -187,6 +187,7 @@ _GRANTS = [
     # just inserted in the same transaction (skip_trace_claim.py). The only
     # pending-row DELETE in src, pinned by tests/test_worker_delete_grants.py.
     "GRANT DELETE ON pending_skip_trace_rows TO bridgeleads_system",
+    "GRANT DELETE ON shared_scrapes TO bridgeleads_system",  # 186: expired copies
     "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO bridgeleads_system",
 ]
 
@@ -259,6 +260,7 @@ _VERIFY_APP_ACTION_COLUMNS = """
 #   pending_skip_trace_rows  the claim's lost-race withdrawal (skip_trace_claim.py), O-D
 #   webhook_events           daily 30-day history purge (P4b); deliveries cascade
 #   webhook_requests         the same purge, 30-day Idempotency-Key records (P4c)
+#   shared_scrapes           expired or outdated county scrapes (shared_scrape.py)
 _SYSTEM_DELETE_TABLES = (
     "delivered_records",
     "county_records",
@@ -271,6 +273,7 @@ _SYSTEM_DELETE_TABLES = (
     "pending_skip_trace_rows",
     "webhook_events",
     "webhook_requests",
+    "shared_scrapes",
 )
 
 _VERIFY_SYSTEM_GRANTS = """

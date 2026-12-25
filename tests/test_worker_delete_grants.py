@@ -339,3 +339,29 @@ def test_the_claim_withdrawal_is_the_only_pending_row_delete():
     new delete site, including a second one inside the claim itself, must be
     reviewed, not ride in on this grant."""
     assert _pending_row_deletes() == [_APPROVED_DELETE]
+
+
+def test_shared_scrapes_work_for_a_role_made_after_the_migration():
+    """186 sets the role up only if it exists by then. Made later, the scripts must do it."""
+    from sqlalchemy import text
+
+    from src.db.session import sync_engine
+
+    policies = (_ROOT / "scripts" / "apply_rls_cutover_policies.sql").read_text(encoding="utf-8")
+    grant = re.search(r"GRANT DELETE ON shared_scrapes TO bridgeleads_system;", _SQL.read_text(encoding="utf-8"))
+    with sync_engine.connect() as conn, conn.begin() as trans:
+        if not conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": _ROLE}).scalar():
+            conn.execute(text(f"CREATE ROLE {_ROLE} NOLOGIN NOBYPASSRLS"))
+        conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {_ROLE}"))
+        conn.execute(text(f"DROP POLICY IF EXISTS shared_scrapes_system ON shared_scrapes; "
+                          f"REVOKE ALL ON shared_scrapes FROM {_ROLE}; "
+                          f"GRANT SELECT, INSERT, UPDATE ON shared_scrapes TO {_ROLE}"))
+        conn.execute(text(grant.group(0)))
+        conn.execute(text(policies[policies.index("-- ── shared_scrapes (186)"):
+                                   policies.index("-- end shared_scrapes")]))
+        conn.execute(text(f"SET LOCAL ROLE {_ROLE}"))
+        conn.execute(text("INSERT INTO shared_scrapes (key, payload, generation, expires_at) "
+                          "VALUES ('k', 'x', 1, now() - interval '1 day')"))
+        assert conn.execute(text("SELECT count(*) FROM shared_scrapes WHERE key = 'k'")).scalar() == 1
+        assert conn.execute(text("DELETE FROM shared_scrapes WHERE expires_at <= now()")).rowcount >= 1
+        trans.rollback()

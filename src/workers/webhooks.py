@@ -40,6 +40,7 @@ from sqlalchemy import (
     Text,
     and_,
     bindparam,
+    delete,
     exists,
     func,
     not_,
@@ -167,8 +168,8 @@ _WAITING_OWNERS = text("""
 def _fan_out(db) -> int:
     """Deliveries for the events not yet fanned out, one short transaction per turn.
 
-    Every event is stamped, wanted or not: a later upgrade or subscription never sends
-    what happened before it."""
+    Every event is stamped, wanted or not, and names who it is for (204): a later upgrade,
+    subscription or switching on never sends what happened before it."""
     owners = db.execute(_WAITING_OWNERS, {"owners": OWNER_BATCH}).scalars().all()
     db.rollback()
     return _take_turns(db, owners, _fan_out_owner, share=EVENT_SHARE, budget=TICK_EVENTS, seconds=FAN_OUT_S)
@@ -186,18 +187,19 @@ def _fan_out_owner(db, owner_id: str, limit: int) -> int:
         .order_by(WebhookEvent.created_at).limit(limit)
     ).scalars().all()
     endpoints = db.execute(
-        select(WebhookEndpoint.id, WebhookEndpoint.event_types, WebhookEndpoint.created_at)
+        select(WebhookEndpoint.id, WebhookEndpoint.event_types, WebhookEndpoint.activation)
         .where(WebhookEndpoint.user_id == owner_id, WebhookEndpoint.enabled)
         .order_by(WebhookEndpoint.id).with_for_update(read=True)
     ).all() if _owner_ok(user) else []
     events = db.execute(
-        select(WebhookEvent.id, WebhookEvent.type, WebhookEvent.created_at)
+        select(WebhookEvent.id, WebhookEvent.type, WebhookEvent.recipients, WebhookEvent.created_at)
         .where(WebhookEvent.id.in_(waiting), WebhookEvent.fanned_out_at.is_(None))
         .with_for_update(skip_locked=True)
     ).all()
+    oldest = db.execute(select(func.now())).scalar_one() - RETENTION  # older: stamped, never sent
     rows = [{"id": str(uuid.uuid4()), "user_id": owner_id, "event_id": ev.id, "endpoint_id": ep.id}
             for ev in events for ep in endpoints
-            if ev.type in ep.event_types and ep.created_at <= ev.created_at]
+            if ep.activation in ev.recipients and ev.type in ep.event_types and ev.created_at > oldest]
     if rows:
         db.execute(pg_insert(WebhookDelivery).values(rows).on_conflict_do_nothing())
     if events:
@@ -546,11 +548,11 @@ def send_webhook(delivery_id: str, token: str) -> None:
 # ── retention and monitoring ─────────────────────────────────────────────────
 
 def _expired(owner_id: str | None = None):
-    """Events past retention with nothing left to deliver."""
+    """Events past retention with nothing left to deliver. Never fanned out counts as that:
+    the public API was off all along, and nobody wants month-old news when it returns."""
     active = exists().where(WebhookDelivery.event_id == WebhookEvent.id,
                             WebhookDelivery.status.in_(("pending", "sending")))
-    return [WebhookEvent.created_at < func.now() - RETENTION, WebhookEvent.fanned_out_at.is_not(None),
-            ~active, *([WebhookEvent.user_id == owner_id] if owner_id else [])]
+    return [WebhookEvent.created_at < func.now() - RETENTION, ~active, *([WebhookEvent.user_id == owner_id] if owner_id else [])]
 
 
 def _purge_owner(db, owner_id: str, batch: int) -> int:
@@ -562,7 +564,9 @@ def _purge_owner(db, owner_id: str, batch: int) -> int:
                      .order_by(WebhookEvent.created_at).limit(batch).with_for_update(skip_locked=True)
                      ).scalars().all()
     if ids:
-        db.execute(WebhookEvent.__table__.delete().where(WebhookEvent.id.in_(ids)))
+        # Asked again now that the rows are held: one fanned out meanwhile owes deliveries.
+        db.execute(delete(WebhookEvent).where(WebhookEvent.id.in_(ids), *_expired(owner_id))
+                   .execution_options(synchronize_session=False))
     return len(ids)
 
 

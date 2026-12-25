@@ -49,7 +49,7 @@ import psycopg2
 FAULTS = ("fault-redis", "fault-postgres", "fault-exhaust", "fault-lock")
 RECOVERY_LIMIT_S = 60.0
 COLLATERAL_LIMIT = 0.10
-MIN_OUTAGE_READS = 10  # the fewest reads a fault-redis or fault-lock run is judged on
+MIN_OUTAGE_READS = 10  # the fewest reads sent during the fault that a run is judged on
 LOCK_SLACK_S = 5.0  # fault-lock: past the lock_timeout, for the wait for a pooled connection (4.1 s seen)
 REVOCATION_REFUSED = "503:Authentication service temporarily unavailable"  # auth_hardening.py
 LATE_S = 15.0  # the end of the run every operation must be clean in
@@ -478,7 +478,11 @@ def verdict(name: str, rows: list[dict], fault: Fault, end: float, recon: dict) 
                 "refused_but_created"):
         if recon[key]:
             problems.append(f"{key}={recon[key]}")
-    result = "INVALID" if base_bad else "FAIL" if problems else "PASS"
+    # a fault nobody read through shows nothing about the application, whatever came after
+    sent_in_fault = sum(1 for r in reads if fault.down <= r["t"] < fe)
+    if sent_in_fault < MIN_OUTAGE_READS:
+        problems.append(f"only {sent_in_fault} reads were sent while the fault was in effect")
+    result = "INVALID" if base_bad or sent_in_fault < MIN_OUTAGE_READS else "FAIL" if problems else "PASS"
     return {"verdict": result, "problems": problems, "baseline_not_2xx": len(base_bad),
             "fault_window": [round(fs, 3), round(fe, 3)], "fault_down_at": round(fault.down, 3),
             "fault_info": fault.info, "no_ref_by_status": no_ref_by,

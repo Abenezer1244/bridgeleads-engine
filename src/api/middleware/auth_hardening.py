@@ -420,6 +420,30 @@ return count
 """
 
 
+# The IP path: the same, and one hash per IP says which account each failure was for. Both
+# keys are written and expire together, so what an account's sign-in may forgive never
+# outlives, or falls short of, what is in the count.
+_RECORD_IP_FAILURE_LUA = """
+redis.call('HINCRBY', KEYS[3], table.remove(ARGV), 1)
+redis.call('EXPIRE', KEYS[3], tonumber(ARGV[1]))
+""" + _RECORD_FAILURE_LUA
+
+# KEYS: IP counter, IP lock, that hash. ARGV: the first threshold, the account.
+_FORGIVE_IP_LUA = """
+local mine = tonumber(redis.call('HGET', KEYS[3], ARGV[2]) or '0')
+redis.call('HDEL', KEYS[3], ARGV[2])
+local left = tonumber(redis.call('GET', KEYS[1]) or '0') - mine
+if left <= 0 then
+    redis.call('DEL', KEYS[1])
+elseif mine > 0 then
+    redis.call('DECRBY', KEYS[1], mine)
+end
+if left < tonumber(ARGV[1]) then
+    redis.call('DEL', KEYS[2])
+end
+"""
+
+
 class BruteForceProtection:
     """Per-IP and per-email progressive lockout.
 
@@ -635,13 +659,15 @@ class BruteForceProtection:
         try:
             # IP: full escalation, 24h counter memory, uncapped lock (cap arg 0).
             await r.eval(
-                _RECORD_FAILURE_LUA,
-                2,
+                _RECORD_IP_FAILURE_LUA,
+                3,
                 f"{BruteForceProtection._KEY_PREFIX}ip:{ip}",
                 f"{BruteForceProtection._LOCK_PREFIX}ip:{ip}",
+                f"{BruteForceProtection._KEY_PREFIX}by:{ip}",
                 BruteForceProtection._IP_COUNTER_TTL,
                 0,
                 *thresholds,
+                ekey,
             )
             # Email: capped lock + short counter memory (anti-DoS).
             email_failures = int(
@@ -706,11 +732,15 @@ class BruteForceProtection:
 
     @staticmethod
     async def clear(ip: str, email: str) -> None:
-        """Clear BOTH failure counters AND both lock keys on successful login.
+        """Forgive this account's failures on successful login, and only this account's.
+
+        The IP keeps what it failed on OTHER accounts: signing in to one's own must not
+        wipe the count of guesses at everyone else's.
 
         Must delete the lock keys too (Codex): otherwise a user who failed,
         got locked, then succeeded on the next allowed attempt would stay
         locked for the remainder of the armed lock TTL despite a valid login.
+        The IP's lock goes once what is left no longer earns one.
 
         Best-effort — if Redis is unavailable the stale keys just decay via
         their own TTLs. Failing the login because the keys could not be cleared
@@ -720,10 +750,17 @@ class BruteForceProtection:
         ekey = blind_index(email)  # H3: must match check()/record_failure()
         try:
             await r.delete(
-                f"{BruteForceProtection._KEY_PREFIX}ip:{ip}",
                 f"{BruteForceProtection._KEY_PREFIX}email:{ekey}",
-                f"{BruteForceProtection._LOCK_PREFIX}ip:{ip}",
                 f"{BruteForceProtection._LOCK_PREFIX}email:{ekey}",
+            )
+            await r.eval(
+                _FORGIVE_IP_LUA,
+                3,
+                f"{BruteForceProtection._KEY_PREFIX}ip:{ip}",
+                f"{BruteForceProtection._LOCK_PREFIX}ip:{ip}",
+                f"{BruteForceProtection._KEY_PREFIX}by:{ip}",
+                _LOCKOUT_THRESHOLDS[0][0],
+                ekey,
             )
         except redis_exceptions.RedisError as exc:
             _logger.warning(

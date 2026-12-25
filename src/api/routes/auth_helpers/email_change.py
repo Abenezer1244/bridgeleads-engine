@@ -126,21 +126,23 @@ async def request_email_change(
             await db.execute(select(User.id).where(User.email_hmac == new_hmac))
         ).scalar_one_or_none() is not None
 
-        # Only a request that will actually send a link replaces the previous one: a
-        # throttled or taken-address request must not strand a link already sent.
+        # A throttled request must not strand a link already sent. Otherwise a taken
+        # address does everything a free one does except mail a link to it: what the
+        # account's owner can see must not tell them whether it has an account.
         expires_at = datetime.now(UTC) + _LINK_TTL
         pending_id = None
-        if fresh and not taken:
+        if fresh:
             await bind_tenant(db, user_id)
             await db.execute(
                 update(PendingEmailChange)
                 .where(PendingEmailChange.user_id == user_id, PendingEmailChange.status == "pending")
                 .values(status="superseded")
             )
-            pending_id = str(uuid.uuid4())
-            db.add(PendingEmailChange(
-                id=pending_id, user_id=user_id, new_email=new_email, expires_at=expires_at
-            ))
+            if not taken:
+                pending_id = str(uuid.uuid4())
+                db.add(PendingEmailChange(
+                    id=pending_id, user_id=user_id, new_email=new_email, expires_at=expires_at
+                ))
         try:
             # Always commit: it also keeps a consumed second-factor code consumed.
             await db.commit()
@@ -160,16 +162,15 @@ async def request_email_change(
             await release_once(gate)
         raise
 
+    if fresh:
+        from src.workers.account_emails import send_email_change_requested_notice
+        background_tasks.add_task(send_email_change_requested_notice, current_email)
     if pending_id is not None:
-        from src.workers.account_emails import (
-            send_email_change_requested_notice,
-            send_email_change_verification,
-        )
+        from src.workers.account_emails import send_email_change_verification
         token = _mint_token(pending_id, user_id, expires_at, authed)
         # Fragment, not query: never reaches a server log or a Referer header.
         link = f"{settings.FRONTEND_URL}/confirm-email#token={token}"
         background_tasks.add_task(send_email_change_verification, new_email, link)
-        background_tasks.add_task(send_email_change_requested_notice, current_email)
     audit_log(request, "email_change_requested", user_id)
 
 

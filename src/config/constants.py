@@ -37,6 +37,9 @@ class JobStatus(str, Enum):
 # The owner can still act on the leads from the dashboard.
 API_TRIGGER = "api"
 
+# What a finished run sends out on its own (jobs.delivery_channels).
+DELIVERY_CHANNELS = ("email", "webhook")
+
 # What a webhook endpoint can subscribe to. Recorded by publish_webhook_event()
 # (migration 197); migration 196's CHECKs hold the same list plus "webhook.test".
 WEBHOOK_EVENT_TYPES = (

@@ -20,15 +20,11 @@ Real Postgres, real settings, no mocks — per the project testing rules.
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import text
 
 from src.api.auth import hash_password
-from src.api.quota_window import (
-    add_months,
-    reservation_is_current_sql,
-    window_cte_sql,
-    window_set_sql,
-)
+from src.api.quota_window import add_months
 from src.db.models import Job, ScraperConfig, User
 from src.db.session import SyncSessionLocal
 
@@ -98,38 +94,8 @@ def _mk_job(db, user_id: str, config_id: str) -> Job:
 # copy: a test that carries its own transcription of the rule proves only that
 # the transcription is self-consistent — which is exactly how seven copies of the
 # old period rule came to disagree, two of them wrongly, without a single failing
-# test (and how audit S4-06's early clock read went untestable). The settle
-# statement below is still assembled from the SAME shared builders production
-# uses (src/api/quota_window.py).
-
-_SETTLE_SQL = (
-    "WITH cur AS ("
-    "  SELECT u.id, u.records_used, u.records_limit, u.quota_anchor_at,"
-    "         u.quota_period_start, u.quota_period_end, u.subscription_status,"
-    "         u.entitlement_grace_ends_at, u.entitlement_ends_at,"
-    "         u.pending_plan, u.pending_records_limit, u.records_period_start,"
-    "         j.quota_period_start AS job_window, j.reserved_at AS job_reserved_at,"
-    "         j.reserved_count AS job_reserved"
-    "  FROM users u JOIN jobs j ON j.user_id = u.id"
-    "  WHERE j.id = :jid FOR UPDATE OF u"
-    "), w AS ("
-    "  SELECT cur.*, " + window_cte_sql("", ":at") + " FROM cur"
-    "), s AS ("
-    "  SELECT w.*, CASE WHEN "
-    + reservation_is_current_sql(
-        job_window="job_window",
-        job_reserved_at="job_reserved_at",
-        user_window="quota_period_start",
-        user_records_period_start="records_period_start",
-    )
-    + "    THEN job_reserved ELSE 0 END AS applied_reserved"
-    "  FROM w"
-    ") UPDATE users u SET"
-    "    records_used = GREATEST(0, s.base + (:billable - s.applied_reserved)),"
-    + window_set_sql("s")
-    + "  FROM s WHERE u.id = s.id"
-    "  RETURNING s.applied_reserved"
-)
+# test (and how audit S4-06's early clock read went untestable). The settlement is
+# production's too (_settle_user_charge).
 
 
 def _reserve(db, job_id: str, user_id: str, want: int) -> int | None:
@@ -171,10 +137,9 @@ def _move_window_back(db, *, user_id: str, job_id: str, boundary: datetime) -> N
 def _settle_job(db, job_id: str, billable: int, at: datetime | None = None) -> int:
     """The delta settlement the billing block applies. Returns what it netted off."""
     at = at or db.execute(text("SELECT clock_timestamp()")).scalar()
-    return db.execute(
-        text(_SETTLE_SQL),
-        {"jid": job_id, "billable": billable, "at": at},
-    ).scalar()
+    from src.workers.tasks_helpers.finalize import _settle_user_charge
+
+    return _settle_user_charge(db, job_id, billable, at).applied_reserved
 
 
 def _settle(db, user_id: str, delta: int) -> None:
@@ -1000,3 +965,58 @@ def test_a_reservation_that_waits_on_the_user_lock_across_the_window_end_charges
     assert job_row.quota_period_start >= boundary, "the job is charged to the NEW window"
     assert job_row.reserved_at >= boundary, "reserved_at is the post-lock clock"
     assert job_row.reserved_count == 300
+
+
+def _downgraded_at_the_boundary(*, reserved: list[int], limit: int = 5000, pending: int = 1000):
+    """Jobs holding grants from a window that ended a minute ago, with a smaller plan
+    parked for the next one. Returns (user id, job ids)."""
+    boundary = datetime.now(UTC) - timedelta(minutes=1)
+    with SyncSessionLocal() as db:
+        user = _mk_user(db, used=sum(reserved), limit=limit,
+                        period=boundary - timedelta(days=30), window_end=boundary)
+        user.pending_plan, user.pending_records_limit = "pro", pending
+        jobs = []
+        for n in reserved:
+            job = _mk_job(db, user.id, _mk_config(db, user.id).id)
+            job.reserved_count, job.reserved_at = n, boundary - timedelta(minutes=1)
+            job.quota_period_start = user.quota_period_start
+            jobs.append(job.id)
+        user_id = user.id
+        db.commit()
+    return user_id, jobs
+
+
+@pytest.mark.parametrize(("reserved", "billable", "used"), [
+    ([2000], [2000], 1000),            # one run larger than the new limit
+    ([700, 800], [700, 800], 1000),    # two that only overflow it together
+    ([300], [300], 300),               # one that fits is charged in full
+    ([2000], [2100], 1000),            # the 100 beyond the grant are inside the 1,000
+    ([1000, 800], [1000, 900], 1100),  # ungranted leads are charged past the limit
+])
+def test_a_run_crossing_into_a_smaller_plan_never_opens_it_over_its_limit(
+    reserved, billable, used,
+):
+    """The window that ended granted these leads and counted them. The live one carries
+    the delivery up to its own limit, never beyond it for a grant already counted."""
+    user_id, jobs = _downgraded_at_the_boundary(reserved=reserved)
+    for job_id, n in zip(jobs, billable, strict=True):
+        with SyncSessionLocal() as db:
+            assert _settle_job(db, job_id, billable=n) == 0
+            db.commit()
+    with SyncSessionLocal() as db:
+        fresh = db.get(User, user_id)
+    assert (fresh.plan, fresh.records_limit, fresh.records_used) == ("pro", 1000, used)
+
+
+def test_a_grant_with_no_recorded_window_is_not_netted_once_the_window_rolls():
+    """Zeroed with the window like any other grant, so the delivery is charged."""
+    user_id, [job_id] = _downgraded_at_the_boundary(reserved=[2000])
+    with SyncSessionLocal() as db:
+        # Same calendar month as the ended window's start: the legacy comparison matches.
+        db.execute(text("UPDATE jobs SET quota_period_start = NULL, reserved_at = "
+                        "(SELECT records_period_start FROM users WHERE id = CAST(:u AS uuid)) "
+                        "WHERE id = :j"), {"j": job_id, "u": user_id})
+        assert _settle_job(db, job_id, billable=2000) == 0
+        db.commit()
+    with SyncSessionLocal() as db:
+        assert db.get(User, user_id).records_used == 1000

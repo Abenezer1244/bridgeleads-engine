@@ -125,3 +125,28 @@ async def test_a_race_inside_the_grace_window_still_gets_the_same_pair(client: A
 async def test_logout_with_nothing_valid_is_refused(client: AsyncClient, body):
     r = await client.post("/auth/logout", json=body) if body else await client.post("/auth/logout")
     assert r.status_code == 401
+
+
+@pytest.mark.parametrize("ended", ["revoked", "expired"])
+async def test_ending_a_session_while_redis_fails_is_a_503_the_retry_settles(
+        client: AsyncClient, db, monkeypatch, ended):
+    import redis.exceptions
+    from sqlalchemy import text
+
+    from src.api.middleware.auth_hardening import TokenBlacklist
+
+    _, s = await _new_session(client)
+    column = "revoked_at = now()" if ended == "revoked" else "created_at = now() - interval '31 days'"
+    await db.execute(text(f"UPDATE user_sessions SET {column}"))  # noqa: S608 -- fixed strings
+    await db.commit()
+
+    async def down(fam):
+        raise redis.exceptions.ConnectionError("down")
+
+    with monkeypatch.context() as m:
+        m.setattr(TokenBlacklist, "revoke_family", down)
+        r = await client.post("/auth/refresh", json={"refresh_token": s["refresh_token"]})
+    assert r.status_code == 503 and "retry-after" in r.headers
+    r = await client.post("/auth/refresh", json={"refresh_token": s["refresh_token"]})
+    assert r.status_code == 401
+    assert (await client.get("/auth/me", headers=_bearer(s["access_token"]))).status_code == 401

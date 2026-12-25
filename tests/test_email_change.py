@@ -305,3 +305,25 @@ async def test_a_cancelled_request_gives_the_cooldown_back(
                 await holder.rollback()
     assert request.cancelled()
     assert not redis_client.exists(gate), "a cancelled request kept the address's cooldown"
+
+
+@pytest.mark.asyncio
+async def test_the_owner_sees_the_same_for_a_taken_address_as_for_a_free_one(
+    client: AsyncClient, db: AsyncSession, starter_user: User, business_user: User, monkeypatch
+) -> None:
+    """The notice goes to the current address and the earlier link ends either way."""
+    from src.workers import account_emails
+
+    notices: list[str] = []
+    monkeypatch.setattr(account_emails, "send_email_change_requested_notice", notices.append)
+    auth = await _session(client, starter_user)
+    seen = []
+    for address in (business_user.email, "free2@example.com"):
+        await _request(client, auth, f"earlier-{len(seen)}@example.com")
+        earlier = (await _pending(db, starter_user))[-1]
+        notices.clear()
+        r = await _request(client, auth, address)
+        await db.refresh(earlier)
+        seen.append((r.status_code, r.json(), earlier.status, list(notices)))
+    assert seen[0] == seen[1]
+    assert seen[0][2:] == ("superseded", [starter_user.email])
