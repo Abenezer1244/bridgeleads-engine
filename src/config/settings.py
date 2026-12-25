@@ -1,3 +1,4 @@
+import uuid
 from pathlib import Path
 from typing import ClassVar, Literal
 
@@ -119,6 +120,10 @@ class Settings(BaseSettings):
     # SQL. On: the boot refuses to start without a valid API key pepper keyring. Stays
     # off until the rollout prerequisites are met.
     PUBLIC_API_ENABLED: bool = False
+    # Who may use it, of the accounts whose plan has it: user ids, comma-separated, or "*"
+    # for all of them. Needed while the switch is on: a service missing it would drop
+    # customers' webhooks as not entitled, so it refuses to start instead.
+    PUBLIC_API_ALLOWED_ACCOUNTS: str = ""
     # The operator half of the privacy-suppression activation guard (Phase 6 design,
     # section 8; src/privacy/activation.py). A rule can be activated only when this
     # AND the enforcement version the code implements both reach the required
@@ -536,6 +541,18 @@ class Settings(BaseSettings):
         if v is not None and v < 0:
             raise ValueError("skip-trace spend caps and allowances must not be negative")
         return v
+
+    @model_validator(mode="after")
+    def _public_api_names_its_accounts(self) -> "Settings":
+        if self.PUBLIC_API_ENABLED and self.PUBLIC_API_ALLOWED_ACCOUNTS.strip() != "*":
+            try:
+                listed = [str(uuid.UUID(a.strip())) for a in self.PUBLIC_API_ALLOWED_ACCOUNTS.split(",")]
+            except ValueError:
+                raise ValueError("PUBLIC_API_ALLOWED_ACCOUNTS must be '*' or comma-separated user ids "
+                                 "while PUBLIC_API_ENABLED is true") from None
+            # As users.id reads, however it was typed: the check compares text.
+            object.__setattr__(self, "PUBLIC_API_ALLOWED_ACCOUNTS", ",".join(listed))
+        return self
 
     @model_validator(mode="after")
     def _entitlement_enforcement_fails_closed_in_production(self) -> "Settings":

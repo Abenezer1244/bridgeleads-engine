@@ -107,7 +107,7 @@ def require_entitled(user: User) -> None:
     if not settings.PUBLIC_API_ENABLED:
         raise Refused("unavailable", "Webhooks are not available.")
     if not pk.plan_allows_api(user):
-        raise Refused("plan", "Webhooks require a Business or Agency plan.")
+        raise Refused("plan", pk.no_access_message(user))
 
 
 async def _locked(db: AsyncSession, user_id: str, endpoint_id: str):

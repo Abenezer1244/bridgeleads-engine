@@ -344,6 +344,17 @@ async def test_with_the_public_api_off_nothing_is_added_but_all_can_be_removed(
     assert (await client.delete(one, headers=auth)).status_code == 204
 
 
+async def test_an_account_not_on_the_rollout_list_adds_nothing_but_can_remove(
+        client, db, business_user, monkeypatch):
+    auth = await _session(client, business_user)
+    one = f"{_URL}/{(await _new(client, auth))['endpoint']['id']}"
+    monkeypatch.setattr(settings, "PUBLIC_API_ALLOWED_ACCOUNTS", "0b0f1c1e-0000-4000-8000-000000000001")
+    r = await _create(client, auth)
+    assert r.status_code == 403 and "not enabled for this account" in r.text, r.text
+    assert (await client.get(_URL, headers=auth)).json()["webhooks_enabled"] is False
+    assert (await client.delete(one, headers=auth)).status_code == 204
+
+
 async def test_an_unreadable_address_is_listed_and_can_be_deleted(client, db, business_user, monkeypatch):
     auth = await _session(client, business_user)
     bad, good = [(await _new(client, auth))["endpoint"]["id"] for _ in range(2)]

@@ -80,6 +80,24 @@ async def test_while_the_public_api_is_off_keys_can_only_be_listed_and_revoked(
     assert (await client.delete(f"{_URL}/{key}", headers=auth)).status_code == 204
 
 
+async def test_an_account_not_on_the_rollout_list_can_only_list_and_revoke(
+        client, db, business_user, monkeypatch):
+    auth = await _session(client, business_user)
+    key = (await _create(client, auth)).json()["key"]["id"]
+    for listed in (str(uuid.uuid4()), f"{uuid.uuid4()}, {uuid.uuid4()}"):
+        monkeypatch.setattr(settings, "PUBLIC_API_ALLOWED_ACCOUNTS", listed)
+        for r in (await _create(client, auth),
+                  await client.post(f"{_URL}/{key}/rotate", json={"current_password": _PW}, headers=auth)):
+            assert r.status_code == 403 and "not enabled for this account" in r.text, r.text
+        page = (await client.get(_URL, headers=auth)).json()
+        assert page["api_access_enabled"] is False and [k["id"] for k in page["data"]] == [key]
+    monkeypatch.setattr(settings, "PUBLIC_API_ALLOWED_ACCOUNTS", f"{uuid.uuid4()}, {business_user.id.upper()} ")
+    assert (await client.get(_URL, headers=auth)).json()["api_access_enabled"] is True
+    assert (await _create(client, auth)).status_code == 201
+    monkeypatch.setattr(settings, "PUBLIC_API_ALLOWED_ACCOUNTS", "")
+    assert (await client.delete(f"{_URL}/{key}", headers=auth)).status_code == 204
+
+
 async def test_issuing_needs_the_password_and_a_session(client, db, business_user):
     auth = await _session(client, business_user)
     r = await _create(client, auth, current_password="wrong-password")

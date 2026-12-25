@@ -257,6 +257,12 @@ async def test_plan_scope_and_legal_refusals_have_stable_codes(client, db, busin
     _err(await client.get("/api/v1/me", headers=_bearer(token)), 403, "legal_acceptance_required")
     monkeypatch.setattr(settings, "LEGAL_REACCEPT_ENFORCED", False)
 
+    monkeypatch.setattr(settings, "PUBLIC_API_ALLOWED_ACCOUNTS", "0b0f1c1e-0000-4000-8000-000000000001")
+    err = _err(await client.get("/api/v1/me", headers=_bearer(token)), 403, "plan_required")
+    assert err["message"] == "The public API is not enabled for this account."
+    monkeypatch.setattr(settings, "PUBLIC_API_ALLOWED_ACCOUNTS", business_user.id)
+    assert (await client.get("/api/v1/me", headers=_bearer(token))).status_code == 200
+
     past = datetime.now(UTC) - timedelta(minutes=1)
     for stopped in ({"entitlement_ends_at": past},  # cancelled, and the downgrade not written yet
                     {"entitlement_ends_at": None, "subscription_status": "unpaid"},

@@ -182,12 +182,25 @@ def _new_token() -> tuple[str, str]:
 
 # ── policy helpers ──────────────────────────────────────────────────────────
 
+def account_allowed(user: User) -> bool:
+    """The rollout list (PUBLIC_API_ALLOWED_ACCOUNTS): '*' or user ids."""
+    listed = [a.strip().lower() for a in settings.PUBLIC_API_ALLOWED_ACCOUNTS.split(",")]
+    return listed == ["*"] or str(user.id) in listed
+
+
+def no_access_message(user: User) -> str:
+    if not account_allowed(user):
+        return "The public API is not enabled for this account."
+    return "API access requires an active Business or Agency plan."
+
+
 def plan_allows_api(user: User, now: datetime | None = None) -> bool:
     """On the plan in force now: a downgrade whose window has ended counts already, and an
-    account whose paid access is over or frozen for non-payment is on none."""
+    account whose paid access is over or frozen for non-payment is on none. While the API
+    opens account by account, one that is not listed counts as on none too."""
     from src.api.quota_window import effective_plan, has_ended, is_frozen
 
-    return (effective_plan(user, now) in BUSINESS_FEATURES_PLANS
+    return (account_allowed(user) and effective_plan(user, now) in BUSINESS_FEATURES_PLANS
             and not has_ended(user, now) and not is_frozen(user, now))
 
 
@@ -231,7 +244,7 @@ async def lock_owner(db: AsyncSession, user_id: str, session_generation: int, *,
     if int(user.credential_generation or 0) != int(session_generation):
         raise KeyRefusedError("session_revoked", "This session was signed out. Sign in again.")
     if entitled and not plan_allows_api(user):
-        raise KeyRefusedError("plan", "API access requires an active Business or Agency plan.")
+        raise KeyRefusedError("plan", no_access_message(user))
     return user
 
 
@@ -254,7 +267,7 @@ async def lock_presenting_key(db: AsyncSession, user_id: str, api_key_id: str, s
     if scope not in key.scopes:
         raise KeyRefusedError("insufficient_scope", f"This API key lacks the {scope} scope.")
     if not plan_allows_api(user, now):
-        raise KeyRefusedError("plan", "API access requires an active Business or Agency plan.")
+        raise KeyRefusedError("plan", no_access_message(user))
     return user
 
 
