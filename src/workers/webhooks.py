@@ -40,6 +40,7 @@ from sqlalchemy import (
     Text,
     and_,
     bindparam,
+    case,
     delete,
     exists,
     func,
@@ -254,13 +255,18 @@ def _lease(db) -> list[tuple[str, str]]:
         .with_for_update(skip_locked=True)
     ).scalars().all()
     a_test = exists().where(WebhookEvent.id == WebhookDelivery.event_id, WebhookEvent.type == TEST_EVENT)
-    spent = or_(WebhookDelivery.attempts >= MAX_ATTEMPTS, and_(WebhookDelivery.attempts > 0, a_test))
+    # The sender may have died before it asked anyone, so one interruption does not spend the
+    # last attempt; two in a row do. A test is never sent twice.
+    left = case((and_(WebhookDelivery.attempts >= MAX_ATTEMPTS,
+                      WebhookDelivery.last_error.is_distinct_from("interrupted")), MAX_ATTEMPTS - 1),
+                else_=WebhookDelivery.attempts)
+    spent = or_(left >= MAX_ATTEMPTS, and_(WebhookDelivery.attempts > 0, a_test))
     dead = 0
     for status, tried_all in (("exhausted", spent), ("pending", not_(spent))):
         # next_attempt_at stays: it is how long the delivery has really been due.
         attempts = db.execute(
             update(WebhookDelivery).where(WebhookDelivery.id.in_(expired), tried_all)
-            .values(status=status, claimed_at=None, claim_token=None, last_error="interrupted")
+            .values(status=status, claimed_at=None, claim_token=None, last_error="interrupted", attempts=left)
             .returning(WebhookDelivery.attempts).execution_options(synchronize_session=False)
         ).scalars().all()
         dead += sum(n >= MAX_ATTEMPTS for n in attempts)  # a test gives up sooner: not counted
@@ -314,6 +320,51 @@ def dispatch_webhooks() -> None:
             db.rollback()
             _logger.error("webhooks: fan-out failed: %s", type(exc).__name__)
         _lease_and_queue(db)
+
+
+# The trigger that records an event (197) gives up rather than hold up a run. Only what ended
+# in the last half hour: subscribing now must not send yesterday's runs.
+_MISSED = {
+    "jobs": """
+        UPDATE jobs SET status = status WHERE id IN (
+            SELECT j.id FROM webhook_endpoints e JOIN jobs j ON j.user_id = e.user_id
+             WHERE e.enabled AND j.trigger <> 'batch' AND j.status IN ('done', 'failed', 'cancelled')
+               AND j.finished_at BETWEEN now() - interval '30 minutes' AND now() - interval '1 minute'
+               AND (e.wanted_since ->> CASE j.status WHEN 'done' THEN 'run.completed' WHEN 'failed' THEN 'run.failed'
+                                                     ELSE 'run.cancelled' END)::timestamptz <= j.finished_at
+               AND NOT EXISTS (SELECT 1 FROM webhook_events v WHERE v.user_id = j.user_id
+                                AND v.source_id = j.id AND v.type LIKE 'run.%')
+             GROUP BY j.id ORDER BY j.finished_at LIMIT 200)""",
+    "batch_runs": """
+        UPDATE batch_runs SET status = status WHERE id IN (
+            SELECT b.id FROM webhook_endpoints e JOIN batch_runs b ON b.user_id = e.user_id
+             WHERE e.enabled AND b.status IN ('done', 'partial', 'failed')
+               AND b.completed_at BETWEEN now() - interval '30 minutes' AND now() - interval '1 minute'
+               AND (e.wanted_since ->> CASE b.status WHEN 'failed' THEN 'batch.failed'
+                                                     ELSE 'batch.completed' END)::timestamptz <= b.completed_at
+               AND NOT EXISTS (SELECT 1 FROM webhook_events v WHERE v.user_id = b.user_id
+                                AND v.source_id = b.id AND v.type LIKE 'batch.%')
+             GROUP BY b.id ORDER BY b.completed_at LIMIT 200)""",
+}
+
+
+@app.task(name="src.workers.webhooks.republish_missed_events", ignore_result=True)
+def republish_missed_events() -> int:
+    """Record the events of runs that ended without one. Returns the runs asked about."""
+    if not settings.PUBLIC_API_ENABLED:
+        return 0
+    asked = 0
+    with system_sync_session() as db:
+        for table, statement in _MISSED.items():
+            db.execute(text("SELECT set_config('app.webhook_republish', 'on', true)"))
+            n = db.execute(text(statement)).rowcount
+            db.commit()
+            asked += n
+            if n:
+                _logger.warning("webhooks: %d %s ended without an event; recorded again", n, table)
+        if asked:  # now: dated when their runs ended, they would read as a backlog
+            _fan_out(db)
+    return asked
 
 
 # ── one attempt ──────────────────────────────────────────────────────────────
@@ -497,6 +548,8 @@ def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str 
     learned: dict = {"enabled": False, "disabled_reason": disable} if disable else {}
     if current and (disable or (None if ok else since) != endpoint.failing_since):
         learned["failing_since"] = None if ok else since
+    if current and not ok and code != "endpoint_unreadable":  # that one has its own alert
+        learned["last_failed_at"] = now
     if unchanged and attempt.took is not None:  # a test counts: it says how fast the server is
         if attempt.took >= SLOW_S:
             learned["slow_until"] = now + SLOW_FOR
@@ -540,9 +593,8 @@ def send_webhook(delivery_id: str, token: str) -> None:
             outcome = _settle(db, attempt, status, code)
             _logger.info("webhook %s attempt %d to %s: %s %s", delivery_id[:8], attempt.number,
                          log_host(attempt.url), status or code, outcome or "not stored")
+            _count(attempt, code, outcome)
         _lease_and_queue(db)  # fill the freed slot now, not at the next tick
-    if attempt is not None:
-        _count(attempt, code, outcome)
 
 
 # ── retention and monitoring ─────────────────────────────────────────────────
@@ -611,14 +663,17 @@ def backlog_ages() -> dict[str, float]:
 
 def last_hour(until: datetime) -> dict[str, int]:
     """Events created in the hour to ``until`` (where the counters' hour ends), endpoints failing now, and the accounts whose
-    endpoints began failing within it (many at once points at us, not at them)."""
+    endpoints began failing within it (many at once points at us, not at them). A failure in the
+    minutes since ``until`` counts as the hour's: only the latest is kept, and a steady one is always newer."""
     with system_sync_session() as db:
         row = db.execute(text("""
             SELECT (SELECT count(*) FROM webhook_events
                      WHERE created_at >= :until - interval '1 hour' AND created_at < :until AND type <> :test) AS events,
-                   count(*) AS failing_endpoints,
+                   count(*) FILTER (WHERE enabled AND failing_since IS NOT NULL) AS failing_endpoints,
+                   count(DISTINCT user_id) FILTER (  -- a success clears failing_since; being switched off does not
+                       WHERE failing_since IS NOT NULL AND last_failed_at >= :until - interval '1 hour') AS failing_accounts,
                    count(DISTINCT user_id) FILTER (
-                       WHERE failing_since >= :until - interval '1 hour' AND failing_since < :until) AS newly_failing_accounts
-              FROM webhook_endpoints WHERE enabled AND failing_since IS NOT NULL
+                       WHERE enabled AND failing_since >= :until - interval '1 hour' AND failing_since < :until) AS newly_failing_accounts
+              FROM webhook_endpoints
         """).bindparams(bindparam("until", until, DateTime(timezone=True))), {"test": TEST_EVENT}).one()
     return dict(row._mapping)

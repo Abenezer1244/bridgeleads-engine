@@ -172,6 +172,7 @@ async def test_a_document_jsonb_rejects_never_aborts_the_tick(db, business_user,
     await _finished(db, job)
     spec = _pending()
     bad = await _row(db, business_user, job, {**spec, "enrichment_data": None})
+    await db.execute(text("SET LOCAL session_replication_role = replica"))  # a row from before 205 cleaned them
     await db.execute(text("UPDATE results SET enrichment_data = CAST(:d AS json) WHERE id = :i"),
                      {"d": json.dumps(spec["enrichment_data"])[:-1] + f', "note": {poison}}}',
                       "i": bad})

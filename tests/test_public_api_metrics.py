@@ -119,7 +119,7 @@ def test_each_outcome_is_counted_once(accounts, receiver, queued, redis_client):
 def test_a_sender_that_died_on_its_last_attempt_is_a_dead_letter(accounts, queued, redis_client):  # noqa: F811
     uid = accounts()
     long_ago = datetime.now(UTC) - timedelta(minutes=10)
-    lost = _delivery(uid, _endpoint(uid), status="sending", attempts=W.MAX_ATTEMPTS,
+    lost = _delivery(uid, _endpoint(uid), status="sending", attempts=W.MAX_ATTEMPTS, last_error="interrupted",
                      claim_token=str(uuid.uuid4()), claimed_at=long_ago)
     W.dispatch_webhooks()
     assert _get(WebhookDelivery, lost).status == "exhausted"
@@ -161,10 +161,13 @@ def test_the_hours_reading_knows_new_failures_from_old_ones(accounts, api_on):  
     now = datetime.now(UTC)
     until = now - timedelta(minutes=2)  # the counters' hour ends a little behind
     before = W.last_hour(until)
-    new, old, later = accounts(), accounts(), accounts()
-    _endpoint(new, failing_since=now - timedelta(minutes=5))
+    new, old, later, gone, well = (accounts() for _ in range(5))
+    _endpoint(new, failing_since=now - timedelta(minutes=5), last_failed_at=now - timedelta(minutes=5))
     _endpoint(new, failing_since=now - timedelta(minutes=9))
-    _endpoint(old, failing_since=now - timedelta(days=2))
+    _endpoint(old, failing_since=now - timedelta(days=2), last_failed_at=now - timedelta(hours=5))  # nothing sent since
+    _endpoint(gone, enabled=False, disabled_reason="gone", failing_since=now - timedelta(minutes=5),
+              last_failed_at=now - timedelta(minutes=5))  # switched off by the failure itself
+    _endpoint(well, last_failed_at=now - timedelta(minutes=1))  # and has delivered since
     _endpoint(later, failing_since=now - timedelta(minutes=1))
     _event(later, created_at=now - timedelta(minutes=1), fanned_out_at=now)
     _event(new, created_at=now - timedelta(minutes=5), fanned_out_at=now)
@@ -172,7 +175,7 @@ def test_the_hours_reading_knows_new_failures_from_old_ones(accounts, api_on):  
     _event(new, created_at=now - timedelta(hours=2), fanned_out_at=now)
     after = W.last_hour(until)
     assert {k: after[k] - before[k] for k in after} == {
-        "events": 1, "failing_endpoints": 4, "newly_failing_accounts": 1}
+        "events": 1, "failing_endpoints": 4, "failing_accounts": 2, "newly_failing_accounts": 1}
 
 
 # ── what alerts ──────────────────────────────────────────────────────────────
@@ -220,6 +223,15 @@ def test_one_customers_dead_server_never_pages():
         ("P2", "webhook_unreadable"), ("P2", "webhook_failing")]
     assert _found(long=hour, hooks=None) == []  # not read: not judged
     assert _found(long={"wh_unreadable": 1}) == [("P2", "webhook_unreadable")]
+
+
+def test_nothing_delivered_at_all_is_an_incident_however_few_the_customers():
+    two = {"failing_accounts": 2, "newly_failing_accounts": 0}
+    assert _found(long={"wh": 5}, hooks=two) == [("P1", "webhook_none_delivered")]
+    assert _found(long={"wh": 100}, hooks={**two, "newly_failing_accounts": 9}) == [("P1", "webhook_none_delivered")]
+    assert _found(long={"wh": 4}, hooks=two) == []
+    assert _found(long={"wh": 5, "wh_ok": 1}, hooks=two) == []
+    assert _found(long={"wh": 50}, hooks={**two, "failing_accounts": 1}) == []  # one dead server is its owner's
 
 
 def test_the_site_rule_is_quiet_only_when_the_api_explains_it():

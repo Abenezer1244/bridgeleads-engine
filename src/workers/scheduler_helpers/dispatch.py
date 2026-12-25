@@ -125,6 +125,7 @@ def _dispatch_due_jobs(db, now: datetime, unavailable: list[dict] | None = None)
 
     from src.api.entitlements import ConfigRow, config_run_violation, should_block_run
     from src.api.quota import quota_block_reason
+    from src.api.quota_window import effective_plan
     from src.config import settings
     from src.db.models import CountyConnector, Job, JobLog, ScraperConfig, User
     from src.scrapers.registry import unavailable_record_type
@@ -180,7 +181,7 @@ def _dispatch_due_jobs(db, now: datetime, unavailable: list[dict] | None = None)
                                      config.id, config.user_id, refused)
                     continue
                 # A config can outlive a downgrade: re-validate against the CURRENT plan.
-                plan = user.plan if user else "starter"
+                plan = effective_plan(user) if user else "starter"
                 violation = config_run_violation(
                     plan, config.state, config.county, config.record_type,
                     active_by_user[config.user_id],

@@ -52,6 +52,13 @@ async def _lock_account(db: AsyncSession, user_id: str, by: By) -> User:
     return await pk.lock_owner(db, user_id, by, entitled=False)
 
 
+async def _commit_soon(db: AsyncSession) -> None:
+    """Held open past a minute, this transaction could be sent a run that ended before it
+    committed (205): the database gives it up long before that."""
+    await db.execute(select(func.set_config("statement_timeout", "5s", True),
+                            func.set_config("idle_in_transaction_session_timeout", "5s", True)))
+
+
 @dataclass(frozen=True)
 class Endpoint:
     """What an endpoint may show. Never the full URL, never a secret."""
@@ -213,6 +220,7 @@ async def create_endpoint(db: AsyncSession, user_id: str, *, url: str, event_typ
     if held >= MAX_ENDPOINTS:
         raise Refused("endpoint_limit", f"An account can have at most {MAX_ENDPOINTS} webhook endpoints.")
     endpoint_id, secret = str(uuid.uuid4()), wh.new_secret()
+    await _commit_soon(db)
     # Core, not the ORM: the app role may set these columns only (199).
     await db.execute(insert(WebhookEndpoint.__table__).values(
         id=endpoint_id, user_id=user_id, url=url, description=description,
@@ -235,6 +243,7 @@ async def update_endpoint(db: AsyncSession, user_id: str, endpoint_id: str, chan
         values |= {"disabled_reason": None, "failing_since": None}
     elif values.get("enabled") is False and row.enabled:
         values["disabled_reason"] = "user"  # 199's trigger cancels what it still owes
+    await _commit_soon(db)
     await db.execute(update(WebhookEndpoint).where(
         WebhookEndpoint.id == endpoint_id, WebhookEndpoint.user_id == user_id)
         .values(**values).execution_options(synchronize_session=False))

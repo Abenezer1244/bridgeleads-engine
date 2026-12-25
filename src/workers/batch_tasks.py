@@ -164,6 +164,7 @@ def dispatch_batch_run(run_id: str) -> None:
                     current_batch_child_clause,
                     should_block_run,
                 )
+                from src.api.quota_window import effective_plan
                 configs = db.execute(
                     # Owner-scoped (defense-in-depth on top of the composite FK).
                     # Children the user deleted are excluded HERE, in SQL, so an
@@ -211,7 +212,7 @@ def dispatch_batch_run(run_id: str) -> None:
                             ).where(ScraperConfig.user_id == c.user_id, ScraperConfig.active)
                         ).all()
                         _violation = config_run_violation(
-                            user.plan if user else "starter", c.state, c.county,
+                            effective_plan(user) if user else "starter", c.state, c.county,
                             c.record_type, [ConfigRow(*r) for r in _active],
                         )
                         if should_block_run(_violation, user_id=str(c.user_id),

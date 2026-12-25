@@ -259,6 +259,7 @@ async def test_an_unreadable_document_never_fails_or_robs_a_claim_transfer(
                            record_type=await _run_type(db, old_job)))
     await db.commit()
     doc = json.dumps(spec["enrichment_data"])[:-1] + f', "note": {poison}}}'
+    await db.execute(text("SET LOCAL session_replication_role = replica"))  # a row from before 205 cleaned them
     await db.execute(text("UPDATE results SET enrichment_data = CAST(:ed AS json) WHERE id = :i"),
                      {"ed": doc, "i": old})
     new_job = await _job(db, business_user)
@@ -269,6 +270,7 @@ async def test_an_unreadable_document_never_fails_or_robs_a_claim_transfer(
     other = await _row(db, business_user, new_job, {**snoho(), "enrichment_data": None},
                        claim=False, dedup_hash=uuid.uuid4().hex, is_duplicate=True,
                        duplicate_reason="prior_run", duplicate_source_job_id=old_job)
+    await db.execute(text("SET LOCAL session_replication_role = replica"))
     await db.execute(text("UPDATE results SET enrichment_data = CAST(:ed AS json) WHERE id = :i"),
                      {"ed": doc, "i": other})
     await db.commit()
@@ -319,6 +321,7 @@ async def test_a_nul_escape_anywhere_in_the_document_never_blocks_the_tick(db, b
     bad = await _row(db, business_user, job, {**bad_spec, "enrichment_data": None})
     doc = json.dumps(bad_spec["enrichment_data"])[:-1] + ', "note": "a\\u0000b"}'
     assert "\\u0000" in doc and "\x00" not in doc     # the six-character escape, no NUL byte
+    await db.execute(text("SET LOCAL session_replication_role = replica"))  # a row from before 205 cleaned them
     await db.execute(text("UPDATE results SET enrichment_data = CAST(:ed AS json) WHERE id = :i"),
                      {"ed": doc, "i": bad})
     await db.commit()

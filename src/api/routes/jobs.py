@@ -653,13 +653,16 @@ async def start_run(
     request: Request,
     idempotency_key: str | None = None,
     require=None,
+    still_allowed=None,
 ) -> tuple[Job, ScraperConfig | None, bool]:
     """Start a run of one of the user's active scrapers: (job, its scraper, replayed).
 
     The one run-start path of POST /jobs (dashboard) and POST /api/v1/scrapers/{id}/runs.
     ``require(config)`` is the caller's own refusal for a scraper it may not run (the API
     raises for one with side effects); it runs after the replay, so a request already
-    accepted always gets its run back. Raises the dashboard's HTTPExceptions; the API maps
+    accepted always gets its run back. ``still_allowed()`` is awaited last before the run
+    is made, in its transaction: a key revoked while the request waited starts nothing.
+    Raises the dashboard's HTTPExceptions; the API maps
     them. After a refusal or race the session was rolled back: callers read ``user_id``
     and the returned objects, never ORM objects they held before (they are expired).
     """
@@ -711,6 +714,8 @@ async def start_run(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scraper not found")
     if require is not None:
         require(config)
+    if still_allowed is not None:
+        await still_allowed()
 
     try:
         job = await enqueue_scrape_job(

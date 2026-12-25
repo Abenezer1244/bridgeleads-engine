@@ -587,6 +587,8 @@ class WebhookEndpoint(Base):
     disabled_reason = Column(String(32), nullable=True)
     failing_since = Column(DateTime(timezone=True), nullable=True)  # cleared by a success
     slow_until = Column(DateTime(timezone=True), nullable=True)  # 202: cleared by a quick answer
+    last_failed_at = Column(DateTime(timezone=True), nullable=True)  # 205: a real event's, for the hourly alert
+    wanted_since = Column(JSONB, server_default=text("'{}'"), nullable=False)  # 205: {type: since when}, by a trigger
     # 204: new each time it is switched off (by a trigger); see WebhookEvent.recipients.
     activation = Column(UUID(as_uuid=False), nullable=False, server_default=text("gen_random_uuid()"))
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

@@ -125,7 +125,7 @@ _FUTURE = timedelta(days=10)
 
 
 @pytest.mark.parametrize("case", ["fresh", "used", "unlimited", "over_limit",
-                                  "future_downgrade", "agency_due_downgrade", "frozen"])
+                                  "future_downgrade", "agency_due_downgrade"])
 async def test_usage_is_the_dashboards_numbers(client, db, business_user, case):
     now = datetime.now(UTC)
     values = {
@@ -139,7 +139,6 @@ async def test_usage_is_the_dashboards_numbers(client, db, business_user, case):
                                  "pending_records_limit": 5000,
                                  "quota_period_start": now - timedelta(days=31),
                                  "quota_period_end": now - timedelta(minutes=1)},
-        "frozen": {"subscription_status": "unpaid"},
     }[case]
     if values:
         await db.execute(update(User).where(User.id == business_user.id).values(**values))

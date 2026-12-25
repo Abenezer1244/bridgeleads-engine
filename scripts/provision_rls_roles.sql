@@ -376,7 +376,7 @@ GRANT UPDATE (revoked_at) ON api_keys TO bridgeleads_system;
 -- own endpoints (above).
 REVOKE ALL ON webhook_endpoints, webhook_events, webhook_deliveries, webhook_requests FROM bridgeleads_system;
 GRANT SELECT ON webhook_endpoints, webhook_events, webhook_deliveries TO bridgeleads_system;
-GRANT UPDATE (enabled, disabled_reason, failing_since, slow_until) ON webhook_endpoints TO bridgeleads_system;
+GRANT UPDATE (enabled, disabled_reason, failing_since, slow_until, last_failed_at) ON webhook_endpoints TO bridgeleads_system;
 GRANT UPDATE (fanned_out_at) ON webhook_events TO bridgeleads_system;
 GRANT DELETE ON webhook_events TO bridgeleads_system;
 GRANT SELECT ON webhook_requests TO bridgeleads_system;

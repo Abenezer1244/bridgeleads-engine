@@ -218,9 +218,12 @@ class CatchAll:
             await response(scope, receive, send)
 
 
+MAX_BODY_BYTES = 64 * 1024  # the largest real one, a scraper, is under 2 KB
+
+
 class PublicApiEdge:
     """Outermost v1 layer: a fresh request id per request, X-Request-Id and no-store on
-    every response, and the PUBLIC_API_ENABLED switch (off: a 404 for every path and
+    every response, a cap on the body, and the PUBLIC_API_ENABLED switch (off: a 404 for every path and
     method, before any route, auth or SQL)."""
 
     def __init__(self, app: ASGIApp) -> None:
@@ -243,9 +246,25 @@ class PublicApiEdge:
         if not settings.PUBLIC_API_ENABLED:
             await envelope(scope, 404, "not_found", "Not found.")(scope, receive, _send)
             return
+        # Read before the app does, which parses a body before it knows who sent it.
+        body, more = b"", True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                return  # gone before it finished asking
+            body, more = body + message.get("body", b""), message.get("more_body", False)
+            if len(body) > MAX_BODY_BYTES:
+                await envelope(scope, 400, "bad_request", "The request body is larger than "
+                               f"{MAX_BODY_BYTES // 1024} KB.")(scope, receive, _send)
+                return
+        waiting = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def _receive() -> Message:
+            return waiting.pop() if waiting else await receive()
+
         began = time.monotonic()
         try:
-            await self.app(scope, receive, _send)
+            await self.app(scope, _receive, _send)
         finally:  # counted by OpsCounterMiddleware; the route's name, never the path asked for
             mark(v1_op=getattr(scope.get("route"), "name", None) or "unmatched",
                  v1_ms=int((time.monotonic() - began) * 1000))

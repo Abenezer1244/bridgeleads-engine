@@ -244,3 +244,27 @@ async def test_a_run_started_here_is_listed_with_its_trigger(client, db, busines
     assert got == run
     assert (await db.execute(text("SELECT count(*) FROM jobs WHERE trigger = 'api' AND "
                                   "scraper_config_id = :c"), {"c": cid})).scalar() == 1
+
+
+@pytest.mark.parametrize("change, code", [("revoke", 401), ("sign_out", 401), ("downgrade", 403)])
+async def test_a_key_that_stopped_working_while_the_request_waited_starts_nothing(
+        client, db, business_user, monkeypatch, change, code):
+    from src.api.middleware.rate_limit import rate_limit as real
+
+    auth, uid = await _key(db, business_user), business_user.id
+    cid = await _config(db, business_user)
+
+    async def meanwhile(request, zone, **kw):
+        if zone == "jobs":  # the last wait before the write
+            with SyncSessionLocal() as s:
+                s.execute(text({"revoke": "UPDATE api_keys SET revoked_at = now() WHERE user_id = :u",
+                                "sign_out": "UPDATE users SET credential_generation = credential_generation + 1 "
+                                            "WHERE id = :u",
+                                "downgrade": "UPDATE users SET plan = 'starter' WHERE id = :u"}[change]), {"u": uid})
+                s.commit()
+        await real(request, zone=zone, **kw)
+
+    monkeypatch.setattr("src.api.routes.jobs.rate_limit", meanwhile)
+    r = await _start(client, auth, cid, _idem())
+    assert r.status_code == code, r.text
+    assert await _jobs(db, cid) == []

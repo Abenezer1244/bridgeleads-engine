@@ -28,7 +28,7 @@ from src.api.entitlements import PAUSED_REASON_ENTITLEMENT
 from src.api.middleware.rate_limit import rate_limit
 from src.api.quota_window import effective_plan
 from src.api.routes.auth_helpers.registration import _integrity_error_fields
-from src.api.v1.auth import _LIMIT_BOUND_S, Db, require_api_key
+from src.api.v1.auth import _LIMIT_BOUND_S, Db, require_api_key, still_allowed
 from src.api.v1.errors import V1Error, statement_deadline
 from src.api.v1.scrapers import (
     IdempotencyKey,
@@ -187,6 +187,7 @@ async def _create(db, auth: pk.AuthenticatedKey, body: ScraperCreate, request: R
         schedule |= {"date_from": body.date_from.isoformat(), "date_to": body.date_to.isoformat()}
     try:
         async with statement_deadline(db):
+            await still_allowed(db, auth, "scrapers:write")
             config = await _build_scraper_config(
                 db, auth.user,
                 ScraperConfigCreate(
@@ -194,7 +195,7 @@ async def _create(db, auth: pk.AuthenticatedKey, body: ScraperCreate, request: R
                     record_type=body.record_type, schedule=schedule, doc_types=body.doc_types,
                     include_living_owner_tod=body.include_living_owner_tod),
                 request,
-                plan=effective_plan(auth.user, auth.at), require_enforcement=True,
+                plan=effective_plan(auth.user), require_enforcement=True,
                 idempotency_key=key, request_fingerprint=fingerprint)
     except HTTPException as exc:
         raise _refusal(exc) from None

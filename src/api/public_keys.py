@@ -183,10 +183,12 @@ def _new_token() -> tuple[str, str]:
 # ── policy helpers ──────────────────────────────────────────────────────────
 
 def plan_allows_api(user: User, now: datetime | None = None) -> bool:
-    """On the plan in force now: a downgrade whose window has ended counts already."""
-    from src.api.quota_window import effective_plan
+    """On the plan in force now: a downgrade whose window has ended counts already, and an
+    account whose paid access is over or frozen for non-payment is on none."""
+    from src.api.quota_window import effective_plan, has_ended, is_frozen
 
-    return effective_plan(user, now) in BUSINESS_FEATURES_PLANS
+    return (effective_plan(user, now) in BUSINESS_FEATURES_PLANS
+            and not has_ended(user, now) and not is_frozen(user, now))
 
 
 def clean_name(name: str) -> str:
@@ -229,27 +231,30 @@ async def lock_owner(db: AsyncSession, user_id: str, session_generation: int, *,
     if int(user.credential_generation or 0) != int(session_generation):
         raise KeyRefusedError("session_revoked", "This session was signed out. Sign in again.")
     if entitled and not plan_allows_api(user):
-        raise KeyRefusedError("plan", "API access requires a Business or Agency plan.")
+        raise KeyRefusedError("plan", "API access requires an active Business or Agency plan.")
     return user
 
 
-async def lock_presenting_key(db: AsyncSession, user_id: str, api_key_id: str, scope: str) -> User:
+async def lock_presenting_key(db: AsyncSession, user_id: str, api_key_id: str, scope: str,
+                              *, share: bool = False) -> User:
     """lock_owner() for a request made with a key: the account, then the key itself, both
-    held to the commit. revoke_key() takes no account lock, so the key needs its own."""
+    held to the commit. revoke_key() takes no account lock, so the key needs its own.
+    ``share`` still keeps a revocation or a sign-out out until the commit, but not the
+    account's other requests (a run or a scraper needs no more)."""
     user = (await db.execute(
-        select(User).where(User.id == user_id).with_for_update(key_share=True)
+        select(User).where(User.id == user_id).with_for_update(read=share, key_share=not share)
         .execution_options(populate_existing=True))).scalar_one_or_none()
     if user is None or not user.is_active or user.deletion_state is not None:
         raise KeyRefusedError("key_revoked", "The API key is not valid.")
     key = (await db.execute(select(ApiKey.scopes, ApiKey.expires_at).where(
-        ApiKey.id == api_key_id, *_live_clause(user, datetime.now(UTC))).with_for_update())).one_or_none()
+        ApiKey.id == api_key_id, *_live_clause(user, datetime.now(UTC))).with_for_update(read=share))).one_or_none()
     now = datetime.now(UTC)  # the lock may have been a wait: the key can expire during it
     if key is None or (key.expires_at is not None and key.expires_at <= now):
         raise KeyRefusedError("key_revoked", "The API key is not valid.")
     if scope not in key.scopes:
         raise KeyRefusedError("insufficient_scope", f"This API key lacks the {scope} scope.")
     if not plan_allows_api(user, now):
-        raise KeyRefusedError("plan", "API access requires a Business or Agency plan.")
+        raise KeyRefusedError("plan", "API access requires an active Business or Agency plan.")
     return user
 
 

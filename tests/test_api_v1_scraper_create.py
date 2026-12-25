@@ -247,6 +247,33 @@ async def test_the_plan_in_force_caps_counties_even_in_audit_mode(
     assert len(_rows(uid)) == 10
 
 
+async def test_a_downgrade_that_lands_while_the_request_waits_caps_it(
+        client, db, business_user, county, monkeypatch):
+    from src.api.middleware.rate_limit import rate_limit as real
+
+    uid, auth, now = business_user.id, await _key(db, business_user), datetime.now(UTC)
+    for i in range(10):
+        db.add(ScraperConfig(id=str(uuid.uuid4()), user_id=uid, name=f"c{i}", county=f"cap{i}",
+                             state="WA", record_type="probate", fields={}, enrichment={},
+                             schedule={"frequency": "manual"}, deliver={}))
+    await db.execute(update(User).where(User.id == uid).values(
+        plan="agency", pending_plan="business", quota_anchor_at=now - timedelta(days=30),
+        quota_period_start=now - timedelta(days=30), quota_period_end=now + timedelta(hours=1)))
+    await db.commit()
+
+    async def meanwhile(request, zone, **kw):
+        if zone == "writes":  # after the key was read, before the write
+            with SyncSessionLocal() as s:
+                s.execute(update(User).where(User.id == uid).values(quota_period_end=datetime.now(UTC)))
+                s.commit()
+        await real(request, zone=zone, **kw)
+
+    monkeypatch.setattr("src.api.v1.scraper_create.rate_limit", meanwhile)
+    r = await _post(client, auth, _body(county))
+    assert _code(r) == (402, "not_entitled"), r.text
+    assert len(_rows(uid)) == 10
+
+
 async def test_the_account_budget_is_shared_and_never_hides_a_replay(
         client, db, business_user, county, monkeypatch):
     monkeypatch.setitem(_ZONES, "writes", (1, 60))
@@ -289,3 +316,26 @@ async def test_a_created_scraper_can_be_started(client, db, business_user, count
     r = await client.post(f"/api/v1/scrapers/{sid}/runs",
                           headers={**auth, "Idempotency-Key": _idem()})
     assert (r.status_code, r.json()["trigger"]) == (201, "api"), r.text
+
+
+@pytest.mark.parametrize("change, code", [("revoke", 401), ("sign_out", 401), ("downgrade", 403)])
+async def test_a_key_that_stopped_working_while_the_request_waited_creates_nothing(
+        client, db, business_user, county, monkeypatch, change, code):
+    from src.api.middleware.rate_limit import rate_limit as real
+
+    auth, uid = await _key(db, business_user), business_user.id
+
+    async def meanwhile(request, zone, **kw):
+        if zone == "writes":  # the last wait before the write
+            with SyncSessionLocal() as s:
+                s.execute(text({"revoke": "UPDATE api_keys SET revoked_at = now() WHERE user_id = :u",
+                                "sign_out": "UPDATE users SET credential_generation = credential_generation + 1 "
+                                            "WHERE id = :u",
+                                "downgrade": "UPDATE users SET plan = 'starter' WHERE id = :u"}[change]), {"u": uid})
+                s.commit()
+        await real(request, zone=zone, **kw)
+
+    monkeypatch.setattr("src.api.v1.scraper_create.rate_limit", meanwhile)
+    r = await _post(client, auth, _body(county))
+    assert r.status_code == code, r.text
+    assert _rows(uid) == []

@@ -56,6 +56,7 @@ V1_SLOW_RATIO = 0.10
 OP_MIN_5XX, OP_5XX_RATIO = 3, 0.50  # one operation over an hour: broken even at low traffic
 WEBHOOK_MIN_ATTEMPTS, WEBHOOK_FAIL_RATIO = 20, 0.50  # over an hour, AND
 WEBHOOK_FAILING_ACCOUNTS = 3  # this many began failing in it: one dead receiver is its owner's
+WEBHOOK_NONE_MIN = 5  # attempts in an hour with not one delivered, for two or more accounts
 WEBHOOK_WAIT_MAX_S = {"event": 300, "delivery": 600}  # src/workers/webhooks.backlog_ages
 
 _local_last: dict[tuple[str, str], float] = {}
@@ -149,6 +150,13 @@ def _public_api_hour(long: dict[str, int], hooks: dict[str, int] | None) -> list
                        f"{long['wh_unreadable']} webhook attempt(s) in the last hour failed because the "
                        "stored URL or signing secret could not be read. Check the worker's encryption keys."))
     sent, ok = long.get("wh", 0), long.get("wh_ok", 0)
+    failing = (hooks or {}).get("failing_accounts", 0)
+    if sent >= WEBHOOK_NONE_MIN and not ok and failing >= 2:
+        # With few customers the rule below never has enough accounts, and after an hour none is new.
+        alerts.append(("P1", "webhook_none_delivered", "No webhook delivered in the last hour",
+                       f"All {sent} webhook attempts of the last hour failed, for {failing} accounts. "
+                       "Check the webhooks worker's network, DNS and TLS."))
+        return alerts
     started = (hooks or {}).get("newly_failing_accounts", 0)
     if (sent >= WEBHOOK_MIN_ATTEMPTS and (sent - ok) / sent > WEBHOOK_FAIL_RATIO
             and started >= WEBHOOK_FAILING_ACCOUNTS):
