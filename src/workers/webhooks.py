@@ -333,7 +333,7 @@ _MISSED = {
                                                   WHEN 'failed' THEN 'run.failed' ELSE 'run.cancelled' END)
                AND NOT EXISTS (SELECT 1 FROM webhook_events v WHERE v.user_id = j.user_id
                                 AND v.source_id = j.id AND v.type LIKE 'run.%')
-             LIMIT 200)""",
+             GROUP BY j.id ORDER BY j.finished_at LIMIT 200)""",
     "batch_runs": """
         UPDATE batch_runs SET status = status WHERE id IN (
             SELECT b.id FROM webhook_endpoints e JOIN batch_runs b ON b.user_id = e.user_id
@@ -343,7 +343,7 @@ _MISSED = {
                AND e.event_types ? (CASE b.status WHEN 'failed' THEN 'batch.failed' ELSE 'batch.completed' END)
                AND NOT EXISTS (SELECT 1 FROM webhook_events v WHERE v.user_id = b.user_id
                                 AND v.source_id = b.id AND v.type LIKE 'batch.%')
-             LIMIT 200)""",
+             GROUP BY b.id ORDER BY b.completed_at LIMIT 200)""",
 }
 
 
@@ -545,6 +545,8 @@ def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str 
     learned: dict = {"enabled": False, "disabled_reason": disable} if disable else {}
     if current and (disable or (None if ok else since) != endpoint.failing_since):
         learned["failing_since"] = None if ok else since
+    if current and not ok and code != "endpoint_unreadable":  # that one has its own alert
+        learned["last_failed_at"] = now
     if unchanged and attempt.took is not None:  # a test counts: it says how fast the server is
         if attempt.took >= SLOW_S:
             learned["slow_until"] = now + SLOW_FOR
@@ -662,7 +664,7 @@ def last_hour(until: datetime) -> dict[str, int]:
             SELECT (SELECT count(*) FROM webhook_events
                      WHERE created_at >= :until - interval '1 hour' AND created_at < :until AND type <> :test) AS events,
                    count(*) AS failing_endpoints,
-                   count(DISTINCT user_id) AS failing_accounts,
+                   count(DISTINCT user_id) FILTER (WHERE last_failed_at >= :until - interval '1 hour') AS failing_accounts,
                    count(DISTINCT user_id) FILTER (
                        WHERE failing_since >= :until - interval '1 hour' AND failing_since < :until) AS newly_failing_accounts
               FROM webhook_endpoints WHERE enabled AND failing_since IS NOT NULL

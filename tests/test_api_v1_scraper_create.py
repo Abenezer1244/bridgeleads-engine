@@ -247,6 +247,33 @@ async def test_the_plan_in_force_caps_counties_even_in_audit_mode(
     assert len(_rows(uid)) == 10
 
 
+async def test_a_downgrade_that_lands_while_the_request_waits_caps_it(
+        client, db, business_user, county, monkeypatch):
+    from src.api.middleware.rate_limit import rate_limit as real
+
+    uid, auth, now = business_user.id, await _key(db, business_user), datetime.now(UTC)
+    for i in range(10):
+        db.add(ScraperConfig(id=str(uuid.uuid4()), user_id=uid, name=f"c{i}", county=f"cap{i}",
+                             state="WA", record_type="probate", fields={}, enrichment={},
+                             schedule={"frequency": "manual"}, deliver={}))
+    await db.execute(update(User).where(User.id == uid).values(
+        plan="agency", pending_plan="business", quota_anchor_at=now - timedelta(days=30),
+        quota_period_start=now - timedelta(days=30), quota_period_end=now + timedelta(hours=1)))
+    await db.commit()
+
+    async def meanwhile(request, zone, **kw):
+        if zone == "writes":  # after the key was read, before the write
+            with SyncSessionLocal() as s:
+                s.execute(update(User).where(User.id == uid).values(quota_period_end=datetime.now(UTC)))
+                s.commit()
+        await real(request, zone=zone, **kw)
+
+    monkeypatch.setattr("src.api.v1.scraper_create.rate_limit", meanwhile)
+    r = await _post(client, auth, _body(county))
+    assert _code(r) == (402, "not_entitled"), r.text
+    assert len(_rows(uid)) == 10
+
+
 async def test_the_account_budget_is_shared_and_never_hides_a_replay(
         client, db, business_user, county, monkeypatch):
     monkeypatch.setitem(_ZONES, "writes", (1, 60))

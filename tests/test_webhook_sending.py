@@ -317,6 +317,8 @@ def test_a_failed_attempt_waits_and_never_leaks(
     with sync_engine.connect() as c:
         assert c.execute(text("SELECT failing_since IS NOT NULL AND enabled FROM webhook_endpoints "
                               "WHERE id = :e"), {"e": ep}).scalar()
+        assert c.execute(text("SELECT last_failed_at IS NOT NULL FROM webhook_endpoints WHERE id = :e"),
+                         {"e": ep}).scalar() is (error != "endpoint_unreadable")
     assert caplog.records and "S3NTINEL" not in caplog.text
 
 
@@ -1076,3 +1078,20 @@ def test_a_run_that_ended_without_an_event_gets_one(accounts, queued):
     assert got == {missed} and not got & {old, failed, before}
     W.dispatch_webhooks()
     assert len(queued) == 1
+
+
+def test_the_sweeps_limit_counts_runs_not_endpoints_and_takes_the_oldest(accounts, queued, monkeypatch):
+    from src.db.models import Job, ScraperConfig
+
+    uid, now = accounts(), datetime.now(UTC)
+    cid = _add(ScraperConfig(user_id=uid, name="m", county="king", state="WA", record_type="probate",
+                             fields=[], enrichment=[], schedule={}, deliver={}))
+    runs = [_add(Job(user_id=uid, scraper_config_id=cid, status="done", trigger="manual",
+                     finished_at=now - timedelta(minutes=m))) for m in (5, 9, 15)]
+    for _ in range(3):
+        _endpoint(uid)
+    monkeypatch.setattr(W, "_MISSED", {k: v.replace("LIMIT 200", "LIMIT 2") for k, v in W._MISSED.items()})
+    assert W.republish_missed_events() == 2
+    with sync_engine.connect() as c:
+        assert set(c.execute(text("SELECT source_id::text FROM webhook_events WHERE user_id = :u"),
+                             {"u": uid}).scalars()) == set(runs[1:])

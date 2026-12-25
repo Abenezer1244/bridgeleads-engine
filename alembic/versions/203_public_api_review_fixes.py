@@ -10,6 +10,9 @@
 3. webhook_events.created_at was the start of the run's transaction, so an endpoint added
    before the run ended could look newer than its event and get nothing.
 
+4. webhook_endpoints.last_failed_at, so an hour's alert counts who failed in that hour and not
+   an endpoint that failed yesterday and has had nothing to send since.
+
 Runs write jobs and results in one transaction, so the tables are locked together or not at
 all, never waiting for one while holding another: that could deadlock with a customer's run.
 
@@ -17,6 +20,7 @@ Revision ID: 203
 Revises: 202
 Create Date: 2026-12-24
 """
+import sqlalchemy as sa
 from alembic import op
 from sqlalchemy import text
 
@@ -33,13 +37,13 @@ _REPUBLISH = {
 
 
 def _lock(mode: str) -> None:
-    """All four tables at one instant, tried for up to a minute."""
+    """All the tables at one instant, tried for up to a minute."""
     op.execute(text(f"""
         DO $$
         BEGIN
             FOR i IN 1..600 LOOP
                 BEGIN
-                    LOCK TABLE public.webhook_events IN ACCESS EXCLUSIVE MODE NOWAIT;
+                    LOCK TABLE public.webhook_events, public.webhook_endpoints IN ACCESS EXCLUSIVE MODE NOWAIT;
                     LOCK TABLE public.results, public.jobs, public.batch_runs IN {mode} MODE NOWAIT;
                     RETURN;
                 EXCEPTION WHEN lock_not_available THEN  -- gives back whichever it did get
@@ -56,14 +60,12 @@ def upgrade() -> None:
     op.get_bind().exec_driver_sql(r"""
         CREATE FUNCTION public.readable_enrichment_data() RETURNS trigger
         LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
-        DECLARE v text := NEW.enrichment_data::text;
         BEGIN
-            -- An even run of backslashes before it: the escape itself, not the text "\u0000".
-            v := regexp_replace(v, '(?<!\\)((?:\\\\)*)\\u0000', '\1', 'g');
-            IF NOT pg_input_is_valid(v, 'jsonb') THEN  -- half a surrogate pair
-                v := regexp_replace(v, '(?<!\\)((?:\\\\)*)\\u[dD][89a-fA-F][0-9a-fA-F]{2}', '\1', 'g');
-            END IF;
-            NEW.enrichment_data := v::json;
+            -- Kept: an escaped backslash (so the text "\u0000" survives) and a whole surrogate
+            -- pair. The longest match wins, so only a NUL or half a pair is dropped.
+            NEW.enrichment_data := regexp_replace(NEW.enrichment_data::text,
+                '(\\\\|\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2})'
+                '|\\u(?:0000|[dD][89a-fA-F][0-9a-fA-F]{2})', '\1', 'g')::json;
             RETURN NEW;
         END
         $fn$;
@@ -76,10 +78,19 @@ def upgrade() -> None:
         op.execute(text(f"CREATE TRIGGER {table}_webhook_event_again AFTER UPDATE OF status ON public.{table} "
                         f"FOR EACH ROW WHEN ({_AGAIN} AND {ended}) EXECUTE FUNCTION public.publish_webhook_event()"))
     op.execute("ALTER TABLE public.webhook_events ALTER COLUMN created_at SET DEFAULT clock_timestamp()")
+    op.add_column("webhook_endpoints", sa.Column("last_failed_at", sa.DateTime(timezone=True)))
+    op.execute("""
+        DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bridgeleads_system') THEN
+                GRANT UPDATE (last_failed_at) ON public.webhook_endpoints TO bridgeleads_system;
+            END IF;
+        END $$;
+    """)
 
 
 def downgrade() -> None:
     _lock("ACCESS EXCLUSIVE")
+    op.drop_column("webhook_endpoints", "last_failed_at")
     op.execute("ALTER TABLE public.webhook_events ALTER COLUMN created_at SET DEFAULT now()")
     for table in _REPUBLISH:
         op.execute(f"DROP TRIGGER IF EXISTS {table}_webhook_event_again ON public.{table}")

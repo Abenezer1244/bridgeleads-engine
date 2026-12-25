@@ -195,7 +195,7 @@ async def _create(db, auth: pk.AuthenticatedKey, body: ScraperCreate, request: R
                     record_type=body.record_type, schedule=schedule, doc_types=body.doc_types,
                     include_living_owner_tod=body.include_living_owner_tod),
                 request,
-                plan=effective_plan(auth.user, auth.at), require_enforcement=True,
+                plan=effective_plan(auth.user), require_enforcement=True,
                 idempotency_key=key, request_fingerprint=fingerprint)
     except HTTPException as exc:
         raise _refusal(exc) from None

@@ -538,7 +538,7 @@ def test_runtime_roles_can_end_runs_but_never_write_events(conn, order):
             _app_manages_its_own_endpoints(conn, uid, theirs, denied)
         if not app:
             _walk_a_delivery(conn, uid, jid)
-            conn.execute(text("UPDATE webhook_endpoints SET enabled = false, disabled_reason = 'failing', slow_until = now() "
+            conn.execute(text("UPDATE webhook_endpoints SET enabled = false, disabled_reason = 'failing', slow_until = now(), last_failed_at = now() "
                               "WHERE id = :e"), {"e": mine})
         conn.execute(text("RESET ROLE"))
         # Both roles switched it off: the trigger cancelled what it owed, under forced RLS.
@@ -608,7 +608,10 @@ def test_an_event_is_dated_when_it_happened_not_when_its_transaction_began(conn)
     (r'{"a": "\\u0000"}', {"a": r"\u0000"}),       # the text, not the escape
     (r'{"a": "\\\u0000z"}', {"a": "\\z"}),
     (r'{"a": "\ud83d\ude00"}', {"a": "\U0001f600"}),   # a whole pair is an emoji
-    (r'{"a": "p\ud83dq"}', {"a": "pq"})])
+    (r'{"a": "p\ud83dq"}', {"a": "pq"}),
+    (r'{"a": "\ud83d\ude00\ud800", "b": "\uD83D\uDE00"}', {"a": "\U0001f600", "b": "\U0001f600"}),  # its neighbours stay
+    (r'{"a": "\ude00\ud83d\ud83d\ude00\u0000"}', {"a": "\U0001f600"}),
+    (r'{"a": "\\ud83d\ude00"}', {"a": r"\ud83d"})])
 def test_a_lead_is_never_stored_with_text_the_database_cannot_read(conn, stored, kept):
     uid = _user(conn)
     jid = _job(conn, uid, _config(conn, uid), status="done")
