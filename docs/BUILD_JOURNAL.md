@@ -21,15 +21,32 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ## 2026-12-25 — Public API: final review, still switched off
 
-**Built / Shipped:** migration 202 (slow webhook receivers get a lane of their own; four sender processes) with a load-test harness, and migration 203 with the fixes from the final review.
+**Built / Shipped:** migration 202 (slow webhook receivers get a lane of their own; four sender processes) with a load-test harness, and migration 205 with the fixes from the final review.
 
 **Tried / Decided:** a migration that touches several live tables takes all its locks at once or none (`NOWAIT`, retried), so it cannot deadlock with a run. A plan check reads the plan in force at the write, not at sign-in. A run whose event was not recorded is recorded again within minutes, dated when the run ended.
 
 **Failed / Blocked:** Codex declined the security half of the webhook review; a separate Claude reviewer did it.
 
-**Facts learned:** `json` columns accept escapes that `->>` then refuses, so 203 cleans `results.enrichment_data` on write. Postgres `now()` is the transaction's start: a timestamp compared across transactions needs `clock_timestamp()`.
+**Facts learned:** `json` columns accept escapes that `->>` then refuses, so 205 cleans `results.enrichment_data` on write. Postgres `now()` is the transaction's start: a timestamp compared across transactions needs `clock_timestamp()`.
 
 **Pending / Handoff:** enabling the API needs the owner's go-ahead, the legal pages, and the rollout prerequisites.
+
+---
+
+## 2026-12-25 — Reliability fixes across billing, sign-in, delivery and webhooks
+
+**Built:** BE branch `fix/review-findings`, migrations 203 and 204. Each part had a Codex plan check and review.
+- **Billing/quota:** the account follows the larger of two live subscriptions, whatever order Stripe's events arrive in; a run is settled against the window current once the users row is held.
+- **Requests:** no database connection is held while a password is checked or a photo is read; a CSV download has a deadline per piece and in total; live-log admission answers 503 when Redis cannot.
+- **Run delivery:** `jobs.delivery_channels` (203) is set with `done` and names what the run still has to queue; each channel leaves it once queued, and `queue_missed_deliveries` queues the rest (every 5 minutes, for a day).
+- **Dialer:** the claim commits with its outbox rows, the cap counts sendable leads only, and the destination is read again before a send.
+- **Webhooks:** an event names its recipients when it is recorded (204, `webhook_endpoints.activation`), so switching an endpoint off and on, or adding a type, never sends what came before.
+
+**Tried / Decided:** ordinary account locks are now `FOR NO KEY UPDATE`: they still exclude each other but no longer block a foreign-key check or the webhook trigger (250 ms limit). Account deletion and email change (a unique column) keep `FOR UPDATE`. A customer's server is never called under a row lock. Delivery stays at-least-once.
+
+**Failed / Caught in review:** the first delivery mark was cleared even when the broker refused the message; the first per-account sign-in count could expire apart from the total it was part of. Both redone.
+
+**Facts learned:** a role created after migration 186 had no policy on `shared_scrapes`; the provisioning scripts now set it. Role tests skip on a cluster that already has the runtime roles, so run them on a fresh one.
 
 ---
 

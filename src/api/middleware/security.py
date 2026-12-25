@@ -586,6 +586,8 @@ class SecurityHeadersMiddleware:
 # is NullPool, so each insert is a direct DB connection; a login storm must
 # not contend requests for connections.
 _audit_tasks: set = set()
+# Past this many waiting (the database is slower than the events), the log line stands alone.
+_AUDIT_PENDING_MAX = 1000
 _audit_semaphore = None  # created lazily on the running loop
 
 
@@ -654,7 +656,12 @@ def audit_log(request: Request, event: str, user_id: str | None = None, detail: 
     try:
         import asyncio
 
-        task = asyncio.get_running_loop().create_task(
+        loop = asyncio.get_running_loop()
+        if len(_audit_tasks) >= _AUDIT_PENDING_MAX:
+            _logger.warning("AUDIT event=%s not saved to the history: %d writes are waiting",
+                            clean_text(event), len(_audit_tasks))
+            return
+        task = loop.create_task(
             _persist_audit_event(
                 clean_text(event),
                 user_id,

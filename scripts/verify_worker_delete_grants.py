@@ -48,6 +48,7 @@ REQUIRED_DELETE_TABLES = (
     "pending_skip_trace_rows",  # O-D: the claim's lost-race withdrawal
     "webhook_events",  # 196: 30-day webhook history purge
     "webhook_requests",  # 200: the same purge
+    "shared_scrapes",  # 186: expired county scrapes
 )
 ROLE = "bridgeleads_system"
 

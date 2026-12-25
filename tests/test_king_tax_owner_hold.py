@@ -304,6 +304,7 @@ async def test_an_unreadable_holder_never_fails_the_hold_step(db, business_user)
     first = await _job(db, business_user, cfg)
     holder = await _add(db, business_user, first)
     _hold(first, business_user)
+    await db.execute(text("SET LOCAL session_replication_role = replica"))  # a row from before 205 cleaned them
     await db.execute(text("UPDATE results SET enrichment_data = CAST(:d AS json) WHERE id = :i"),
                      {"d": '{"bad": "a\\u0000b", "delivery_excluded_reason": "not_qualified"}',
                       "i": holder})

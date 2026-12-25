@@ -7,27 +7,25 @@
 2. 197's trigger gives up after 250 ms rather than hold up a run, and the event was lost. Two
    more triggers let src/workers/webhooks.py ask again: a no-change status update under
    app.webhook_republish. The unique (user, type, source) keeps it to one event, and
-   it is dated when the run ended: an endpoint added since is not sent it.
-3. webhook_events.created_at was the start of the run's transaction, so an endpoint added
-   before the run ended could look newer than its event and get nothing. An endpoint's was the
-   start of its own, before the wait for the account's lock.
-
+   it is dated when the run ended.
+3. webhook_endpoints.wanted_since: since when an endpoint has been on with the types it has. An
+   event recorded late goes only to those that already wanted it when the run ended, as 204
+   promises for the others.
 4. webhook_endpoints.last_failed_at, so an hour's alert counts who failed in that hour and not
    an endpoint that failed yesterday and has had nothing to send since.
 
 Runs write jobs and results in one transaction, so the tables are locked together or not at
 all, never waiting for one while holding another: that could deadlock with a customer's run.
 
-Revision ID: 203
-Revises: 202
-Create Date: 2026-12-24
+Revision ID: 205
+Revises: 204
+Create Date: 2026-12-25
 """
-import sqlalchemy as sa
 from alembic import op
 from sqlalchemy import text
 
-revision = "203"
-down_revision = "202"
+revision = "205"
+down_revision = "204"
 branch_labels = None
 depends_on = None
 
@@ -52,7 +50,7 @@ def _lock(mode: str) -> None:
                     PERFORM pg_sleep(0.1);
                 END;
             END LOOP;
-            RAISE EXCEPTION 'migration 203: the tables stayed busy for a minute; run it again';
+            RAISE EXCEPTION 'migration 205: the tables stayed busy for a minute; run it again';
         END $$;
     """))
 
@@ -79,14 +77,32 @@ def upgrade() -> None:
     for table, ended in _REPUBLISH.items():
         op.execute(text(f"CREATE TRIGGER {table}_webhook_event_again AFTER UPDATE OF status ON public.{table} "
                         f"FOR EACH ROW WHEN ({_AGAIN} AND {ended}) EXECUTE FUNCTION public.publish_webhook_event()"))
-    for table in ("webhook_events", "webhook_endpoints"):
-        op.execute(f"ALTER TABLE public.{table} ALTER COLUMN created_at SET DEFAULT clock_timestamp()")
+    op.execute(text("""
+        ALTER TABLE public.webhook_endpoints
+            ADD COLUMN last_failed_at timestamptz,
+            ADD COLUMN wanted_since timestamptz NOT NULL DEFAULT clock_timestamp();
+        CREATE FUNCTION public.webhook_wanted_since() RETURNS trigger
+        LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+        BEGIN
+            NEW.wanted_since := clock_timestamp();
+            RETURN NEW;
+        END
+        $fn$;
+        REVOKE ALL ON FUNCTION public.webhook_wanted_since() FROM PUBLIC;
+        CREATE TRIGGER webhook_endpoints_wanted_since BEFORE UPDATE OF enabled, event_types
+            ON public.webhook_endpoints FOR EACH ROW
+            WHEN (OLD.enabled <> NEW.enabled OR OLD.event_types <> NEW.event_types)
+            EXECUTE FUNCTION public.webhook_wanted_since();
+    """))
     op.execute(text("""
         CREATE FUNCTION public.date_republished_event() RETURNS trigger
         LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
         BEGIN
             NEW.created_at := coalesce(NEW.data ->> 'finished_at', NEW.data ->> 'completed_at',
                                        NEW.created_at::text)::timestamptz;
+            NEW.recipients := ARRAY(SELECT e.activation FROM public.webhook_endpoints e
+                                     WHERE e.user_id = NEW.user_id AND e.activation = ANY (NEW.recipients)
+                                       AND e.wanted_since <= NEW.created_at);
             RETURN NEW;
         END
         $fn$;
@@ -94,7 +110,6 @@ def upgrade() -> None:
             WHEN (current_setting('app.webhook_republish', true) = 'on')
             EXECUTE FUNCTION public.date_republished_event();
     """))
-    op.add_column("webhook_endpoints", sa.Column("last_failed_at", sa.DateTime(timezone=True)))
     op.execute("""
         DO $$ BEGIN
             IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bridgeleads_system') THEN
@@ -106,11 +121,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     _lock("ACCESS EXCLUSIVE")
-    op.drop_column("webhook_endpoints", "last_failed_at")
     op.execute("DROP TRIGGER IF EXISTS webhook_events_republished ON public.webhook_events")
     op.execute("DROP FUNCTION IF EXISTS public.date_republished_event()")
-    for table in ("webhook_events", "webhook_endpoints"):
-        op.execute(f"ALTER TABLE public.{table} ALTER COLUMN created_at SET DEFAULT now()")
+    op.execute("DROP TRIGGER IF EXISTS webhook_endpoints_wanted_since ON public.webhook_endpoints")
+    op.execute("DROP FUNCTION IF EXISTS public.webhook_wanted_since()")
+    op.execute("ALTER TABLE public.webhook_endpoints DROP COLUMN last_failed_at, DROP COLUMN wanted_since")
     for table in _REPUBLISH:
         op.execute(f"DROP TRIGGER IF EXISTS {table}_webhook_event_again ON public.{table}")
     op.execute("DROP TRIGGER IF EXISTS results_readable_enrichment_data ON public.results")

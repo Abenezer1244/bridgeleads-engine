@@ -5,10 +5,10 @@ import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 import src.workers.dialer_outbox as outbox
-from src.db.models import DialerDelivery, User
+from src.db.models import DialerDelivery, Job, User
 from src.workers.scheduler_helpers import dialer as sweep
 from tests.test_privacy_authorize import _keyring  # noqa: F401 -- autouse keyring
 from tests.test_privacy_dialer_outbox import _outbox, _states
@@ -218,3 +218,48 @@ def test_the_sweep_survives_a_redrive_failure(monkeypatch):
     monkeypatch.setattr(scheduler, "_dialer_push_sweep_impl", lambda: ran.append(1))
     scheduler.dialer_push_sweep()
     assert ran == [1]
+
+
+# ── The sweep's claim and what it promises are one transaction ────────────────
+
+async def _sweep_state(db, job) -> tuple[bool, int]:
+    db.expire_all()
+    claimed = (await db.execute(select(Job.dialer_pushed_at).where(Job.id == job))).scalar()
+    return claimed is not None, len(await _states(db, job))
+
+
+async def test_a_worker_killed_before_the_rows_are_saved_does_not_lose_the_push(
+        db, business_user, published, monkeypatch):
+    job, ids = await _outbox(db, business_user, *PEOPLE)
+    await db.execute(delete(DialerDelivery).where(DialerDelivery.job_id == job))
+    await db.commit()
+
+    def killed(*args):
+        raise SystemExit
+
+    with monkeypatch.context() as m:
+        m.setattr(sweep, "_materialize_dialer_outbox", killed)
+        with pytest.raises(SystemExit):
+            sweep._dialer_push_sweep_impl()
+    assert await _sweep_state(db, job) == (False, 0)
+    sweep._dialer_push_sweep_impl()
+    assert await _sweep_state(db, job) == (True, len(ids))
+    assert published == [job]
+
+
+async def test_a_drain_that_could_not_be_queued_is_left_to_the_redrive(
+        db, business_user, published, monkeypatch):
+    job, ids = await _outbox(db, business_user, *PEOPLE)
+    await db.execute(delete(DialerDelivery).where(DialerDelivery.job_id == job))
+    await db.commit()
+
+    def broker_down(job_id):
+        raise ConnectionError("broker down")
+
+    with monkeypatch.context() as m:
+        m.setattr(outbox.process_dialer_outbox, "delay", broker_down)
+        sweep._dialer_push_sweep_impl()
+    assert await _sweep_state(db, job) == (True, len(ids))
+    await _set(db, job, touched_at=_ago(minutes=31))
+    sweep.redrive_stranded_dialer_rows()
+    assert published == [job]

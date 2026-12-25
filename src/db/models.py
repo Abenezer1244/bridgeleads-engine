@@ -23,7 +23,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, relationship, validates
 
 from src.config.constants import RUN_SCRAPE_TIME_LIMIT_S
@@ -587,8 +587,12 @@ class WebhookEndpoint(Base):
     disabled_reason = Column(String(32), nullable=True)
     failing_since = Column(DateTime(timezone=True), nullable=True)  # cleared by a success
     slow_until = Column(DateTime(timezone=True), nullable=True)  # 202: cleared by a quick answer
-    last_failed_at = Column(DateTime(timezone=True), nullable=True)  # 203: a real event's, for the hourly alert
-    created_at = Column(DateTime(timezone=True), server_default=func.clock_timestamp(), nullable=False)  # 203
+    last_failed_at = Column(DateTime(timezone=True), nullable=True)  # 205: a real event's, for the hourly alert
+    # 205: when it last became one that wants what it now wants (by a trigger).
+    wanted_since = Column(DateTime(timezone=True), server_default=func.clock_timestamp(), nullable=False)
+    # 204: new each time it is switched off (by a trigger); see WebhookEvent.recipients.
+    activation = Column(UUID(as_uuid=False), nullable=False, server_default=text("gen_random_uuid()"))
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class WebhookEvent(Base):
@@ -608,7 +612,9 @@ class WebhookEvent(Base):
     type = Column(String(32), nullable=False)
     source_id = Column(UUID(as_uuid=False), nullable=False)  # the job or batch run
     data = Column(JSONB, nullable=False)
-    created_at = Column(DateTime(timezone=True), server_default=func.clock_timestamp(), nullable=False)  # 203
+    # 204: the activations of the endpoints that were on and subscribed when it happened.
+    recipients = Column(ARRAY(UUID(as_uuid=False)), nullable=False, server_default=text("'{}'"))
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     fanned_out_at = Column(DateTime(timezone=True), nullable=True)
 
 
@@ -1175,6 +1181,11 @@ class Job(Base):
     # reserved_count-based behaviour they started under, the same deploy seam
     # migration 087 used.
     quota_period_start = Column(DateTime(timezone=True), nullable=True)
+    # Migration 203: set with 'done'. Each of constants.DELIVERY_CHANNELS leaves the list
+    # once queued, and the last takes the time with it; what is still owed past that time
+    # is queued by tasks.queue_missed_deliveries.
+    delivery_due_at = Column(DateTime(timezone=True), nullable=True)
+    delivery_channels = Column(ARRAY(Text), nullable=True)
     # Phase 5 (migration 039): set once the dialer-push sweep has handled this
     # job (after skip-trace settles). NULL = not yet evaluated; the sweep claims
     # only done jobs with a dialer_webhook_url whose skip-trace is settled and

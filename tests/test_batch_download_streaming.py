@@ -42,7 +42,13 @@ async def run(db, starter_user, scraper_config):
 
 
 async def _body(response) -> bytes:
-    return b"".join([chunk async for chunk in response.body_iterator])
+    got = []
+
+    async def send(message):
+        got.append(message.get("body", b""))
+
+    await response({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}, None, send)
+    return b"".join(got)
 
 
 async def test_the_file_is_the_one_the_whole_result_gives(run, monkeypatch):

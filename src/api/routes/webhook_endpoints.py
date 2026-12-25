@@ -87,7 +87,7 @@ async def create_webhook_endpoint(
     """Add an endpoint. The signing secret is in this response only."""
     user_id, generation = str(current_user.id), int(current_user.credential_generation or 0)
     _require_entitled(current_user)
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     await db.rollback()  # no transaction stays open across the DNS lookup
     try:
         await we.check_url(body.url)
@@ -150,7 +150,7 @@ async def rotate_webhook_secret(
     hours; a second rotation drops it at once."""
     user_id, generation = str(current_user.id), int(current_user.credential_generation or 0)
     _require_entitled(current_user)
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     try:
         endpoint, secret = await we.rotate_secret(db, user_id, str(endpoint_id),
                                                   by=generation)

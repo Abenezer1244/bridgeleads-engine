@@ -565,6 +565,7 @@ def deliver_dialer_push(self, job_id: str, result_ids: list[str], total: int) ->
             .join(User, User.id == Job.user_id)
             .where(Job.id == job_id,
                    func.lower(func.trim(User.plan)).in_(BUSINESS_FEATURES_PLANS))
+            .with_for_update(read=True, of=ScraperConfig)  # an edit waits for the hand-over below
         ).first()
         if row is None:
             _logger.info("Dialer push %s dropped: job, config or plan no longer eligible",
@@ -574,8 +575,23 @@ def deliver_dialer_push(self, job_id: str, result_ids: list[str], total: int) ->
         deliver = config.deliver or {}
         connector = get_connector(deliver.get("dialer_type"))
         url = deliver.get("dialer_webhook_url")
-        if connector.uses_outbox or not url:
+        if connector.uses_outbox:
+            # The owner moved to a native dialer after the sweep claimed this job: the
+            # leads follow, since no later sweep looks at it again.
+            from src.workers.dialer_outbox import process_dialer_outbox
+            from src.workers.scheduler_helpers.dialer import _materialize_dialer_outbox
+
+            live = db.execute(select(Result.id).where(
+                Result.id.in_(result_ids), Result.job_id == job.id,
+                Result.user_id == job.user_id)).scalars().all()
+            _materialize_dialer_outbox(db, job, config, connector.VENDOR_ID,
+                                       [{"id": i} for i in live])
+            db.commit()
+            process_dialer_outbox.delay(job_id)
+            return {"status": "moved", "reason": "native_dialer"}
+        if not url:
             return {"status": "skipped", "reason": "no_generic_webhook"}
+        db.commit()  # the owner is not kept waiting while the rows load and go out
 
         snapshot = load_rule_snapshot(db)  # RuleSnapshotError -> retry (autoretry_for)
         rows = db.execute(
@@ -597,6 +613,10 @@ def deliver_dialer_push(self, job_id: str, result_ids: list[str], total: int) ->
             if authorize(snapshot, r, record_type=config.record_type, county=config.county,
                          state=config.state).deliverable
         ]
+        now_deliver = db.execute(select(ScraperConfig.deliver).where(
+            ScraperConfig.id == config.id, ScraperConfig.user_id == job.user_id)).scalar_one_or_none()
+        if now_deliver != deliver:  # saved while the rows loaded: start over with that one
+            raise self.retry(countdown=1)
         job_meta = {
             "job_id": str(job.id), "scraper_config_id": str(config.id),
             "scraper_name": config.name, "county": config.county, "state": config.state,

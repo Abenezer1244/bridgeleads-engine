@@ -458,6 +458,12 @@ CREATE POLICY webhook_requests_system ON public.webhook_requests
     FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
 -- end webhook_* (196)
 
+-- ── shared_scrapes (186): one county scrape for every account that asks; worker only.
+DROP POLICY IF EXISTS shared_scrapes_system ON public.shared_scrapes;
+CREATE POLICY shared_scrapes_system ON public.shared_scrapes
+    FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
+-- end shared_scrapes
+
 -- ── contact_lookup_* (101): the "look up contacts" action ledger ───────────
 --    Tenant tables the app reads and creates but never transitions. Explicit
 --    per-verb policies, never FOR ALL: the app's UPDATE right exists only on the

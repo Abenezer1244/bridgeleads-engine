@@ -471,6 +471,7 @@ async def create_scraper(
     dispatcher skips frequency="manual")."""
     await rate_limit(request, zone="writes", identifier=current_user.id)  # audit #3 S3-09
     config = await _build_scraper_config(db, current_user, body, request)
+    await db.commit()  # before the history says it happened
     _audit_config(request, "scraper_created", current_user.id, config)
     return ScraperConfigResponse.model_validate(config)
 
@@ -601,7 +602,7 @@ async def delete_scraper(
     # what makes this a delete: without it, a scraper deleted while paused came
     # back after the next upgrade and was scraped and billed (UX audit F-043).
     config.paused_reason = None
-    await db.flush()
+    await db.commit()  # before the history says it happened
     # M7: scraper-config changes were unaudited (audit checklist finding).
     audit_log(
         request, "scraper_deleted", current_user.id,
@@ -966,6 +967,7 @@ async def update_scraper(
     config.include_living_owner_tod = eff_include_living_owner_tod
     await db.flush()
     await db.refresh(config)
+    await db.commit()  # before the history says it happened
 
     audit_log(request, "scraper_updated", current_user.id, audit_detail)
     return ScraperConfigResponse.model_validate(config)
@@ -1058,6 +1060,7 @@ async def set_scraper_csv_layout(
     config.deliver = new_deliver
     await db.flush()
     await db.refresh(config)
+    await db.commit()  # before the history says it happened
 
     # Log allowlisted layout values only, never the deliver dict (it carries secrets)
     # and never an unexpected stored string (Codex P3).

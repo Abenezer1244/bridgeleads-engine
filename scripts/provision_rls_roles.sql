@@ -348,6 +348,7 @@ $verify_sys$;
 GRANT USAGE ON SCHEMA public TO bridgeleads_system;
 GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO bridgeleads_system;
 GRANT DELETE ON county_records TO bridgeleads_system;   -- scheduler_helpers/county.py retention only
+GRANT DELETE ON shared_scrapes TO bridgeleads_system;  -- 186: a day's copy, dropped once expired
 GRANT DELETE ON property_list_membership TO bridgeleads_system;  -- overlap rollup retention prune
 -- tasks.py releases THIS job's cross-job dedup claims when the export upload to
 -- R2 fails (no deliverable produced) so the never-delivered, unbilled leads

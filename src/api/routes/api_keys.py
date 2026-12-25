@@ -116,7 +116,7 @@ async def create_api_key(
     # Taken before any await: the mint is refused if a sign-out-everywhere lands meanwhile.
     user_id, generation = str(current_user.id), int(current_user.credential_generation or 0)
     _require_available()
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     try:
         key, token = await pk.mint_key(db, user_id, name=body.name, scopes=body.scopes,
                                        expires_at=body.expires_at, session_generation=generation)
@@ -142,7 +142,7 @@ async def rotate_api_key(
     stops working when this commits."""
     user_id, generation = str(current_user.id), int(current_user.credential_generation or 0)
     _require_available()
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     try:
         key, token = await pk.rotate_key(db, user_id, str(key_id), session_generation=generation)
     except pk.KeyRefusedError as exc:

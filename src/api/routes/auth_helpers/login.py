@@ -105,7 +105,7 @@ async def _login_attempt(
             await db.execute(
                 select(User)
                 .where(User.id == user_id)
-                .with_for_update()
+                .with_for_update(key_share=True)
                 .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
@@ -267,7 +267,7 @@ async def login_mfa_redeem(
     # between this check and the factor consume, so a stale challenge never spends
     # a code of a later enrollment. User row first, like every MFA writer (Codex).
     result = await db.execute(
-        select(User).where(User.id == user_id, User.is_active).with_for_update()
+        select(User).where(User.id == user_id, User.is_active).with_for_update(key_share=True)
     )
     user = result.scalar_one_or_none()
     challenge_cg = _challenge_generation(payload)
@@ -380,7 +380,7 @@ async def login_break_glass_redeem(
     try:
         await db.execute(text("SET LOCAL lock_timeout = '5s'"))
         result = await db.execute(
-            select(User).where(User.id == user_id, User.is_active).with_for_update()
+            select(User).where(User.id == user_id, User.is_active).with_for_update(key_share=True)
         )
         user = result.scalar_one_or_none()
         challenge_cg = _challenge_generation(payload)
@@ -658,6 +658,9 @@ async def refresh_tokens(
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
     if "cg" not in payload and cutoff_revokes(user.revoked_at, issued_at, payload):
         raise HTTPException(status_code=401, detail="Refresh token revoked")
+    # Only read so far: no connection is held through the Redis calls, nor while a
+    # request that lost the race waits for the winner's pair.
+    await db.commit()
     try:
         # This session was logged out, or burned by an earlier replay (A-1/A-5).
         if await TokenBlacklist.is_family_revoked(fam):
@@ -754,8 +757,11 @@ async def refresh_tokens(
         # Nothing was minted: a database that is busy or down must not spend the
         # token, or the client's retry is refused as a replay and, past the grace
         # window, burns the session. Its 401s (revoked, expired) keep the claim.
-        if is_database_lock_contention(exc) or is_database_unavailable(exc):
+        redis_down = isinstance(exc, _redis_exceptions.RedisError)  # its row is already ended
+        if redis_down or is_database_lock_contention(exc) or is_database_unavailable(exc):
             await _release_refresh_claim(jti, claim)
+        if redis_down:
+            raise revocation_unavailable_503() from None
         raise
     new_access, new_refresh = create_token_pair(
         user.id, amr=propagated_amr, auth_time=propagated_auth_time, fam=fam, cg=session_cg

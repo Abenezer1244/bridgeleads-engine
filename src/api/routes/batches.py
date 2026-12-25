@@ -22,7 +22,7 @@ from starlette.background import BackgroundTask
 
 from src.api.auth import CurrentUser
 from src.api.deps import get_rls_db
-from src.api.download_spool import ClosingStreamingResponse, DownloadSpool
+from src.api.download_spool import DownloadSpool, spooled_csv
 from src.api.download_tracking import mark_leads_downloaded
 from src.api.entitlements import (
     Violation,
@@ -1091,19 +1091,8 @@ async def _stream_run_csv(
     # Run-suffixed so files from different occurrences don't overwrite each other.
     filename = f"batch-{batch_id[:8]}-{run.id[:8]}.csv"
 
-    async def close_spool() -> None:
-        spool.close()
-
-    return ClosingStreamingResponse(
-        spool.chunks(),
-        on_close=close_spool,
-        media_type="text/csv",
-        # no-store: lead contacts in the file; both download routes' errors get it
-        # from no_store_errors().
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "no-store",
-        },
+    return spooled_csv(
+        spool, filename,
         # Both batch download routes come through here, so recording once at the
         # response covers them both. Stamped on the OWNER, not on the run's child
         # jobs: the combined CSV is a filtered, deduplicated selection across

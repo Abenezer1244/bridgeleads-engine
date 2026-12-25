@@ -382,8 +382,8 @@ def reservation_is_current_sql(
     has already renamed them, one through a correlated UPDATE ... FROM.
     """
     return (
-        f"(CASE WHEN {job_window} IS NOT NULL "
-        f"      THEN {job_window} = {user_window} AND NOT {rolling} "
+        f"(NOT {rolling} AND CASE WHEN {job_window} IS NOT NULL "
+        f"      THEN {job_window} = {user_window} "
         f"      ELSE date_trunc('month', {user_records_period_start} AT TIME ZONE 'UTC') "
         f"           = date_trunc('month', {job_reserved_at} AT TIME ZONE 'UTC') "
         f" END)"

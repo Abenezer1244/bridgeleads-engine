@@ -42,7 +42,7 @@ from src.api import sse_leases
 from src.api.auth import CurrentUser, get_auth_context
 from src.api.deps import get_db, get_rls_db
 from src.api.dialer_filters import dialer_ready_conditions
-from src.api.download_spool import ClosingStreamingResponse, DownloadSpool
+from src.api.download_spool import ClosingStreamingResponse, DownloadSpool, spooled_csv
 from src.api.entitlements import raise_plan_features, skip_trace_violation
 from src.api.errors import (
     is_database_lock_contention,
@@ -144,6 +144,7 @@ _DOWNLOAD_STREAM_ROWS = 500
 # Live log stream (GET /jobs/{id}/logs).
 _SSE_TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
 _SSE_MAX_DURATION_SECONDS = 1800
+_SSE_ADMISSION_SECONDS = 5  # a stream may wait this long for Redis to grant its slot
 _SSE_STATUS_CHECK_SECONDS = 60
 # How often the stream sends a comment line when the job is quiet.
 #
@@ -2481,7 +2482,17 @@ async def stream_logs(
     await db.commit()
 
     leased_at = time.monotonic()
-    admission = await sse_leases.acquire(user_id)
+    try:
+        async with asyncio.timeout(_SSE_ADMISSION_SECONDS):
+            admission = await sse_leases.acquire(user_id)
+    except (TimeoutError, _redis_exceptions.RedisError) as exc:
+        # A slot granted but never seen here expires on its own.
+        _logger.warning("sse admission unavailable job=%s: %s", job_id, type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Live logs are unavailable right now. The job is still running.",
+            headers={"Retry-After": "5"},
+        ) from None
     if not admission.admitted:
         _logger.info(
             "sse rejected user=%s job=%s active=%d cap=%d retry_after=%ds",
@@ -3126,9 +3137,6 @@ async def download_export(
                 spool.close()
                 raise
 
-            async def close_spool() -> None:
-                spool.close()
-
             # The two files must not be confused once they sit in a downloads folder.
             filename = (
                 f"bridgeleads_{job_id[:8]}_already_delivered.csv"
@@ -3140,18 +3148,8 @@ async def download_export(
 
             from src.api.download_tracking import mark_leads_downloaded
 
-            return ClosingStreamingResponse(
-                spool.chunks(),
-                on_close=close_spool,
-                media_type="text/csv",
-                headers={
-                    "Content-Disposition": f'attachment; filename="{filename}"',
-                    # no-store: the file is built LIVE (skip-trace phones, the scraper's
-                    # CSV layout). A cached copy served a stale file for an hour, e.g. the
-                    # old headers after a layout switch (local browser check, 2026-09-15),
-                    # and owner PII should not sit in a shared browser cache anyway.
-                    "Cache-Control": "no-store",
-                },
+            return spooled_csv(
+                spool, filename,
                 # Activation signal, recorded AFTER the bytes go out. As a background
                 # task it cannot turn a bookkeeping failure into a failed download,
                 # and it cannot be reached by the `except Exception -> 500` below.

@@ -306,29 +306,31 @@ def _dialer_push_sweep_impl() -> None:
 
         pushed = 0
         for job, config in candidates:
-            deliver = config.deliver or {}
-            connector = get_connector(deliver.get("dialer_type"))
-            url = deliver.get("dialer_webhook_url")
-            # The generic webhook connector needs a destination URL; outbox vendors
-            # (e.g. phoneburner) push from the dialer_deliveries outbox and have none.
-            if not connector.uses_outbox and not url:
-                continue  # defensive: SQL filter should already guarantee this
-            # DURABLE CLAIM BEFORE PUBLISH (at-most-once): atomically stamp
-            # dialer_pushed_at from NULL and COMMIT before enqueuing. This both
-            # serializes concurrent sweeps (only one UPDATE flips NULL->now) and
-            # closes the publish-before-commit window — if we enqueued first and
-            # then crashed pre-commit, the next sweep would re-push (Codex). A
-            # lost push after a successful claim is recoverable via manual export;
-            # a duplicate dialer import is not, so claim-first is the safe order.
-            claimed = db.execute(
-                update(Job)
-                .where(Job.id == job.id, Job.dialer_pushed_at.is_(None))
-                .values(dialer_pushed_at=datetime.now(UTC))
-            ).rowcount
-            db.commit()
-            if not claimed:
-                continue  # another sweep claimed it first
+            # ONE transaction per job: the claim (dialer_pushed_at from NULL, which only one
+            # of two concurrent sweeps can flip) commits together with what it promises.
+            # A native vendor's outbox rows are in it. A generic push is published just
+            # before it commits: a worker killed in between repeats the push on the next
+            # sweep, which the receiver drops by batch.id + external_id, where the other
+            # order lost it for good.
+            job_id = str(job.id)
             try:
+                claimed = db.execute(
+                    update(Job)
+                    .where(Job.id == job.id, Job.dialer_pushed_at.is_(None))
+                    .values(dialer_pushed_at=datetime.now(UTC))
+                ).rowcount
+                if not claimed:
+                    db.commit()
+                    continue  # another sweep claimed it first
+                # As saved now, and held: the transport is chosen by the destination the
+                # push will be sent to, not by one replaced since the candidates were read.
+                db.refresh(config, with_for_update={"read": True})
+                deliver = config.deliver or {}
+                connector = get_connector(deliver.get("dialer_type"))
+                # The generic connector needs a URL; outbox vendors have none.
+                if not connector.uses_outbox and not deliver.get("dialer_webhook_url"):
+                    db.rollback()
+                    continue
                 # NOT-known-DNC (include_unknown_dnc=True): skip-trace populates
                 # phone but leaves phone_dnc_flag NULL (Tracerfy returns no DNC),
                 # so a strict `IS FALSE` would match nothing and the feature would
@@ -354,70 +356,63 @@ def _dialer_push_sweep_impl() -> None:
                         Result.job_id == job.id, Result.user_id == job.user_id, *conds
                     )
                 ).scalar_one()
-                if total > 0:
-                    rows = db.execute(
+                rows: list[Result] = []
+                after = None
+                while total > 0:  # every page: the withheld ones are not in the total
+                    page = db.execute(
                         select(Result)
-                        .where(Result.job_id == job.id, Result.user_id == job.user_id, *conds)
+                        .where(Result.job_id == job.id, Result.user_id == job.user_id, *conds,
+                               *([Result.id > after] if after else []))
                         .order_by(Result.id)  # deterministic before LIMIT
                         .limit(DIALER_PUSH_CAP)
                     ).scalars().all()
                     # Authorized at selection (and again at send, by the task or the
-                    # outbox): a withheld or under-review row is not queued at all.
-                    allowed = [row for row in rows if authorize(
+                    # outbox): a withheld or under-review row is not queued at all, and
+                    # does not use up the cap.
+                    allowed = [row for row in page if authorize(
                         snapshot, row, record_type=config.record_type,
                         county=config.county, state=config.state).deliverable]
-                    total -= len(rows) - len(allowed)
-                    rows = allowed
+                    total -= len(page) - len(allowed)
+                    rows += allowed[:DIALER_PUSH_CAP - len(rows)]
+                    if len(page) < DIALER_PUSH_CAP:
+                        break
+                    after = page[-1].id
                 if total > 0 and rows:
-                    # Ids only: both transports re-read the row at send time.
-                    leads = [{"id": row.id} for row in rows]
-                    # Dispatch via the dialer connector seam (Thread 3).
+                    # Dispatch via the dialer connector seam (Thread 3). Ids only: both
+                    # transports re-read the row, the URL and the credentials at send time.
                     if connector.uses_outbox:
-                        # Native bulk-less vendor: materialize one durable outbox row
-                        # per lead (idempotent via UNIQUE(job_id,result_id)), then
-                        # drain via process_dialer_outbox — durable per-contact state
-                        # + replay. Credentials are NOT touched here; the transport
-                        # re-reads them from the DB at send time.
-                        _materialize_dialer_outbox(db, job, config, connector.VENDOR_ID, leads)
-                        db.commit()
-                        process_dialer_outbox.delay(str(job.id))
+                        # One durable row per lead (idempotent via UNIQUE(job_id, result_id)),
+                        # drained by process_dialer_outbox.
+                        _materialize_dialer_outbox(db, job, config, connector.VENDOR_ID,
+                                                   [{"id": row.id} for row in rows])
                     else:
-                        # Generic webhook: the message carries the selected row ids
-                        # only. deliver_dialer_push re-reads the rows, the URL and the
-                        # secret and authorizes each row against the privacy rules at
-                        # every attempt, then builds the same payload as before
+                        # deliver_dialer_push authorizes each row against the privacy rules
+                        # at every attempt, then builds the payload
                         # (build_dialer_push_payload, tests/test_dialer_connector_base.py).
                         deliver_dialer_push.delay(
-                            str(job.id), result_ids=[str(ld["id"]) for ld in leads],
-                            total=total)
-                    pushed += 1
-                    _logger.info(
-                        "Dialer push queued for job %s: %d of %d dialer-ready leads (%s)",
-                        job.id, len(leads), total, connector.VENDOR_ID,
-                    )
-                # Already claimed+committed above. A 0-lead job stays claimed so
-                # it isn't re-evaluated every sweep forever.
+                            job_id, result_ids=[str(row.id) for row in rows], total=total)
+                # A 0-lead job is claimed too, so it isn't re-evaluated every sweep forever.
+                db.commit()
             except Exception as exc:  # noqa: BLE001 — one bad job must not stall the sweep
-                # The enqueue is the LAST step in the try and only raises BEFORE
-                # the message is sent, so reaching here means nothing was pushed.
-                # Un-claim (dialer_pushed_at back to NULL) so a transient error
-                # retries next sweep — without reopening the duplicate-push window
-                # (a crash here leaves the claim set, which is the safe direction).
+                # The claim rolls back with everything else, so the next sweep retries.
                 # Never log the URL (token risk) or lead PII — message only.
-                try:
-                    db.rollback()
-                    db.execute(
-                        update(Job)
-                        .where(Job.id == job.id)
-                        .values(dialer_pushed_at=None)
-                    )
-                    db.commit()
-                except Exception:
-                    db.rollback()
+                db.rollback()
                 _logger.warning(
                     "Dialer push sweep: job %s failed (will retry next sweep): %s",
-                    job.id, str(exc)[:200],
+                    job_id, str(exc)[:200],
                 )
+                continue
+            if not (total > 0 and rows):
+                continue
+            if connector.uses_outbox:
+                try:
+                    process_dialer_outbox.delay(job_id)
+                except Exception as exc:  # noqa: BLE001 — the rows are committed
+                    _logger.warning("Dialer push sweep: drain of job %s not queued, the "
+                                    "redrive will send it (%s)", job_id, type(exc).__name__)
+            pushed += 1
+            _logger.info("Dialer push queued for job %s: %d of %d dialer-ready leads (%s)",
+                         job_id, len(rows), total, connector.VENDOR_ID)
 
         if pushed:
             _logger.info("Dialer push sweep: enqueued %d job push(es)", pushed)

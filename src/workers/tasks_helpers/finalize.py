@@ -9,6 +9,7 @@ done publish, email, webhook, dialer) stays there and runs only on
 here, by ``emit_job_completed``, so its detail is tested on real rows (UX 2d).
 """
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from enum import Enum
 
 from sqlalchemy import text as sa_text
@@ -24,6 +25,7 @@ from src.api.run_breakdown import (
     decide_snapshot,
     read_partition,
 )
+from src.config.constants import API_TRIGGER, DELIVERY_CHANNELS
 from src.db.models import Job
 from src.utils.logger import setup_logger
 from src.workers.tasks_helpers.status import (
@@ -241,7 +243,7 @@ def finalize_billing_and_done(
     # prevent. clock_timestamp() reads the wall clock at statement time, and
     # binding the single value into both statements makes the job anchor and
     # the user period agree by construction rather than by luck. (Codex)
-    _billed_at = db.execute(sa_text("SELECT clock_timestamp()")).scalar()
+    _billed_at = _billing_instant(db, job.user_id)
     billed_now = db.execute(
         sa_update(Job)
         .where(
@@ -323,7 +325,7 @@ def finalize_billing_and_done(
         # already zeroed — under-charging by exactly the reserved amount.
         #
         # jobs -> users lock order is preserved: this job's row was already
-        # locked by the billing CAS above, and FOR UPDATE OF u takes only
+        # locked by the billing CAS above, and FOR NO KEY UPDATE OF u takes only
         # the users row. Locking users first here would invert against a
         # concurrent watchdog re-run and deadlock.
         _settle = _settle_user_charge(db, job_id, billable_count, _billed_at)
@@ -334,13 +336,11 @@ def finalize_billing_and_done(
                 # The grant was charged to a window that has since rolled and
                 # been zeroed, so there is no charge left to net against. The
                 # leads are being delivered NOW, so the live window carries
-                # them in full rather than the customer receiving records
-                # nobody is charged for.
+                # them, up to its limit (see _settle_user_charge).
                 _logger.warning(
                     "Job %s: reservation of %d belongs to an earlier "
-                    "entitlement window — charging the full delivered count "
-                    "to the current one instead of netting a charge that has "
-                    "already rolled",
+                    "entitlement window — charging the delivery to the current "
+                    "one, up to its limit",
                     job_id, _reserved,
                 )
         if user_billed != 1:
@@ -415,11 +415,15 @@ def finalize_billing_and_done(
     # job billed-but-not-done (which a watchdog re-run would re-scrape and
     # re-export against a stale bill) or done-but-not-billed (Codex).
     display_count = int(billable_count)
+    owes = object_key and job.trigger != API_TRIGGER
     if not _set_status(
         db, job, "done",
         finished_at=_now(),
         record_count=display_count,
         export_key=object_key,
+        # With the bill: a worker that dies next still gets it delivered (203).
+        delivery_due_at=_now() + timedelta(minutes=10) if owes else None,
+        delivery_channels=list(DELIVERY_CHANNELS) if owes else None,
         commit=False,
         expected_started_at=attempt_token,
         **(_snapshot or {}),
@@ -509,12 +513,26 @@ def _fenced_exit(db, job_id: str, boot_user_id, attempt_token, where: str) -> Fi
     return FinalizeOutcome(FinalizeKind.LOST_OWNERSHIP)
 
 
+def _billing_instant(db, user_id) -> datetime:
+    """The database clock, read once the users row is HELD (S4-06): waiting for it across
+    the window's end would otherwise settle against the window that had already ended.
+    The caller holds the job row, so the jobs -> users lock order stands."""
+    db.execute(sa_text("SELECT 1 FROM users WHERE id = CAST(:u AS uuid) FOR NO KEY UPDATE"),
+               {"u": str(user_id)})
+    return db.execute(sa_text("SELECT clock_timestamp()")).scalar()
+
+
 def _settle_user_charge(db, job_id: str, billable_count: int, _billed_at):
     """Charge the user the delta between what was delivered and what the plan cap
     reserved, in the entitlement window the charge belongs to. The statement moved
     here verbatim from finalize_billing_and_done (see the comments above its call).
     Returns the RETURNING row, or None when the user counter did not move, which the
-    caller treats as a billing failure."""
+    caller treats as a billing failure.
+
+    A grant from a window that has since ended was zeroed with it, so the live window is
+    charged for the delivery, but only up to its limit: a downgrade applied by the same
+    rollover may leave less room than the ended window granted. What does not fit was
+    already counted there. Anything delivered beyond the grant is always charged."""
     return db.execute(
         sa_text(
             "WITH cur AS ("
@@ -528,7 +546,7 @@ def _settle_user_charge(db, job_id: str, billable_count: int, _billed_at):
             "         j.reserved_at AS job_reserved_at,"
             "         j.reserved_count AS job_reserved"
             "  FROM users u JOIN jobs j ON j.user_id = u.id"
-            "  WHERE j.id = :jid FOR UPDATE OF u"
+            "  WHERE j.id = :jid FOR NO KEY UPDATE OF u"
             "), w AS ("
             "  SELECT cur.*, " + window_cte_sql("", ":billed_at") + " FROM cur"
             "), s AS ("
@@ -542,7 +560,11 @@ def _settle_user_charge(db, job_id: str, billable_count: int, _billed_at):
             + "    THEN job_reserved ELSE 0 END AS applied_reserved"
             "  FROM w"
             ") UPDATE users u SET"
-            "    records_used = GREATEST(0, s.base + (:billable - s.applied_reserved)),"
+            "    records_used = CASE"
+            "      WHEN s.job_reserved > 0 AND s.applied_reserved = 0 AND s.eff_limit <> -1"
+            "      THEN s.base + GREATEST(:billable - s.job_reserved,"
+            "                             LEAST(:billable, GREATEST(0, s.eff_limit - s.base)))"
+            "      ELSE GREATEST(0, s.base + (:billable - s.applied_reserved)) END,"
             + window_set_sql("s")
             + "  FROM s WHERE u.id = s.id"
             "  RETURNING s.applied_reserved, s.job_reserved, s.rolling"

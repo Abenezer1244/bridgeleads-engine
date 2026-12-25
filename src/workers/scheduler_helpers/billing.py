@@ -286,7 +286,7 @@ def _reconcile_quota_periods_impl(subscription_lookup=None) -> dict[str, int]:
                 "        u.subscription_status, u.entitlement_grace_ends_at,"
                 "        u.entitlement_ends_at, CAST(:at AS timestamptz))"
                 "  ORDER BY u.id"
-                "  FOR UPDATE SKIP LOCKED"
+                "  FOR NO KEY UPDATE SKIP LOCKED"
                 "), w AS ("
                 "  SELECT cur.*, " + window_cte_sql("", ":at") + " FROM cur"
                 ") UPDATE users u SET"

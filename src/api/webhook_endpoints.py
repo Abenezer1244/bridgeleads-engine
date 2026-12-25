@@ -1,7 +1,7 @@
 """Customer webhook endpoints: create, list, change, delete, rotate the secret, history (P4c).
 
 One implementation for the dashboard routes and /api/v1. Callers commit. Every change
-takes the account row FOR UPDATE first (for an API key, the key next), then the endpoint: the order fan-out,
+takes the account row FOR NO KEY UPDATE first (an ending run can still record its event) (for an API key, the key next), then the endpoint: the order fan-out,
 retention and account deletion use (src/workers/webhooks.py).
 
 The URL can hold a credential, so nothing here ever returns more than its origin, and it

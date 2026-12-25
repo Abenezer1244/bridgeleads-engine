@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import text
 
 import src.privacy.authorize as authorize_mod
@@ -216,3 +217,90 @@ async def test_the_operator_backfill_skips_an_api_run(db, business_user, lookups
     out = capsys.readouterr().out
     assert f"{api[:8]:10} skipped: started through the API" in out
     assert f"{manual[:8]:10} skipped" not in out and manual[:8] in out
+
+
+def test_a_run_killed_right_after_done_is_still_delivered_once(make_job, monkeypatch):  # noqa: F811
+    """Billed and done, then the worker dies before queueing anything: the sweep does it."""
+    emails, hooks = [], []
+    monkeypatch.setattr(settings, "API_BASE_URL", "https://api.test.bridgeleads.io", raising=False)
+    monkeypatch.setattr(delivery.deliver_job_email, "delay", lambda **kw: emails.append(kw["job_id"]))
+    monkeypatch.setattr(wd.deliver_job_webhook, "delay", lambda *a, **kw: hooks.append(a[0]))
+
+    def due(job_id):
+        with SyncSessionLocal() as s:
+            return s.execute(text("SELECT status, delivery_due_at FROM jobs WHERE id = :j"),
+                             {"j": job_id}).one()
+
+    killed, clean, api = make_job(), make_job(), make_job()
+    for jid in (killed, clean, api):
+        _with_side_effects(jid)
+    _as_api(api)
+    with monkeypatch.context() as m:
+        def die(*args):
+            raise SoftTimeLimitExceeded()
+        m.setattr(tasks, "_announce_done", die)
+        tasks.run_scrape_job.apply(args=[killed])
+    assert due(killed).status == "done" and due(killed).delivery_due_at is not None
+    for jid in (clean, api):
+        assert tasks.run_scrape_job.apply(args=[jid]).successful()
+        assert tuple(due(jid)) == ("done", None)
+    assert emails == hooks == [clean]
+
+    assert tasks.queue_missed_deliveries() == 0, "its worker may still be at it"
+    with SyncSessionLocal() as s:
+        s.execute(text("UPDATE jobs SET delivery_due_at = now() WHERE id = :j"), {"j": killed})
+        s.commit()
+    assert tasks.queue_missed_deliveries() == 1
+    assert emails == hooks == [clean, killed]
+    assert due(killed).delivery_due_at is None
+    assert tasks.queue_missed_deliveries() == 0
+
+
+def test_a_channel_the_broker_refused_is_queued_later_and_the_other_only_once(make_job, monkeypatch):  # noqa: F811
+    emails, hooks = [], []
+    monkeypatch.setattr(settings, "API_BASE_URL", "https://api.test.bridgeleads.io", raising=False)
+    monkeypatch.setattr(delivery.deliver_job_email, "delay", lambda **kw: emails.append(kw["job_id"]))
+    job_id = make_job()
+    _with_side_effects(job_id)
+
+    def owed():
+        with SyncSessionLocal() as s:
+            return s.execute(text("SELECT delivery_channels FROM jobs WHERE id = :j"), {"j": job_id}).scalar()
+
+    def refused(*a, **kw):
+        raise ConnectionError("broker down")
+
+    def sweep():
+        with SyncSessionLocal() as s:
+            s.execute(text("UPDATE jobs SET delivery_due_at = now() WHERE id = :j "
+                           "AND delivery_due_at IS NOT NULL"), {"j": job_id})
+            s.commit()
+        return tasks.queue_missed_deliveries()
+
+    monkeypatch.setattr(wd.deliver_job_webhook, "delay", refused)
+    assert tasks.run_scrape_job.apply(args=[job_id]).successful()
+    assert (emails, owed()) == ([job_id], ["webhook"])
+    assert sweep() == 1 and owed() == ["webhook"]
+    monkeypatch.setattr(wd.deliver_job_webhook, "delay", lambda *a, **kw: hooks.append(a[0]))
+    assert sweep() == 1
+    assert (emails, hooks, owed()) == ([job_id], [job_id], [])
+    assert sweep() == 0
+    with SyncSessionLocal() as s:
+        told = s.execute(text("SELECT count(*) FROM job_logs WHERE job_id = :j "
+                              "AND message LIKE 'Webhook queue unavailable%'"), {"j": job_id}).scalar()
+    assert told == 1
+
+
+async def test_a_job_on_another_accounts_scraper_delivers_to_nobody(
+        db, starter_user, business_user, monkeypatch):
+    """Not reachable through the API; the database does not rule it out."""
+    from src.workers.tasks_helpers.status import delivery_snapshot
+
+    cfg = ScraperConfig(id=str(uuid.uuid4()), user_id=business_user.id, name="theirs", county="king",
+                        state="WA", record_type="probate", fields=["party_name"], enrichment=[],
+                        schedule={"frequency": "manual"}, deliver={"emails": ["them@test.bridgeleads.io"]})
+    db.add(cfg)
+    await db.commit()
+    with SyncSessionLocal() as s:
+        assert delivery_snapshot(s, cfg.id, business_user.id)[0]["emails"]
+        assert delivery_snapshot(s, cfg.id, starter_user.id) == ({}, 0, "starter")

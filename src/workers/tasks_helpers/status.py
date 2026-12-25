@@ -94,12 +94,13 @@ _RESERVATION_STILL_HELD = reservation_is_current_sql(
 _DELIVERY_TOKEN_TTL = 172800  # 48h — matches the prior presigned URL lifetime
 
 
-def delivery_snapshot(db, config_id) -> tuple[dict, int, str]:
+def delivery_snapshot(db, config_id, user_id) -> tuple[dict, int, str]:
     """A config's delivery destinations, its owner's credential generation and plan,
     read together in ONE statement right before a channel is sent, so a destination
     the owner removed and then signed out everywhere can never get a link carrying
     the new generation, and a plan change is seen (Codex). Nothing to deliver ({})
-    if the config is gone or the owner is inactive or being deleted."""
+    if the config is gone or not the job owner's (`user_id`), or the owner is inactive or
+    being deleted."""
     from sqlalchemy import select
 
     from src.db.models import ScraperConfig, User
@@ -107,7 +108,7 @@ def delivery_snapshot(db, config_id) -> tuple[dict, int, str]:
     row = db.execute(
         select(ScraperConfig.deliver, User.credential_generation, User.plan)
         .join(User, User.id == ScraperConfig.user_id)
-        .where(ScraperConfig.id == config_id, User.is_active, User.deletion_state.is_(None))
+        .where(ScraperConfig.id == config_id, ScraperConfig.user_id == user_id, User.is_active, User.deletion_state.is_(None))
     ).first()
     if row is None:
         return {}, 0, "starter"
@@ -150,6 +151,8 @@ class JobUpdateFields(TypedDict, total=False):
     page_total: int
     error_message: str
     export_key: str
+    delivery_due_at: datetime | None
+    delivery_channels: list[str] | None
     # Migration 106, written only by the done-CAS. None is a real value here: a
     # refused snapshot writes every bucket NULL.
     breakdown_dropped_before_save: int | None

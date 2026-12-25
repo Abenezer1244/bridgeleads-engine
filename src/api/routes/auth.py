@@ -37,7 +37,6 @@ from src.api.auth import (
     password_work_slot,
     require_plan,
     require_session,
-    verify_password_async,
 )
 from src.api.deps import get_rls_db
 from src.api.middleware import audit_log, rate_limit
@@ -127,23 +126,18 @@ def _account_export_store():
     return ExportStore()
 
 
-async def _reauthenticate(request: Request, user: User, password: str) -> None:
+async def _reauthenticate(
+    request: Request, db: AsyncSession, user: User, password: str
+) -> None:
     """Re-prove the password before a credential-changing action (A-2/A-4).
 
     Throttled per ACCOUNT, not per IP: IP keys are not load-bearing in
     production (audit F-01), and a per-account key is what stops a stolen
     session from guessing the password through this endpoint.
     """
-    # The slot first: a busy refusal must not spend the account's guesses.
+    await db.commit()  # only read so far: no connection is held while the verify waits
     async with password_work_slot("login", detail=PASSWORD_BUSY):
-        await rate_limit(request, zone="auth", identifier=f"reauth:{user.id}")
-        password_ok = await verify_password_async(password, user.password_hash)
-    if not password_ok:
-        audit_log(request, "reauth_failed", user.id)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Current password is incorrect.",
-        )
+        await _password_helpers.check_current_password(request, user, password)
 
 
 @router.get("/config", response_model=AuthConfigResponse)
@@ -363,7 +357,10 @@ async def update_notification_preferences(
     — RLS on `users` is permissive under the app role, so the query filter is the
     real own-row constraint (belt-and-suspenders per the project rules).
     """
-    result = await db.execute(select(User).where(User.id == current_user.id))
+    # Locked and re-read: two tabs saving different toggles both keep their change.
+    result = await db.execute(
+        select(User).where(User.id == current_user.id).with_for_update(key_share=True)
+        .execution_options(populate_existing=True))
     user = result.scalar_one()
     # Reassign a NEW dict so SQLAlchemy marks the JSON column dirty; in-place
     # mutation of the existing dict would need flag_modified().
@@ -414,6 +411,10 @@ async def update_profile(
 # Decoding is CPU-heavy, so it runs off the event loop and at most two at a time
 # per process.
 _AVATAR_DECODES = asyncio.Semaphore(2)
+# A client that stalls mid-upload is let go after this long.
+_AVATAR_UPLOAD_SECONDS = 60
+# Uploads one process holds in memory at once (5 MB each); one more is asked to retry.
+_AVATAR_UPLOADS = asyncio.Semaphore(16)
 
 
 async def _read_capped_body(request: Request) -> bytes:
@@ -456,14 +457,28 @@ async def upload_avatar(
     if content_type not in ALLOWED_CONTENT_TYPES:
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
                             "Upload a JPEG, PNG or WebP image.")
-    raw = await _read_capped_body(request)
-    async with _AVATAR_DECODES:
-        try:
-            webp = await run_in_threadpool(process_avatar, raw)
-        except AvatarError as exc:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
-    await _store_avatar(db, current_user.id, webp)
+    # Give the connection back first: the photo arrives at the client's speed, and a few
+    # slow uploads would otherwise hold every connection this process has.
     await db.commit()
+    if _AVATAR_UPLOADS.locked():
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "The server is busy. Please try again in a few seconds.",
+                            headers={"Retry-After": "5"})
+    async with _AVATAR_UPLOADS:
+        try:
+            async with asyncio.timeout(_AVATAR_UPLOAD_SECONDS):
+                raw = await _read_capped_body(request)
+        except TimeoutError:
+            raise HTTPException(status.HTTP_408_REQUEST_TIMEOUT,
+                                "The upload took too long. Please try again.") from None
+        async with _AVATAR_DECODES:
+            try:
+                webp = await run_in_threadpool(process_avatar, raw)
+            except AvatarError as exc:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        del raw  # the slot is what bounds these: nothing of it outlives the slot
+        await _store_avatar(db, current_user.id, webp)
+        await db.commit()
     audit_log(request, "avatar_updated", current_user.id)
     return await _user_response(db, current_user)
 
@@ -551,7 +566,7 @@ async def request_email_change(
     """Email a confirmation link to the new address. Same answer whether or not
     that address already has an account."""
     user_id, authed = str(current_user.id), current_user.credential_generation
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     await _email_change.request_email_change(
         request, background_tasks, db, user_id, authed, str(body.new_email), body.mfa_code
     )
@@ -584,7 +599,7 @@ async def delete_account(
     # request if any credential change (a password change included, which bumps the
     # generation) committed since this session was authenticated (Codex).
     authed = current_user.credential_generation
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     user = await _account_deletion.lock_user(db, current_user.id, authed)
     purge_after = await _account_deletion.request_deletion(
         request, db, user, body.mfa_code, body.confirm_email
@@ -606,7 +621,7 @@ async def restore_account(
     # request if any credential change (a password change included, which bumps the
     # generation) committed since this session was authenticated (Codex).
     authed = current_user.credential_generation
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     user = await _account_deletion.lock_user(db, current_user.id, authed)
     await _account_deletion.restore_deletion(request, db, user, body.mfa_code)
 
@@ -627,7 +642,7 @@ async def request_account_export(
     # request if any credential change (a password change included, which bumps the
     # generation) committed since this session was authenticated (Codex).
     authed = current_user.credential_generation
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     user = await _account_deletion.lock_user(db, current_user.id, authed)
     return await _account_export.request_export(request, db, user, body.mfa_code)
 
@@ -912,7 +927,7 @@ async def mfa_setup(
     enrolls the second factor controls the account, so a stolen session or a
     leaked API key must not be able to enroll one the owner does not hold."""
     authed = current_user.credential_generation  # before any await (see _lock_user)
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     return await _mfa_helpers.mfa_setup_secret(request, current_user, db, authed)
 
 
@@ -993,7 +1008,7 @@ async def create_api_key(
     """
     # Taken before any await: the mint below is conditional on this generation.
     user_id, authed = current_user.id, current_user.credential_generation
-    await _reauthenticate(request, current_user, body.current_password)
+    await _reauthenticate(request, db, current_user, body.current_password)
     raw_key, key_hash = generate_api_key()
 
     # Conditional, not read-then-assign: an account deletion signs out everything and
@@ -1021,6 +1036,7 @@ async def create_api_key(
             )
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session revoked. Please sign in again.")
 
+    await db.commit()  # before the history says it happened
     audit_log(request, "api_key_created", user_id)
     return ApiKeyResponse(api_key=raw_key)
 
@@ -1055,4 +1071,5 @@ async def revoke_api_key(
         if generation != authed:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session revoked. Please sign in again.")
         raise HTTPException(status.HTTP_404_NOT_FOUND, "There is no API key to revoke.")
-    audit_log(request, "api_key_revoked", current_user.id)
+    await db.commit()  # before the history says it happened
+    audit_log(request, "api_key_revoked", user_id)

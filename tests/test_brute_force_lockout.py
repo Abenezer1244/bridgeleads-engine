@@ -119,3 +119,43 @@ def test_lockout_ladder_durations():
     assert f(50) == 86400
     # Email path caps at 15 min regardless of tier.
     assert f(50, is_email=True) == 15 * 60
+
+
+async def test_signing_in_forgives_only_that_accounts_failures(redis_client):
+    """One's own valid sign-in must not wipe an address's guesses at other accounts."""
+    ip, own = "203.0.113.47", "own@test.bridgeleads.io"
+    for n in range(6):
+        await BruteForceProtection.record_failure(ip, f"victim{n}@test.bridgeleads.io")
+    for _ in range(3):
+        await BruteForceProtection.record_failure(ip, own)
+    assert int(redis_client.get(_ip_counter(ip))) == 9
+
+    await BruteForceProtection.clear(ip, own)
+    assert int(redis_client.get(_ip_counter(ip))) == 6
+    assert redis_client.ttl(_ip_counter(ip)) > 3600, "the count lost its memory"
+    assert redis_client.ttl(_ip_lock(ip)) > 0, "six failures still earn a lock"
+    await BruteForceProtection.clear(ip, own)  # nothing left of its own to forgive
+    assert int(redis_client.get(_ip_counter(ip))) == 6
+
+
+async def test_a_shared_address_does_not_add_up_typos_people_corrected(redis_client):
+    ip = "203.0.113.48"
+    for n in range(30):
+        email = f"colleague{n}@test.bridgeleads.io"
+        await BruteForceProtection.record_failure(ip, email)
+        await BruteForceProtection.clear(ip, email)
+    assert redis_client.get(_ip_counter(ip)) is None
+    assert redis_client.ttl(_ip_lock(ip)) < 0
+
+
+async def test_an_accounts_share_lasts_as_long_as_the_count_it_is_in(redis_client):
+    """Someone else's later failure renews the address's count: the earlier account's part
+    of it must still be forgivable then."""
+    ip, own = "203.0.113.49", "early@test.bridgeleads.io"
+    await BruteForceProtection.record_failure(ip, own)
+    redis_client.expire(_ip_counter(ip), 60)
+    redis_client.expire(f"bf:by:{ip}", 60)
+    await BruteForceProtection.record_failure(ip, "late@test.bridgeleads.io")
+    assert redis_client.ttl(f"bf:by:{ip}") == redis_client.ttl(_ip_counter(ip)) > 3600
+    await BruteForceProtection.clear(ip, own)
+    assert int(redis_client.get(_ip_counter(ip))) == 1

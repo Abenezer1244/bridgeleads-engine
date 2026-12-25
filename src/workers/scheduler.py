@@ -293,6 +293,11 @@ app.conf.beat_schedule = {
         "task": "src.workers.scheduler.audit_rls_system_policies",
         "schedule": crontab(minute=47),  # hourly at :47, a free minute
     },
+    "queue-missed-deliveries": {
+        # Email and webhook of runs whose worker died right after 'done' (migration 203).
+        "task": "src.workers.tasks.queue_missed_deliveries",
+        "schedule": 300.0,  # every 5 minutes
+    },
     "dialer-push-sweep": {
         # Phase 5: push dialer-ready leads for jobs whose async skip-trace has
         # SETTLED (can't push at scrape completion — cache-miss phones arrive
