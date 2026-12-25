@@ -88,10 +88,12 @@ def upgrade() -> None:
                                 WHEN OLD.enabled AND NEW.enabled THEN OLD.wanted_since ELSE '{}' END;
         BEGIN
             IF jsonb_typeof(NEW.event_types) = 'array' THEN  -- if not, the CHECK refuses the row
-                -- A minute on: a run that ends before this commits had nobody to tell.
+                -- A minute on, and src/api/webhook_endpoints.py commits within it: a run that
+                -- ends before then had nobody to tell.
                 SELECT coalesce(jsonb_object_agg(t, coalesce(v_had -> t,
                                                  to_jsonb(clock_timestamp() + interval '1 minute'))), '{}')
-                  INTO NEW.wanted_since FROM jsonb_array_elements_text(NEW.event_types) t;
+                  INTO NEW.wanted_since FROM jsonb_array_elements_text(NEW.event_types) t
+                 WHERE t IS NOT NULL;
             END IF;
             RETURN NEW;
         END

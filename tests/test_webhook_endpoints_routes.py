@@ -243,6 +243,21 @@ async def test_every_write_touches_only_the_columns_the_app_role_may(client, bus
                        "secret", "prev_secret", "prev_secret_expires_at"}
 
 
+async def test_a_subscription_change_cannot_stay_uncommitted_for_a_minute(client, business_user, monkeypatch):
+    auth = await _session(client, business_user)
+    limits, read = [], we.get_endpoint
+
+    async def after_the_write(db, *a):
+        limits.append((await db.execute(text(
+            "SELECT current_setting('statement_timeout'), current_setting('idle_in_transaction_session_timeout')"))).one())
+        return await read(db, *a)
+
+    monkeypatch.setattr(we, "get_endpoint", after_the_write)
+    one = f"{_URL}/{(await _new(client, auth))['endpoint']['id']}"
+    assert (await client.patch(one, headers=auth, json={"event_types": ["run.failed"]})).status_code == 200
+    assert limits == [("5s", "5s")] * 2
+
+
 async def test_rotation_keeps_the_last_two_secrets(client, db, business_user):
     auth = await _session(client, business_user)
     made = await _new(client, auth)

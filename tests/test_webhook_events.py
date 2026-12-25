@@ -285,7 +285,7 @@ async def test_the_cancel_route_records(client, db, starter_user, starter_token,
 
 @pytest.mark.parametrize("change", [
     "event_types = '[]'", "event_types = '[\"webhook.test\"]'", "event_types = '\"run.failed\"'",
-    "event_types = '[\"run.failed\", 1]'", "prev_secret = 'x'"])
+    "event_types = '[\"run.failed\", 1]'", "event_types = '[null]'", "prev_secret = 'x'"])
 def test_a_malformed_endpoint_is_refused(conn, change):
     _endpoint(conn, _user(conn))
     with pytest.raises(DBAPIError):
