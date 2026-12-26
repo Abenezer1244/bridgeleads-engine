@@ -1,6 +1,6 @@
 # County health repair + Douglas auction amounts (2026-12-26)
 
-Branch `fix/county-health-and-douglas-auction-owed`. Nothing is pushed, merged or deployed.
+Branch `fix/county-health-and-douglas-auction-owed`. Not merged or deployed when this was written.
 
 ## Root causes (all reproduced against the live source or read in production)
 
