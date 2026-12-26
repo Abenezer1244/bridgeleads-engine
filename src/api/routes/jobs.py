@@ -131,7 +131,8 @@ from src.config.lookup_pricing import included_lookups_remaining, unit_price_cen
 from src.db import Job, JobLog, Result, ScraperConfig, User
 from src.db import session as db_session
 from src.utils.logger import setup_logger
-from src.utils.owner_pending import is_king_tax, owner_name_pending
+from src.utils.owner_basis import owner_name_basis
+from src.utils.owner_pending import is_king_run, is_king_tax, owner_name_pending
 from src.utils.skip_trace_pause_state import UNKNOWN as PAUSE_UNKNOWN
 from src.utils.skip_trace_pause_state import PauseState, read_pause_state
 
@@ -995,8 +996,10 @@ async def get_results(
         )
         rows = rows_result.scalars().all()
         items = [ResultRow.model_validate(r) for r in rows]
+        _king = config is not None and is_king_run(config.county, config.state)
         for row, item in zip(rows, items, strict=True):
             item.delivered_late_at = _delivered_late_at(row.enrichment_data)
+            item.owner_name_basis = owner_name_basis(item.party_name, row.enrichment_data, king=_king)
         # Why a code violation was or was not delivered, read off the row as it is now.
         # Not on already-delivered copies: they were never enriched, so their reasons
         # would describe the copy rather than the lead the earlier run delivered.

@@ -38,6 +38,7 @@ from src.utils.lead_formatting import (
 from src.utils.lead_signals import auction_reference_date, derive_signals
 from src.utils.located_parcel import located_parcel_id, parcel_source_label
 from src.utils.owner_basis import owner_name_basis
+from src.utils.owner_pending import is_king_run
 from src.utils.source_dates import is_auction_date_fallback
 
 # Canonical column order. Existing reference/legacy columns first, dialer-import
@@ -728,7 +729,7 @@ def build_lead_export_row(
             _get(record, "king_tax") or enr, auction_today).items()},
         # A Lists row projects it: it carries no enrichment of its own.
         "owner_name_basis": _get(record, "owner_name_basis")
-        or owner_name_basis(_get(record, "party_name"), enr) or "",
+        or owner_name_basis(_get(record, "party_name"), enr, king=is_king_run(county, county_state)) or "",
         # Derived signals — blank/Yes rendering keeps the dialer CSV scannable.
         "months_delinquent": "" if sig["months_delinquent"] is None else str(sig["months_delinquent"]),
         "wa_foreclosure_eligible": "Yes" if sig["wa_foreclosure_eligible"] else "",

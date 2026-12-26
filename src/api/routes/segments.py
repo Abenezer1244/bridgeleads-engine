@@ -61,7 +61,7 @@ from src.scrapers.king_tax_state import stored_sql as _king_tax_sql
 from src.utils.contact_decode import clean_phone_type, decode_array, decode_scalar
 from src.utils.lead_export import PROBATE_SUBTYPE_AGG_SQL, write_lead_csv_with_overlap
 from src.utils.logger import setup_logger
-from src.utils.owner_basis import basis_sql
+from src.utils.owner_basis import KING_RUN_SQL, basis_sql
 from src.utils.owner_pending import is_king_tax, owner_name_pending
 
 _logger = setup_logger("api.segments")
@@ -170,7 +170,7 @@ def _segment_csv_response(rows: list, filename_slug: str, user_id: str) -> Respo
 # row. Braces are doubled because the templates below go through str.format.
 # A King tax row's balance facts, from the same row as its amount (lead_export).
 _KING_TAX_SQL = _king_tax_sql("r.enrichment_data")
-_OWNER_BASIS_SQL = basis_sql("r.party_name", "r.enrichment_data")
+_OWNER_BASIS_SQL = basis_sql("r.party_name", "r.enrichment_data", KING_RUN_SQL)
 _STAND_IN_SQL = (
     "(CASE WHEN sc.record_type IN ('trustee_sale', 'pre_foreclosure') THEN "
     + auction_date_fallback_sql("r")

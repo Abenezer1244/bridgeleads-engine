@@ -812,6 +812,9 @@ def _deliver_one(db, row, privacy, switches, fresh_tax=None) -> str:
         if locked is None or not locked.dedup_hash:
             db.rollback()
             return "stale"
+        if locked.policy == POLICY_KING_STRICT and not king_owner_evidence.confirmed_under_lock(db, row["id"]):
+            db.rollback()                        # answered again since; judged at the next tick
+            return "stale"
         claim = db.execute(sa_text(_lock_claim_sql()),
                            {"uid": row["user_id"], "hash": locked.dedup_hash,
                             "rtype": run.record_type}).first()

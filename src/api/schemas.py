@@ -2530,8 +2530,6 @@ class ResultRow(BaseModel):
         from src.scrapers.king_tax_state import shown_fields
         for field, value in shown_fields(self.enrichment_data, auction_reference_date(_now)).items():
             object.__setattr__(self, field, value)
-        from src.utils.owner_basis import owner_name_basis
-        object.__setattr__(self, "owner_name_basis", owner_name_basis(self.party_name, self.enrichment_data))
         object.__setattr__(self, "enrichment_data", _public_enrichment(self.enrichment_data))
         if self.located_parcel_id is None and not self.parcel_id:
             from src.utils.located_parcel import located_parcel_id, located_parcel_match

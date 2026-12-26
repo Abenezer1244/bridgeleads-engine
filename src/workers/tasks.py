@@ -1540,10 +1540,10 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 if _share:
                     shared_scrape.save(
                         _share, records, complete=_outcome_kw["outcome"].get("complete", False))
-                if config.record_type == "code_violation":
+                if config.record_type == "code_violation" and is_king_run(config.county, config.state):
                     from src.workers.tasks_helpers.degradation import record_missing_sources
                     record_missing_sources(
-                        db, job_id, _outcome_kw["outcome"].get("missing_sources") or [])
+                        db, job_id, _outcome_kw["outcome"].get("missing_sources") or [], attempt_token)
         except TimeoutError:
             _logger.error("Scraper timed out after %ds for job %s", _SCRAPE_TIMEOUT, job_id)
             try:

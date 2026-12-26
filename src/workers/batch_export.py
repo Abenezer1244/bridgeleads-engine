@@ -40,6 +40,7 @@ from src.utils.lead_export import (
 )
 from src.utils.located_parcel import shown_tier_sql
 from src.utils.logger import setup_logger
+from src.utils.owner_basis import KING_RUN_SQL, basis_sql
 
 _logger = setup_logger("worker.batch_export")
 
@@ -78,6 +79,7 @@ WITH candidates AS (
            r.delinquent_amount, r.delinquent_bill_year,
            r.phone, r.phone_type, r.email, r.phones, r.emails,
            r.absentee_owner, r.out_of_state_owner, r.owner_state,
+           {basis_sql("r.party_name", "r.enrichment_data", KING_RUN_SQL)} AS owner_name_basis,
            r.auction_date, r.default_amount, r.enrichment_data,
            r.property_key, r.is_duplicate,
            -- The canonical "an EARLIER run delivered this" (results_category). Not
@@ -314,7 +316,7 @@ SELECT rk.id, rk.date_recorded, rk.date_recorded_parsed, rk.party_name, rk.heirs
        ts.tax_enrichment ->> 'foreclosure_minimum_bid' AS foreclosure_minimum_bid,
        """ + _king_tax_sql("ts.tax_enrichment") + """ AS king_tax,
        rk.phone, rk.phone_type, rk.email, rk.phones, rk.emails,
-       rk.absentee_owner, rk.out_of_state_owner, rk.owner_state,
+       rk.absentee_owner, rk.out_of_state_owner, rk.owner_state, rk.owner_name_basis,
        aus.src_auction_date AS auction_date, aus.src_default_amount AS default_amount,
        rk.enrichment_data,
        -- Merged into a copy of enrichment_data by apply_group_sources().

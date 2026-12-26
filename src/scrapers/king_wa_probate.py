@@ -1140,7 +1140,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             record.doc_type = doc_type
             record.parcel_id = parcel_id
             record.legal_description = legal[:200] if legal else None
-            record.enrichment_data = {"instrument_number": rec_num, "source": f"{self._county.lower()}_landmark_json"}
+            record.enrichment_data = {"instrument_number": rec_num, "source": "king_landmark_json"}
 
             if parcel_id:
                 records.append(record)
@@ -1328,7 +1328,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
 
                 # Store all metadata in enrichment_data
                 record.enrichment_data = {
-                    "source": f"{self._county.lower()}_county_recorder",
+                    "source": "king_county_recorder",
                     "recording_number": inst,
                     "parcel_id": parcel_id,
                     "legal_description": legal,

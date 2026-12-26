@@ -13,8 +13,13 @@ from __future__ import annotations
 
 from sqlalchemy import text
 
-from src.api.lead_actionability import DELIVERY_EXCLUDED_KEY, NOT_QUALIFIED
-from src.api.lead_qualification import EVIDENCE_KEY, POLICY_KEY, POLICY_KING_STRICT
+from src.api.lead_actionability import DELIVERY_EXCLUDED_KEY, NO_ADDRESS, NOT_QUALIFIED
+from src.api.lead_qualification import (
+    EVIDENCE_KEY,
+    POLICY_CODE_VIOLATION,
+    POLICY_KEY,
+    POLICY_KING_STRICT,
+)
 from src.utils.logger import setup_logger
 from src.workers import cv_owner_recovery
 
@@ -46,10 +51,18 @@ _KINDS: dict[str, tuple[str, str]] = {
     "case_owner": (
         f"sc.record_type = 'code_violation' AND {cv_owner_recovery._ELIGIBLE_ROW}",
         '{"cv_owner_recovery_outcome": "gave_up"}'),
+    # A case located by its address: its mailing came from the county file or not at all.
+    # shortcut: the mailing sweep asks only about printed parcels, so this is never asked
+    # again; teach that sweep the located PIN if these leads turn out to matter.
+    "case_mailing": (
+        f"{_E}->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' AND r.mailing_address IS NULL "
+        f"AND coalesce({_E}->>'mailing_lookup_deferred', '') <> 'true' "
+        f"AND {_E}->>'mailing_recovery_outcome' IS NULL",
+        '{"mailing_recovery_outcome": "gave_up"}'),
     # Held for an owner check no sweep makes yet; a county answer stored later still counts.
     "owner_check": (
         f"{_E}->>'{POLICY_KEY}' = '{POLICY_KING_STRICT}' "
-        f"AND {_E}->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}' "
+        f"AND {_E}->>'{DELIVERY_EXCLUDED_KEY}' IN ('{NOT_QUALIFIED}', '{NO_ADDRESS}') "
         f"AND {_E}->'{EVIDENCE_KEY}'->>'match' = 'pending' "
         f"AND coalesce({_E}->>'owner_recovery_outcome', '') <> 'gave_up'",
         '{"owner_recovery_outcome": "gave_up"}'),

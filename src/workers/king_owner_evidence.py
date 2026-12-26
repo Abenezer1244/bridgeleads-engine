@@ -161,6 +161,18 @@ def judge_again(result_ids: list[str]) -> None:
         db.commit()
 
 
+def confirmed_under_lock(db, result_id: str) -> bool:
+    """The verified answer is still the county's current one; it cannot change until ``db``
+    commits. Asked with the row locked, right before its charge."""
+    return db.execute(text(f"""
+        SELECT 1 FROM results r JOIN king_parcel_owners k ON k.parcel_id = {king_pin_sql('r')}
+        WHERE r.id = CAST(:rid AS uuid) AND k.outcome = 'found'
+          AND k.observed_at > now() - make_interval(days => {_FRESH_DAYS})
+          AND k.observed_at = (r.enrichment_data->'{EVIDENCE_KEY}'->>'observed_at')::timestamptz
+        FOR SHARE OF k
+    """), {"rid": result_id}).first() is not None  # noqa: S608 -- splices only module constants
+
+
 def refresh_held(held_sql: str) -> int:
     """Judge again the held King rows whose county answer or party changed since; how many.
 

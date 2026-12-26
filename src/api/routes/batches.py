@@ -83,7 +83,6 @@ from src.utils.lead_export import HIDEABLE_OUTPUT_FIELDS, resolve_hidden_output_
 from src.utils.lead_signals import auction_reference_date, derive_signals
 from src.utils.located_parcel import located_parcel_id, located_parcel_match
 from src.utils.logger import setup_logger
-from src.utils.owner_basis import owner_name_basis
 from src.utils.owner_pending import is_king_tax, owner_name_pending
 from src.utils.source_dates import is_auction_date_fallback
 
@@ -1363,7 +1362,6 @@ async def _leads_page(
             and all(is_king_tax(c, data.get("record_type")) for c in counties)
             and owner_name_pending(data.get("party_name"), data.get("parcel_id"), enrichment)
         )
-        data["owner_name_basis"] = owner_name_basis(data.get("party_name"), enrichment)
         data.update(shown_fields(data.pop("king_tax", None), auction_today))
         data["skip_trace_status"] = data.get("skip_trace_status") or "not_attempted"
         data["contact_reused"] = data.pop("skip_trace_source", None) == "reused"

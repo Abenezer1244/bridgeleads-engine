@@ -65,6 +65,10 @@ CASES = [
     (_row(property_address=None, ed={"property_lookup_outcome": "no_site_address"}), ["missing_property_address"],
      "not_qualified"),
     (_row(mailing_address=""), ["mailing_unresolved"], "enrichment_pending"),
+    (_row(mailing_address="", ed={"mailing_recovery_outcome": "identity_unverified", "mailing_lookup_deferred": True}),
+     ["mailing_unresolved"], "enrichment_pending"),
+    (_row(mailing_address="", ed={"mailing_recovery_outcome": "identity_unverified", "mailing_lookup_deferred": False}),
+     ["mailing_unresolved"], "not_qualified"),
     (_row(mailing_address="", ed={"mailing_recovery_outcome": "none"}), ["mailing_unresolved"], "not_qualified"),
 ]
 
@@ -322,6 +326,19 @@ def test_a_newer_answer_naming_somebody_else_is_never_missed(county, monkeypatch
     pin, _ = _waiting_on(county, monkeypatch)
     monkeypatch.setattr(evidence, "refresh_held", lambda _sql: 0)  # its turn in the batch has not come
     county.answer(pin, "BUYER BRENDA")
+    assert late.deliver_completed_held_rows()["delivered"] == 0
+
+
+def test_an_answer_that_arrives_after_the_check_stops_the_charge(county, monkeypatch):
+    """The last check is made under the lock, in the charge's own transaction."""
+    pin, _ = _waiting_on(county, monkeypatch)
+    real = evidence.judge_again
+
+    def then_the_county_changes(ids):
+        real(ids)
+        county.answer(pin, "BUYER BRENDA")
+
+    monkeypatch.setattr(evidence, "judge_again", then_the_county_changes)
     assert late.deliver_completed_held_rows()["delivered"] == 0
 
 

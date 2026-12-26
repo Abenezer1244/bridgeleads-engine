@@ -116,8 +116,13 @@ def test_a_retry_that_collects_every_city_clears_the_gap():
 
     run_id, (child,) = _run_with(5, ["done"])
     with SyncSessionLocal() as s:
-        record_missing_sources(s, child, ["Bellevue"])
-        record_missing_sources(s, child, [])
+        started = s.execute(text("UPDATE jobs SET started_at = now() WHERE id = :j RETURNING started_at"),
+                            {"j": child}).scalar()
+        s.commit()
+        record_missing_sources(s, child, ["Bellevue"], started)
+        record_missing_sources(s, child, [], started)
+        # an attempt the watchdog replaced says nothing more
+        record_missing_sources(s, child, ["Burien"], started - timedelta(minutes=9))
     _sweep()
     assert _state(run_id, [child])[0] == "done"
 
@@ -151,6 +156,8 @@ WAITING = {
     "case_owner": ("code_violation", {"source": "bellevue_code_enforcement"}, "cv_owner_recovery_outcome"),
     "owner_check": ("probate", {"qualification_policy": "king_strict_v1", "delivery_excluded_reason": "not_qualified",
                                 "owner_evidence": {"match": "pending"}}, "owner_recovery_outcome"),
+    "case_mailing": ("code_violation", {"source": "sammamish_code_enforcement", "kc_pin_status": "matched",
+                                        "qualification_policy": "code_violation_v1"}, "mailing_recovery_outcome"),
 }
 
 
@@ -160,12 +167,12 @@ def _waiting(kind: str, *, county_name="king") -> str:
     _sql("UPDATE scraper_configs SET county = :c, state = 'WA', record_type = :rt WHERE id = "
          "(SELECT scraper_config_id FROM jobs WHERE id = :j)", c=county_name, rt=record_type, j=job)
     rid = str(uuid.uuid4())
-    named = "DOE JANE" if kind in ("mailing", "owner_check", "property") else None
+    named = "DOE JANE" if kind in ("mailing", "owner_check", "property", "case_mailing") else None
     _sql("INSERT INTO results (id, job_id, user_id, parcel_id, property_address, mailing_address, party_name, "
          "is_duplicate, enrichment_data) SELECT :r, id, user_id, :p, :a, :m, :n, false, "
          "CAST(:e AS json) FROM jobs WHERE id = :j", r=rid, j=job, p=_pin(),
          a=None if kind == "property" else "1 WAIT ST, SEATTLE, WA",
-         m=None if kind == "mailing" else "PO BOX 1", n=named, e=json.dumps(ed))
+         m=None if kind in ("mailing", "case_mailing") else "PO BOX 1", n=named, e=json.dumps(ed))
     return rid
 
 

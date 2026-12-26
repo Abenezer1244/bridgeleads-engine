@@ -65,11 +65,19 @@ class DegradationNotRecordedError(RuntimeError):
     """The degraded marker could not be committed; the job must not finish as DONE."""
 
 
-def record_missing_sources(db, job_id: str, names: list[str]) -> None:
+def record_missing_sources(db, job_id: str, names: list[str], attempt_token) -> None:
     """Keep which of a run's sources gave nothing, for its batch's summary; commits.
 
     The scraper has already told the customer (job log) and ops (one alert per source). A
-    retried attempt that collected them all clears what the earlier one wrote."""
+    retried attempt that collected them all clears what the earlier one wrote. An attempt
+    that no longer owns the job writes nothing."""
+    from src.workers.tasks_helpers.status import _attempt_sql
+
+    owns, binds = _attempt_sql(attempt_token)
+    if db.execute(text(f"SELECT 1 FROM jobs WHERE id = CAST(:job_id AS uuid) AND {owns} FOR UPDATE"),  # noqa: S608
+                  {"job_id": job_id, **binds}).first() is None:
+        db.rollback()
+        return
     db.execute(
         text("INSERT INTO job_degradations (job_id, reason, detail) "
              "SELECT CAST(:job_id AS uuid), 'sources_missing', CAST(:names AS varchar) "
