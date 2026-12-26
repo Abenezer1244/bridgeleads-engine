@@ -35,6 +35,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import text
 
+from src.scrapers.king_tax_state import SOURCE as KING_TAX_SOURCE
 from src.utils.logger import setup_logger
 from src.workers import qualification_quality as qq
 
@@ -154,6 +155,59 @@ FROM me
 """
 
 
+# King WA (king_checks). A name a sweep found later was still missing when the run finished,
+# so the marks it left count too: otherwise every past run would look better than a new one.
+ALL_DUPLICATE_RUNS = 3
+_KING_DOC_WORDS = {
+    "probate": ("DEATH",), "death_certificate": ("DEATH",),
+    "divorce": ("DISSOLUTION", "DIVORCE", "DECREE"),
+    "pre_foreclosure": ("TRUSTEE", "DEFAULT", "LIS PENDENS", "FORECLOSURE"),
+    "trustee_sale": ("TRUSTEE SALE",),
+}
+_KING_JOBS = """
+me AS (SELECT id, scraper_config_id, finished_at FROM jobs WHERE id = :job_id),
+king AS (
+  SELECT j.id, j.scraper_config_id, j.finished_at FROM jobs j
+  JOIN scraper_configs sc ON sc.id = j.scraper_config_id
+  WHERE j.status = 'done' AND lower(sc.county) = 'king' AND upper(sc.state) = 'WA'
+    AND sc.record_type = :record_type AND j.finished_at >= :since
+    AND j.finished_at < (SELECT finished_at FROM me)
+)"""
+_KING_OWNER_SQL = "WITH" + _KING_JOBS + """, prev AS (
+  SELECT k.id FROM king k JOIN me ON me.scraper_config_id = k.scraper_config_id
+  ORDER BY k.finished_at DESC LIMIT 1
+), leads AS (
+  SELECT r.job_id,
+         (r.party_name IS NULL OR btrim(r.party_name) = ''
+          OR coalesce(r.enrichment_data::jsonb->'qualification_hold'->'reasons', '[]'::jsonb) ? 'missing_owner'
+          OR coalesce(r.enrichment_data::jsonb->>'owner_recovery_outcome', '') = 'found'
+          OR coalesce(r.enrichment_data::jsonb->>'cv_owner_recovery_outcome', '') = 'found') AS missing
+  FROM results r
+  WHERE NOT r.is_duplicate AND (r.job_id = :job_id OR r.job_id IN (SELECT id FROM king))
+)
+SELECT count(*) FILTER (WHERE job_id = :job_id) AS run_n,
+       count(*) FILTER (WHERE job_id = :job_id AND missing) AS run_missing,
+       count(*) FILTER (WHERE job_id = (SELECT id FROM prev)) AS prev_n,
+       count(*) FILTER (WHERE job_id = (SELECT id FROM prev) AND missing) AS prev_missing,
+       count(*) FILTER (WHERE job_id <> :job_id) AS base_n,
+       count(*) FILTER (WHERE job_id <> :job_id AND missing) AS base_missing
+FROM leads
+"""
+_KING_TYPES_SQL = """
+SELECT r.doc_type, CASE WHEN json_typeof(r.enrichment_data) = 'object'
+                        THEN r.enrichment_data->>'source' END AS source, count(*) AS n
+FROM results r WHERE r.job_id = :job_id GROUP BY 1, 2
+"""
+_KING_REPEATS_SQL = """
+SELECT j.breakdown_already_delivered AS delivered,
+       coalesce(j.breakdown_new = 0 AND j.breakdown_already_delivered >= 10, false) AS repeats
+FROM jobs j JOIN jobs me ON me.id = :job_id
+WHERE j.scraper_config_id = me.scraper_config_id AND j.status = 'done'
+  AND j.finished_at <= me.finished_at
+ORDER BY j.finished_at DESC LIMIT :limit
+"""
+
+
 def volume(db, job_id: str, *, days: int = BASELINE_DAYS) -> dict | None:
     """This run's raw scrape count and its comparable baseline (counts only, no PII)."""
     row = db.execute(text(_VOLUME_SQL), {
@@ -247,6 +301,70 @@ def evaluate(run: dict, baseline: dict, *, skip_trace: bool = True) -> list[dict
     return warnings
 
 
+def king_checks(db, job: dict) -> list[dict]:
+    """King WA only: leads with no owner, rows of another type, and runs with nothing new.
+
+    Each is reported when it STARTS: a run whose predecessor already showed it says nothing."""
+    if job["county"] != "king" or job["state"] != "WA":
+        return []
+    params = {"job_id": str(job["id"]), "record_type": job["record_type"],
+              "since": datetime.now(UTC) - timedelta(days=BASELINE_DAYS)}
+    found: list[dict] = []
+
+    row = db.execute(text(_KING_OWNER_SQL), params).mappings().one()
+    base = 100.0 * row["base_missing"] / row["base_n"] if row["base_n"] else 0.0
+    now, before = (100.0 * row[m] / row[n] if row[n] >= MIN_RUN_ROWS else None
+                   for m, n in (("run_missing", "run_n"), ("prev_missing", "prev_n")))
+    if (now is not None and row["base_n"] >= MIN_BASELINE_ROWS and now > base + DROP_POINTS
+            and not (before is not None and before > base + DROP_POINTS)):
+        found.append({"kind": "king_missing_owner", "run_pct": round(now, 1),
+                      "baseline_pct": round(base, 1), "rows": row["run_n"]})
+
+    wrong = sum(r["n"] for r in db.execute(text(_KING_TYPES_SQL), params).mappings()
+                if not _king_type_matches(job["record_type"], r["doc_type"], r["source"]))
+    if wrong:
+        found.append({"kind": "king_wrong_type_saved", "rows": wrong})
+
+    recent = db.execute(text(_KING_REPEATS_SQL), {**params, "limit": ALL_DUPLICATE_RUNS + 1}).all()
+    # Exactly the Nth in a row: one overlapping window is normal, and the N+1th is old news.
+    streak = next((i for i, r in enumerate(recent) if not r.repeats), len(recent))
+    if streak == ALL_DUPLICATE_RUNS:
+        found.append({"kind": "king_all_duplicates", "runs": streak, "rows": recent[0].delivered})
+    return found
+
+
+def _king_type_matches(record_type: str, doc_type: str | None, source: str | None) -> bool:
+    from src.api.lead_qualification import OWNER_SOURCE_BY_SOURCE
+    from src.scrapers.king_record_type import wrong_type
+
+    if record_type == "code_violation":
+        return source in OWNER_SOURCE_BY_SOURCE
+    if record_type == "tax_delinquent":
+        return source == KING_TAX_SOURCE
+    words = _KING_DOC_WORDS.get(record_type)
+    return words is None or (wrong_type(record_type, doc_type) is None
+                             and any(w in (doc_type or "").upper() for w in words))
+
+
+_KING_TEXT = {
+    "king_missing_owner": ("owner names missing", "{run_pct}% of {rows} leads came back with no owner name; "
+                           "the usual share is {baseline_pct}%."),
+    "king_wrong_type_saved": ("records of another type", "{rows} saved row(s) carry a document type or source "
+                              "that does not belong to this list."),
+    "king_all_duplicates": ("nothing new", "{runs} runs in a row found only leads already delivered "
+                            "({rows} in the latest). The source may have stopped updating."),
+}
+
+
+def _alert_king(job: dict, warnings: list[dict]) -> None:
+    from src.workers.ops_alerts import send_ops_alert
+
+    for w in warnings:
+        title, body = _KING_TEXT[w["kind"]]
+        send_ops_alert(w["kind"], f"king/WA/{job['record_type']}", f"King {job['record_type']}: {title}",
+                       f"Job {job['id']}: {body.format(**w)}")
+
+
 def _format(job: dict, run: dict, baseline: dict, warnings: list[dict]) -> tuple[str, str]:
     where = f"{job['county']}/{job['state']} {job['record_type']}"
     subject = f"Data quality: {where} job {str(job['id'])[:8]} fell below its baseline"
@@ -286,10 +404,14 @@ def check_job(db, job_id: str, *, alert: bool = True) -> dict:
                                           state=job["state"], record_type=job["record_type"])
         yield_warnings, unjudged = qq.evaluate_yield(measured)
         qualification = {**measured, "unjudged": unjudged}
+    king_warnings = king_checks(db, job)
     report = {"job_id": job_id, "county": job["county"], "state": job["state"],
               "record_type": job["record_type"], "run": run, "baseline": baseline,
               "qualification": qualification,
-              "warnings": warnings + ([volume_warning] if volume_warning else []) + yield_warnings}
+              "warnings": (warnings + ([volume_warning] if volume_warning else []) + yield_warnings
+                           + king_warnings)}
+    if king_warnings and alert:
+        _alert_king(job, king_warnings)
     if yield_warnings and alert:
         qq.alert_yield(job, yield_warnings)
     if volume_warning and alert:

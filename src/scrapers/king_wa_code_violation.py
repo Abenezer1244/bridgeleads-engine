@@ -193,10 +193,12 @@ class KingWACodeViolationScraper(BridgeScraper):
         self.source_status: dict[str, str] = {}
         #: Customer-facing warnings from the last scrape, published to the job log.
         self.scrape_warnings: list[str] = []
+        self.missing_sources: list[str] = []
 
     async def scrape(self, date_from: str, date_to: str) -> list[ScrapedRecord]:
         self.source_status = {}
         self.scrape_warnings = []
+        self.missing_sources = []
         # Every jurisdiction source is queried below; from the customer's side
         # that is one search, so it is reported once rather than per source.
         self.report_stage("searching")
@@ -245,6 +247,7 @@ class KingWACodeViolationScraper(BridgeScraper):
             too_large = [s.jurisdiction for s, e in failures if isinstance(e, DateRangeTooLargeError)]
             succeeded = [s.jurisdiction for s in self.sources
                          if self.source_status.get(s.key) == SOURCE_OK]
+            self.missing_sources = [*failed, *too_large]
             self.scrape_warnings.append(partial_failure_warning(failed, succeeded, too_large))
             _logger.warning("King code violation partial scrape: source_status=%s", self.source_status)
 

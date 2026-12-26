@@ -698,7 +698,7 @@ BEGIN
             REVOKE ALL ON job_degradations FROM service_role;
         END IF;
         GRANT SELECT, INSERT ON job_degradations TO bridgeleads_system;
-        GRANT UPDATE (repair_status, attempts, next_attempt_at, last_error_type)
+        GRANT UPDATE (repair_status, attempts, next_attempt_at, last_error_type, detail)
               ON job_degradations TO bridgeleads_system;
         DROP POLICY IF EXISTS job_degradations_system ON job_degradations;
         CREATE POLICY job_degradations_system ON job_degradations

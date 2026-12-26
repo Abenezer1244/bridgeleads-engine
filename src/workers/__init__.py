@@ -49,6 +49,8 @@ app = Celery(
         "src.workers.mailing_recovery",
         # Deferred King tax owner-name recovery: a BEAT task, same trap as above.
         "src.workers.owner_recovery",
+        # Ends King lookups no sweep ever answered: a BEAT task, same trap as above.
+        "src.workers.king_lookup_deadline",
         # Asotin per-parcel tax crawl (pacs_tax_status): a BEAT task, same trap.
         "src.workers.pacs_tax_crawler",
         # King code-violation owner-name recovery: a BEAT task, same trap as above.

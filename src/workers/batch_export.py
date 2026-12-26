@@ -429,9 +429,11 @@ SELECT
 # columns are native uuid — psycopg2 has no uuid=text operator without the cast).
 _FAILED_CHILDREN_SQL = """
 SELECT j.id::text AS job_id, j.status AS status,
-       sc.county AS county, sc.record_type AS record_type
+       sc.county AS county, sc.record_type AS record_type,
+       d.detail AS missing_sources
 FROM jobs j
 JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = CAST(:uid AS uuid)
+LEFT JOIN job_degradations d ON d.job_id = j.id AND d.reason = 'sources_missing'
 WHERE j.user_id = CAST(:uid AS uuid) AND j.id = ANY(CAST(:job_ids AS uuid[]))
 """
 
@@ -723,6 +725,14 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
             if row.status in ("failed", "cancelled")
         ]
 
+    # A finished run that could not collect one of its cities: its leads are in the file, and
+    # the batch says which city is not (207).
+    incomplete = [
+        {"job_id": row.job_id, "county": row.county, "record_type": row.record_type,
+         "reason": f"{row.missing_sources} not collected"}
+        for row in child_rows if row.status == "done" and row.missing_sources
+    ]
+
     # The parent batch owns output shape: delivery_mode (what the combined
     # export contains) + fields (hideable-column visibility).
     from src.utils.lead_export import resolve_hidden_output_fields
@@ -775,7 +785,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     failed = prior_blocked + failed
 
     total_children = len(run.child_job_ids or []) + len(prior_blocked)
-    if not failed:
+    if not failed and not incomplete:
         new_status = "done"
     elif len(failed) >= total_children and total_children > 0:
         new_status = "failed"
@@ -792,7 +802,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
         .where(*guard)
         .values(
             combined_export_key=object_key,
-            failed_children=failed or None,
+            failed_children=(failed + incomplete) or None,
             status=new_status,
             completed_at=datetime.now(UTC),
             delivery_counts=counts,
@@ -810,7 +820,9 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     _deliver(
         db, run, len(pairs), object_key,
         new_status=new_status,
-        summary=_delivery_summary(delivery_mode, counts),
+        summary=_delivery_summary(delivery_mode, counts) + "".join(
+            f" Not collected this run: {row.missing_sources}."
+            for row in child_rows if row.status == "done" and row.missing_sources),
     )
     _logger.info(
         "finalize_batch_run %s: %d leads, status=%s, failed_children=%d",

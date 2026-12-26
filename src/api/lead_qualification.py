@@ -418,7 +418,8 @@ def qualification_state(row: Any) -> str | None:
         # Pending while a sweep or a later county answer can still complete it.
         waiting = {OWNER_PENDING, MISSING_OWNER, MISSING_PROPERTY_ADDRESS, MAILING_UNRESOLVED}
         settled = (MISSING_OWNER in reasons and not _owner_name_pending(row, ed)) or (
-            MAILING_UNRESOLVED in reasons and _str(ed.get("mailing_recovery_outcome")) in _MAILING_SETTLED)
+            MAILING_UNRESOLVED in reasons and _str(ed.get("mailing_recovery_outcome")) in _MAILING_SETTLED
+        ) or (OWNER_PENDING in reasons and _str(ed.get("owner_recovery_outcome")) == "gave_up")
         return ENRICHMENT_PENDING if set(reasons) <= waiting and not settled else NOT_QUALIFIED_STATE
     if policy == POLICY_SNOHOMISH:
         # Evidence still to come (or a mailing the recovery sweep can find): retryable.

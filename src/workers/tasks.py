@@ -46,7 +46,7 @@ from src.scrapers.probate import (
 from src.utils.address_intel import compute_owner_flags
 from src.utils.celery_limits import reraise_time_limit
 from src.utils.logger import setup_logger
-from src.utils.owner_pending import is_king_tax
+from src.utils.owner_pending import is_king_run, is_king_tax
 from src.workers import app, shared_scrape
 from src.workers.property_identity import (
     compute_property_key as _compute_property_key,  # noqa: F401  (re-export)
@@ -1530,7 +1530,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             )
             records = shared_scrape.load(_share)
             if records is None:
-                _outcome_kw = {"outcome": {}} if _share else {}
+                _outcome_kw = {"outcome": {}} if _share or config.record_type == "code_violation" else {}
                 records = asyncio.run(
                     asyncio.wait_for(
                         _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage, **_outcome_kw),
@@ -1540,6 +1540,10 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 if _share:
                     shared_scrape.save(
                         _share, records, complete=_outcome_kw["outcome"].get("complete", False))
+                if config.record_type == "code_violation":
+                    from src.workers.tasks_helpers.degradation import record_missing_sources
+                    record_missing_sources(
+                        db, job_id, _outcome_kw["outcome"].get("missing_sources") or [])
         except TimeoutError:
             _logger.error("Scraper timed out after %ds for job %s", _SCRAPE_TIMEOUT, job_id)
             try:
@@ -1855,6 +1859,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         validate_tax_delinquent_records(records, config.record_type)
 
         batch_size = 1000
+        _saved_keys: set[str] = set()
         for i in range(0, len(records), batch_size):
             batch = records[i:i + batch_size]
             rows = []
@@ -1870,6 +1875,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 # scrape-time identity tuple. Both are stable across re-runs, so
                 # ON CONFLICT skips an already-present row instead of appending.
                 _fingerprint = rec.raw_html_hash or _source_fingerprint(rec)
+                _saved_keys.add(_fingerprint)
                 # Tier 0 (057): best-effort owner-location flags at insert. mailing
                 # is usually NULL pre-enrichment (so absentee/out_of_state come back
                 # NULL here); the end-of-job recompute after _run_inline_enrichment
@@ -3045,7 +3051,21 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             db, r, job=job, user=user, config=config, job_id=job_id,
             attempt_token=attempt_token, object_key=object_key,
             boot_user_id=_boot_user_id,
+            expected_rows=len(_saved_keys) if is_king_run(config.county, config.state) else None,
         )
+        if _outcome.kind is FinalizeKind.NOT_RECONCILED:
+            try:
+                release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
+                db.commit()
+            except Exception as exc:
+                reraise_time_limit(exc)
+                db.rollback()
+                _alert_dedup_release_failed(job_id, _boot_user_id, "not_reconciled", exc)
+            _fail_attempt(
+                "The number of records saved did not match the number collected, so no file "
+                "was delivered and you were not charged. Please run the scraper again."
+            )
+            return
         if _outcome.kind is not FinalizeKind.DONE:
             return
         display_count = _outcome.display_count

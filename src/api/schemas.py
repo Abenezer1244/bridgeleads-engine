@@ -32,7 +32,7 @@ from src.scrapers.king_tax_state import SOURCE as KING_TAX_SOURCE
 # enrichment_data keys that are internal bookkeeping, never part of a customer response.
 # owner_evidence: Snohomish shadow owner-of-record evidence (src/workers/
 # snohomish_owner_evidence.py), measured before strict qualification is switched on.
-INTERNAL_ENRICHMENT_KEYS = frozenset({"owner_evidence", "filing_rule"})
+INTERNAL_ENRICHMENT_KEYS = frozenset({"owner_evidence", "filing_rule", "king_lookup_waiting_since"})
 
 
 def _public_enrichment(value: Any, *, tax_judged: bool = True) -> Any:

@@ -139,12 +139,14 @@ def county(monkeypatch):
                 s.commit()
                 return {"notice_id": notice.id, "ts_number": notice.ts_number, "auction_date": sale.isoformat()}
 
-        def run(self, record_type, records, *, state="WA", county="king"):
+        def run(self, record_type, records, *, state="WA", county="king", missing=()):
             if record_type == "trustee_sale":
                 for record in records:
                     record.enrichment_data["nts_source"] = self.notice()
 
-            async def _portal(*_a, **_k):
+            async def _portal(*_a, outcome=None, **_k):
+                if outcome is not None:
+                    outcome["missing_sources"] = list(missing)
                 return records
 
             monkeypatch.setattr(tasks, "_run_scraper", _portal)

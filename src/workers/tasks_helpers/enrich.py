@@ -206,6 +206,7 @@ async def _run_scraper(
         for warning in warnings:
             _publish_log(r, job_id, "warning", warning)
         if outcome is not None:
+            outcome["missing_sources"] = list(getattr(scraper, "missing_sources", None) or ())
             outcome["complete"] = scraper.scrape_complete is True and not warnings
 
     return records

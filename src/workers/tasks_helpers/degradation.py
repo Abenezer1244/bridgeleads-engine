@@ -25,6 +25,7 @@ from src.utils.logger import setup_logger
 _logger = setup_logger("worker.task")
 
 # Keep in step with alembic/versions/117_job_degradations.py _REASONS.
+# (record_missing_sources writes the one other reason, sources_missing, of 207.)
 # reason -> the customer's job-log line. Plain words: what they may be missing.
 REASONS: dict[str, str] = {
     "enrichment": (
@@ -62,6 +63,22 @@ _REPAIRED_AUTOMATICALLY = {"skip_trace_enqueue"}
 
 class DegradationNotRecordedError(RuntimeError):
     """The degraded marker could not be committed; the job must not finish as DONE."""
+
+
+def record_missing_sources(db, job_id: str, names: list[str]) -> None:
+    """Keep which of a run's sources gave nothing, for its batch's summary; commits.
+
+    The scraper has already told the customer (job log) and ops (one alert per source). A
+    retried attempt that collected them all clears what the earlier one wrote."""
+    db.execute(
+        text("INSERT INTO job_degradations (job_id, reason, detail) "
+             "SELECT CAST(:job_id AS uuid), 'sources_missing', CAST(:names AS varchar) "
+             "WHERE CAST(:names AS varchar) IS NOT NULL OR EXISTS (SELECT 1 FROM job_degradations "
+             "  WHERE job_id = CAST(:job_id AS uuid) AND reason = 'sources_missing') "
+             "ON CONFLICT (job_id, reason) DO UPDATE SET detail = EXCLUDED.detail"),
+        {"job_id": job_id, "names": ", ".join(names)[:300] or None},
+    )
+    db.commit()
 
 
 def record_degraded(db, r, job_id: str, reason: str, exc: BaseException | None) -> bool:
