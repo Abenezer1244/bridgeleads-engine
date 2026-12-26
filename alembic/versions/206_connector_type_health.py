@@ -21,9 +21,11 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.execute("SET LOCAL lock_timeout = '5s'")  # fail fast, never queue readers behind it
     op.add_column("county_connectors",
                   sa.Column("type_health", JSONB(), nullable=False, server_default=sa.text("'{}'::jsonb")))
 
 
 def downgrade() -> None:
+    op.execute("SET LOCAL lock_timeout = '5s'")
     op.drop_column("county_connectors", "type_health")

@@ -27,9 +27,12 @@ def _advert(n: int) -> str:
     return f"https://www.nwmarket.com/marketplace/advert/-notices_{n}"
 
 
-def _listing(*ads: tuple[int, str]) -> str:
+_NEXT = '<a title="Next Page" href="#" class="page-link">'
+
+
+def _listing(*ads: tuple[int, str], more=True) -> str:
     """Listing markup as the site serves it (2026-12-26), without the notices' text."""
-    return "".join(
+    return (_NEXT if more else "") + "".join(
         f'<div id="advert_{n}"><time datetime="{day} 00:00:00.0">Post Date</time>'
         f'<div class="footer-button"><a href="{_advert(n)}" class="button">Show More</a></div></div>'
         for n, day in ads)
@@ -255,10 +258,17 @@ def test_an_unreadable_listing_page_is_a_failure_not_a_quiet_week(monkeypatch, b
         _discover(monkeypatch, {1: _Page(_listing((9, "2026-12-01"))), 2: broken}, date(2026, 11, 13))
 
 
-def test_a_short_page_is_the_listings_last(monkeypatch):
-    pages = {1: _Page(_listing((9, "2026-12-01"), (8, "2026-11-28"))), 2: _Page(_listing((7, "2026-11-22")))}
+def test_the_page_without_a_next_link_is_the_listings_last(monkeypatch):
+    pages = {1: _Page(_listing((9, "2026-12-01"), (8, "2026-11-28"))),
+             2: _Page(_listing((7, "2026-11-22"), more=False))}
     (due, _newest), asked = _discover(monkeypatch, pages, date(2026, 1, 1))
     assert len(due) == 3 and len(asked) == 2
+
+
+def test_an_advert_the_page_shows_but_we_cannot_read_is_a_failure(monkeypatch):
+    undated = _Page(_listing((9, "2026-12-01"), more=False) + '<div id="advert_8" class="list">')
+    with pytest.raises(RuntimeError, match="read 1 of 2 adverts"):
+        _discover(monkeypatch, {1: undated}, date(2026, 11, 13))
 
 
 def test_a_site_that_ignores_the_page_number_is_a_failure(monkeypatch):
@@ -340,3 +350,8 @@ def test_an_old_advert_that_fails_holds_the_heartbeat_for_three_tries(monkeypatc
     monkeypatch.setattr(nts_crawler, "_fetch_pdf_text", lambda _u: "CALL FOR BIDS " * 40)
     nts_crawler.crawl_nts_nwmarket_asotin()
     assert beats == ["asotin"]
+    # Given up on: a later run no longer asks for it, so it cannot crowd out newer ones.
+    asked: list[str] = []
+    monkeypatch.setattr(safe_http, "safe_get_following", lambda url, **_k: asked.append(url) or down())
+    nts_crawler.crawl_nts_nwmarket_asotin()
+    assert ad[0] not in asked

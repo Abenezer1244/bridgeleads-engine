@@ -46,3 +46,20 @@ def test_the_next_run_starts_after_what_the_county_had_published(make_job, redis
 def test_a_whole_window_keeps_its_own_end(make_job, redis_client, monkeypatch):
     job = _run(monkeypatch, make_job, {"complete": True, "covered_to": None})
     assert job.status == "done" and job.date_to == job.asked
+
+
+def test_the_shorter_window_survives_a_retried_progress_write(make_job, redis_client, monkeypatch):
+    published = (datetime.now() - timedelta(days=4)).strftime("%m/%d/%Y")
+    real, tries = tasks._set_progress, []
+
+    def flaky(db, job, **kw):
+        if "records_found" in kw and kw["records_found"] == 1:
+            tries.append(1)
+            if len(tries) == 1:
+                db.rollback()  # what the real one does when its write fails
+                return False
+        return real(db, job, **kw)
+
+    monkeypatch.setattr(tasks, "_set_progress", flaky)
+    job = _run(monkeypatch, make_job, {"complete": False, "covered_to": published})
+    assert len(tries) == 2 and (job.status, job.date_to) == ("done", published)

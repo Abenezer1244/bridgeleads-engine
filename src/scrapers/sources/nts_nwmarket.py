@@ -56,6 +56,15 @@ def listed_adverts(listing_html: str) -> list[tuple[str, date]]:
     return list(out.items())
 
 
+def advert_count(listing_html: str) -> int:
+    """How many adverts the page shows, read or not."""
+    return len(set(re.findall(r'id="advert_(\d+)"', listing_html)))
+
+
+def has_next_page(listing_html: str) -> bool:
+    return 'title="Next Page"' in listing_html
+
+
 def extract_pdf_url(advert_html: str) -> str | None:
     """The notice PDF linked from an advert page, absolute on our host, or None."""
     m = _PDF_HREF.search(advert_html)

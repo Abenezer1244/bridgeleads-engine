@@ -461,7 +461,6 @@ def _nwm_discover(get, since, *, headers, deadline):
     from src.scrapers.sources import nts_nwmarket as nwm
 
     found: dict[str, object] = {}
-    full_page = 0
     for page in range(1, _NWM_MAX_PAGES + 1):
         if page > 1:
             time.sleep(nwm.CRAWL_DELAY_S)
@@ -473,15 +472,15 @@ def _nwm_discover(get, since, *, headers, deadline):
             raise RuntimeError(f"listing page {page}: "
                                + (f"HTTP {resp.status_code}" if resp is not None else type(last).__name__))
         listed = nwm.listed_adverts(resp.text)
-        if not listed:
-            raise RuntimeError(f"listing page {page} shows no adverts")
+        shown = nwm.advert_count(resp.text)
+        if not listed or len(listed) != shown:
+            raise RuntimeError(f"listing page {page}: read {len(listed)} of {shown} adverts")
         if all(u in found for u, _day in listed):
             # The site stopped turning pages before the window's start (Codex).
             raise RuntimeError(f"listing page {page} repeats earlier adverts")
         found.update(listed)
-        full_page = max(full_page, len(listed))
-        # Past the window's start, or a short page: the listing's last.
-        if max(day for _u, day in listed) < since or len(listed) < full_page:
+        # Past the window's start, or the listing's last page.
+        if max(day for _u, day in listed) < since or not nwm.has_next_page(resp.text):
             break
     else:
         raise RuntimeError(f"{_NWM_MAX_PAGES} listing pages did not reach {since.isoformat()}")
@@ -578,12 +577,18 @@ def crawl_nts_nwmarket_asotin() -> dict:
             attempted += 1
             if version < kept_from:
                 unread_old.add(advert)
-            try:
-                if advert in unread_old and rds is not None:
+            if advert in unread_old and rds is not None:
+                try:
                     tries = f"{seen_key(advert, version)}:tries"
                     if rds.incr(tries) >= _NWM_OLD_TRIES:
-                        unread_old.discard(advert)  # its last try: never hold the crawl forever
+                        # Its last try: remembered whatever comes of it, so one that never
+                        # reads neither holds the heartbeat nor crowds out newer adverts.
+                        rds.set(seen_key(advert, version), "1", ex=_NWM_OLD_SEEN_TTL_S)
+                        unread_old.discard(advert)
                     rds.expire(tries, _NWM_OLD_SEEN_TTL_S)
+                except Exception as exc:  # noqa: BLE001 -- uncounted: read it, keep the hold
+                    _logger.warning("Asotin NTS retry count unavailable: %s", str(exc)[:120])
+            try:
                 time.sleep(nwm.CRAWL_DELAY_S)
                 # Follows the site's case-canonicalising 301 (every hop re-validated);
                 # the answer must still come from nwmarket itself.
@@ -676,10 +681,12 @@ def crawl_nts_nwmarket_asotin() -> dict:
         )
     # Most adverts are not Asotin trustee sales, so 0 upserts is normal (as Clark). Alert
     # when discovery found nothing, or when every advert this run attempted failed.
-    _alert_if_crawl_barren(
-        nwm.SOURCE, discovered=attempted or len(adverts), upserted=summary["upserted"],
-        errored=attempted - summary["read"], alert_on_zero_upserts=False,
-    )
+    # A stopped paper has had its own alert above.
+    if attempted or not stopped:
+        _alert_if_crawl_barren(
+            nwm.SOURCE, discovered=attempted or len(adverts), upserted=summary["upserted"],
+            errored=attempted - summary["read"], alert_on_zero_upserts=False,
+        )
     return summary
 
 

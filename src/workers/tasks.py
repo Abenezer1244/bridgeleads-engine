@@ -1519,6 +1519,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 doc_types=config.doc_types, date_from=date_from, date_to=date_to,
                 range_mode=range_mode, scraper_class=scraper_class,
             )
+            _covered_to = None
             records = shared_scrape.load(_share)
             if records is None:
                 _outcome: dict = {}
@@ -1531,19 +1532,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 if _share:
                     shared_scrape.save(
                         _share, records, complete=_outcome.get("complete", False))
-                if _outcome.get("covered_to"):
-                    # The county has published less than the window asked for. Recorded as
-                    # the window's end, so "since last run" comes back for the rest. Fenced
-                    # like the window write above: a stale attempt records nothing.
-                    _covered = db.execute(
-                        _sa_update(Job)
-                        .where(Job.id == job_id, Job.status.not_in(_TERMINAL_STATUSES),
-                               *_attempt_clauses(attempt_token))
-                        .values(date_to=_outcome["covered_to"])
-                    ).rowcount
-                    if not _still_ours(_covered == 1):
-                        return
-                    set_committed_value(job, "date_to", _outcome["covered_to"])
+                _covered_to = _outcome.get("covered_to")
         except TimeoutError:
             _logger.error("Scraper timed out after %ds for job %s", _SCRAPE_TIMEOUT, job_id)
             try:
@@ -1690,6 +1679,9 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 commit=False,
                 records_found=len(records),
                 last_progress_at=_now(),
+                # The county has published less than the window asked for: recorded as the
+                # window's end, so "since last run" comes back for the rest.
+                **({"date_to": _covered_to} if _covered_to else {}),
             )
             for _ in range(2)
         ):
@@ -1699,6 +1691,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "run it again."
             )
             return
+        if _covered_to:
+            set_committed_value(job, "date_to", _covered_to)
         _publish_log(r, job_id, "success", f"Scrape complete: {len(records)} records found", db=db)
 
         # ── Phase 3: honest probate output ────────────────────────────────────

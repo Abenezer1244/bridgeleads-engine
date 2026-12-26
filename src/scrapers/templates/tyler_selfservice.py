@@ -203,7 +203,6 @@ class TylerSelfServiceScraper(BridgeScraper):
             self.web_root = lowercase_root
             self.base_url = lowercase_root
             await self.navigate(lowercase_root)
-        self._raise_if_refused()
 
         # Step 1: disclaimer (a required disclaimer we cannot accept = real failure)
         if not await self._bypass_disclaimer():
@@ -228,6 +227,7 @@ class TylerSelfServiceScraper(BridgeScraper):
 
         _logger.info("Document Type Search URL: %s", search_url)
         await self.navigate(search_url)
+        self._raise_if_refused()
         try:
             await self.page.wait_for_load_state("networkidle", timeout=15_000)
         except Exception:
@@ -365,7 +365,7 @@ class TylerSelfServiceScraper(BridgeScraper):
                 # A click can be aborted by the portal (net::ERR_ABORTED, production
                 # 2026-12-25). Load the page again: the answer may have gone through.
                 await self.navigate(self.base_url)
-                self._raise_if_refused()
+            self._raise_if_refused()
             try:
                 await self.page.wait_for_load_state("networkidle", timeout=10_000)
             except Exception:
@@ -383,12 +383,15 @@ class TylerSelfServiceScraper(BridgeScraper):
             )
 
             try:
-                async with self.page.expect_navigation(timeout=15_000, wait_until="domcontentloaded"):
+                async with self.page.expect_navigation(timeout=15_000, wait_until="domcontentloaded") as answer:
                     await btn.click()
+                response = await answer.value
+                self.nav_status = response.status if response else None
             except Exception as exc:
                 _logger.warning("Disclaimer click %d/%d failed: %s",
                                 attempt, settings.MAX_RETRIES, str(exc)[:120])
                 continue
+            self._raise_if_refused()
 
             try:
                 await self.page.wait_for_load_state("networkidle", timeout=10_000)

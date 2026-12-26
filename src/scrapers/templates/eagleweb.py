@@ -1022,8 +1022,12 @@ class EagleWebScraper(BridgeScraper):
         # A refused search answers on docSearchPOST.jsp itself, with the reason in the page.
         ceiling = _search_ceiling(await self.page.inner_text("body"))
         if ceiling is None:
-            await self.page.wait_for_url("**/docSearchResults*", timeout=60_000,
-                                         wait_until="domcontentloaded")
+            try:
+                await self.page.wait_for_url("**/docSearchResults*", timeout=60_000,
+                                             wait_until="domcontentloaded")
+            except Exception:
+                await self._raise_if_blocked()
+                raise
         return ceiling
 
     async def _submit_search(self) -> None:
