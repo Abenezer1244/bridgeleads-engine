@@ -38,7 +38,7 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 **Facts learned:** nwmarket.com marks each notice `id="advert_N"` and every page but the last with a "Next Page" link. A local test Postgres with `fsync=off` runs the suite several times faster.
 
-**Pending / Handoff:** Cowlitz's newest probate documents carry no parcel number yet, and leads without one are dropped, so a filing indexed late may never be delivered: worth its own look. Nothing is pushed or deployed. After a deploy, watch the canary for a day before calling a county healthy.
+**Pending / Handoff:** some Cowlitz probate and lis pendens documents are filed by section and township with no parcel number (live 2026-12-26), and leads without one are dropped by the existing rule: worth its own look. Nothing is pushed or deployed. After a deploy, watch the canary for a day before calling a county healthy.
 
 ---
 
