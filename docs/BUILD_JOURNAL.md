@@ -24,6 +24,7 @@ to understand *why* the code is the way it is and *what's been attempted before*
 **Built:** branch `fix/county-health-and-douglas-auction-owed` (migration 206), website branch `fix/amount-not-published`. Cause table and design: `tasks/county-health-plan.md`.
 - **EagleWeb (Lewis, Pacific, Thurston):** the portal refuses a search ending after the date it has published. The scraper now reads that date, searches up to it and stores it as the run's window end, so "since last run" comes back for the rest. The public login is matched as a button too, and a landing page that forwards is followed.
 - **Tyler (Okanogan):** an aborted disclaimer is tried again; a 403 is reported as a refusal.
+- **Cowlitz:** its renamed search form was fixed in #746. The portal still at times never draws a day or a document, so each is asked again (three tries) before the run fails.
 - **Benton tax:** the results sheet of a finished sale is a verified zero. An unknown document still fails.
 - **Asotin:** notices are found through the listing pages, since the sitemap has been 404 since 11-16. A paper that stopped posting never counts as read.
 - **Health:** one stored state per record type (healthy, verified zero, degraded, source unavailable, access blocked, parser, worker, data quality, unknown), printed by `python -m scripts.county_health`. `health_status` and its paging are unchanged.
@@ -33,11 +34,11 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 **Failed / Blocked:** Spokane's search is answered by Cloudflare with a 429 and an interactive check. We do not bypass it. Asotin's paper has posted nothing since 12-01. Chelan and Cowlitz auction notices wait for an operator's review, and Clark's are held on purpose. Those types stay red.
 
-**Caught in review (Codex, three rounds):** a partial result counted as healthy; a name in an exception could have been stored; a failed Asotin notice could fall out of the catch-up window; the shorter window could be lost when the progress write was retried.
+**Caught in review (Codex, four rounds):** a partial result counted as healthy; a name in an exception could have been stored; a failed Asotin notice could fall out of the catch-up window; the shorter window could be lost when the progress write was retried.
 
 **Facts learned:** nwmarket.com marks each notice `id="advert_N"` and every page but the last with a "Next Page" link. A local test Postgres with `fsync=off` runs the suite several times faster.
 
-**Pending / Handoff:** nothing is pushed or deployed. After a deploy, watch the canary for a day before calling a county healthy.
+**Pending / Handoff:** Cowlitz's newest probate documents carry no parcel number yet, and leads without one are dropped, so a filing indexed late may never be delivered: worth its own look. Nothing is pushed or deployed. After a deploy, watch the canary for a day before calling a county healthy.
 
 ---
 

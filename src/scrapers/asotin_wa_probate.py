@@ -160,7 +160,7 @@ class AsotinWAProbateScraper(BridgeScraper):
                 _COUNTY, "probate_notices",
                 f"0 probate leads, but {pending} notice(s) in the window are still waiting on "
                 "the county parcel layer; refusing to report an empty list",
-                record_type=RECORD_TYPE)
+                record_type=RECORD_TYPE, health_state="data_quality_failure")
         if pending:
             _logger.warning("asotin probate: %d notice(s) in the window still waiting on the "
                             "county parcel layer; this list may be short", pending)

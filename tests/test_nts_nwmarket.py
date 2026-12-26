@@ -307,7 +307,7 @@ def test_after_an_outage_the_window_reaches_back_to_the_last_complete_read(monke
             "last_success_at": datetime.fromisoformat(day).replace(tzinfo=UTC)})
 
     today = date(2026, 12, 26)
-    for day, start in (("2026-12-25", date(2026, 12, 19)), ("2026-11-15", date(2026, 11, 13)),
+    for day, start in (("2026-12-25", date(2026, 12, 18)), ("2026-11-15", date(2026, 11, 8)),
                        ("2026-01-01", date(2026, 10, 27)), (None, date(2026, 12, 19))):
         last(day)
         assert _nwm_window_start(None, today) == start

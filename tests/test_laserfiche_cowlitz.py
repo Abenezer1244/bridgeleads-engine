@@ -441,3 +441,21 @@ async def test_a_day_the_portal_never_drew_is_asked_for_again_then_fails(monkeyp
     with pytest.raises(ScraperExecutionError, match="results count never appeared"):
         await s._collect("12/20/2026", "12/21/2026")
     assert asked == ["12/20/2026"] * settings.MAX_RETRIES
+
+
+async def test_a_document_that_never_settled_is_opened_again(monkeypatch):
+    opened: list[str] = []
+    s = _FixturePortal({})
+
+    async def no_wait():
+        pass
+
+    async def read(row):
+        opened.append(row["afn"])
+        if len(opened) == 1:
+            raise s._fail("entry properties never settled")
+        return {"Rec Doc AFN": [row["afn"]]}
+
+    monkeypatch.setattr(s, "polite_delay", no_wait)
+    assert await s._persist(read, {"afn": "1-0"}) == {"Rec Doc AFN": ["1-0"]}
+    assert opened == ["1-0", "1-0"]

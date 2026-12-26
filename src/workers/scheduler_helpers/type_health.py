@@ -21,7 +21,7 @@ UNKNOWN = "unknown"                            # never probed, or not recently
 # carry a name off the page, and this is stored.
 STATED_DETAIL = {
     SOURCE_UNAVAILABLE: "the notice cache has not been refreshed by a complete crawl lately",
-    DATA_QUALITY_FAILURE: "recorded notices are waiting for operator review",
+    DATA_QUALITY_FAILURE: "recorded notices are waiting for operator review or a parcel match",
 }
 
 GOOD = frozenset({HEALTHY, VERIFIED_ZERO})

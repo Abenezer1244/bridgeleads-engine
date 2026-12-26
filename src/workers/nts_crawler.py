@@ -442,7 +442,8 @@ def crawl_nts_columbian_clark() -> dict:
 
 def _nwm_window_start(db, today):
     """Where discovery starts: the usual window, or back to the last complete read when the
-    source was down longer, so an outage's notices are still read. Bounded."""
+    source was down longer, so an outage's notices are still read. That read's own window is
+    kept too: a notice that failed in it stays reachable while the heartbeat is held. Bounded."""
     from src.scrapers.enrichment.source_health import get_source_state
     from src.scrapers.sources import nts_nwmarket as nwm
     from src.scrapers.trustee_sale import nts_crawl_heartbeat_key
@@ -451,7 +452,7 @@ def _nwm_window_start(db, today):
     start = today - timedelta(days=_NWM_WINDOW_DAYS)
     if last is None:
         return start
-    return max(today - timedelta(days=_NWM_MAX_REACH_DAYS), min(start, last.date() - timedelta(days=2)))
+    return max(today - timedelta(days=_NWM_MAX_REACH_DAYS), min(start, last.date() - timedelta(days=_NWM_WINDOW_DAYS)))
 
 
 def _nwm_discover(get, since, *, headers, deadline):
