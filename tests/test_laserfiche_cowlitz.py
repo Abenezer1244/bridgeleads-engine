@@ -9,6 +9,8 @@ Live facts behind these tests (read-only, 2026-11-15):
 * Cowlitz indexes the TRUSTEE as grantor on a notice of trustee's sale, sometimes an
   individual attorney, so the borrower must come from the grantees.
 """
+import asyncio
+import json
 import re
 from pathlib import Path
 
@@ -327,3 +329,87 @@ async def test_a_viewer_stuck_half_rendered_fails_instead_of_dropping_parties(pa
     page.wait_for_timeout = _no_wait
     with pytest.raises(ScraperExecutionError, match="never settled"):
         await s._entry_fields("3799745-0")
+
+
+# ── The search form and its virtual-scroll grid, as traced live 2026-12-25: 40 rows in the
+# page at a time, one listing request in flight, scrolls ignored until it is answered.
+_PORTAL = """<!doctype html><body>
+<input id="SearchAuditorsPublicRecords_Input0"><input id="SearchAuditorsPublicRecords_Input0_end">
+<input type="submit" value="Submit" onclick="submitSearch()"><div id="count"></div>
+<div id="box" style="height:506px;overflow-y:auto"><div id="space" style="position:relative">
+<table class="ui-datatable-virtual-table" style="position:absolute;border-spacing:0"></table></div></div>
+<script>
+let day = '', total = 0, first = 0, busy = false;
+const box = document.getElementById('box'), table = document.querySelector('table');
+async function load(start) {
+  busy = true;
+  const res = await fetch('/WLAudPublic/SearchService.aspx/GetSearchListing',
+                          {method: 'POST', body: JSON.stringify({day, start})});
+  const rows = await res.json();
+  await new Promise(done => setTimeout(done, 100));
+  table.innerHTML = rows.map(i => '<tr style="height:40px"><td></td><td><a href="/WLAudPublic/DocView.aspx?id=' + i
+    + '">' + (3799000 + i) + '-0</a></td><td>' + day + '</td><td>Deed</td>' + '<td></td>'.repeat(5) + '</tr>').join('');
+  first = start; table.style.top = start * 40 + 'px'; busy = false;
+}
+async function submitSearch() {
+  day = document.getElementById('SearchAuditorsPublicRecords_Input0').value;
+  const end = document.getElementById('SearchAuditorsPublicRecords_Input0_end').value;
+  total = await (await fetch('/WLAudPublic/total?' + day + '-' + end)).json();
+  document.getElementById('count').textContent = total + ' Results';
+  document.getElementById('space').style.height = total * 40 + 'px';
+  if (total) load(0);
+}
+box.addEventListener('scroll', () => {
+  const top = box.scrollTop;
+  if (!busy && (top + 506 > (first + 40) * 40 || top < first * 40)) load(Math.floor(top / 800) * 20);
+});
+</script></body>"""
+
+
+async def _serve_portal(page, per_day: dict[str, int], delay_s: float):
+    async def handle(route):
+        url = route.request.url
+        if "CustomSearch.aspx?SearchName=SearchAuditorsPublicRecords&" in url:
+            await route.fulfill(body=_PORTAL, content_type="text/html")
+        elif "/total?" in url:
+            start, end = url.split("?")[1].split("-")
+            assert start == end
+            await route.fulfill(json=per_day[start])
+        elif "GetSearchListing" in url:
+            ask = json.loads(route.request.post_data)
+            await asyncio.sleep(delay_s)
+            await route.fulfill(json=list(range(ask["start"], min(ask["start"] + 40, per_day[ask["day"]]))))
+        else:  # the form's old name: an empty page
+            await route.fulfill(body="<body></body>", content_type="text/html")
+
+    await page.route("**/*", handle)
+    s = _on(page)
+    s.navigate = page.goto  # the served page above; no DNS lookup of the county's host
+    return s
+
+
+def _listener_counts(page) -> list[int]:
+    return [len(page._impl_obj.listeners(e)) for e in ("request", "requestfinished", "requestfailed")]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_portal_is_read_whole_day_after_day(page):
+    s = await _serve_portal(page, {"11/12/2026": 97, "11/13/2026": 45, "11/14/2026": 0}, delay_s=4)
+    before = _listener_counts(page)
+    rows = await s._collect("11/12/2026", "11/14/2026")
+    assert _listener_counts(page) == before
+    for day, total in (("11/12/2026", 97), ("11/13/2026", 45)):
+        got = {r["href"] for r in rows if r["date"] == day}
+        assert got == {f"/WLAudPublic/DocView.aspx?id={i}" for i in range(total)}
+    assert len(rows) == 97 + 45
+
+
+@pytest.mark.asyncio
+async def test_rows_the_portal_never_serves_fail_the_day(page, monkeypatch):
+    monkeypatch.setattr("src.scrapers.templates.laserfiche_weblink._LISTING_TIMEOUT_S", 1)
+    s = await _serve_portal(page, {"11/12/2026": 97}, delay_s=6)
+    before = _listener_counts(page)
+    with pytest.raises(ScraperExecutionError, match="not served within 1s for 11/12/2026"):
+        await s._collect("11/12/2026", "11/12/2026")
+    assert _listener_counts(page) == before
+    await page.unroute_all(behavior="ignoreErrors")

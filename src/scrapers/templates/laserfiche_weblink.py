@@ -6,8 +6,7 @@ First confirmed: Cowlitz County, WA.
 Laserfiche WebLink sites share:
 - Welcome page at /WLAudPublic/welcome.aspx (no disclaimer, just entry links)
 - Custom search form at /CustomSearch.aspx with numbered inputs:
-  - Search_Input0 + Search_Input0_end: recording date range
-  - Search_Input11: document type filter (optional)
+  - <SearchName>_Input0 + <SearchName>_Input0_end: recording date range
   - Submit button triggers ASP.NET postback
 - Results table with columns:
   AFN, Recording Date, Doc Type Desc, Volume, Page, Grantor, Grantee, Parcel
@@ -18,8 +17,10 @@ Volume reference (Cowlitz 2026-04-12):
 - 7-day total: 475 records (all types)
 """
 
+import asyncio
 import html
 import re
+import time
 from datetime import datetime, timedelta
 from urllib.parse import urljoin
 
@@ -41,6 +42,12 @@ from src.scrapers.reliability import ScraperExecutionError, detect_block
 from src.utils.logger import setup_logger
 
 _logger = setup_logger("scraper.template.laserfiche")
+
+# The county's search form: its URL name and the prefix of its input ids. Fixed on purpose:
+# a renamed form fails loud, where a guessed one could search a different field.
+# Cowlitz renamed it from "Search" about 2026-12-10.
+_SEARCH_NAME = "SearchAuditorsPublicRecords"
+_LISTING_TIMEOUT_S = 30
 
 _DOC_TYPE_MAP = {
     # Bare "ESTATE" is excluded — it whole-word-matches "REAL ESTATE
@@ -357,16 +364,53 @@ class LaserficheWebLinkScraper(BridgeScraper):
 
     async def _search(self, date_from: str, date_to: str) -> tuple[int, list[dict]]:
         """Run one date-range search; return (portal count, distinct raw rows)."""
-        search_url = f"{self.app_root}/CustomSearch.aspx?SearchName=Search&dbid=0&repo=CCIMAGES"
+        search_url = f"{self.app_root}/CustomSearch.aspx?SearchName={_SEARCH_NAME}&dbid=0&repo=CCIMAGES"
         await self.navigate(search_url)
         try:
             await self.page.wait_for_load_state("networkidle", timeout=15_000)
         except Exception:  # noqa: BLE001 -- the date fill below fails loud if the page is not there
             pass
         await self.page.wait_for_timeout(2_000)
+
+        # Grid rows arrive by XHR, seconds late when the portal is slow: watch those
+        # requests so the reader never scrolls past rows that are still on their way.
+        page, pending = self.page, set()
+
+        def started(request) -> None:
+            if "GetSearchListing" in request.url:
+                pending.add(request)
+
+        def ended(request) -> None:
+            # The grid draws its rows a moment after the response.
+            asyncio.get_running_loop().call_later(0.3, pending.discard, request)
+
+        page.on("request", started)
+        page.on("requestfinished", ended)
+        page.on("requestfailed", ended)
         try:
-            await self.page.locator("#Search_Input0").fill(date_from)
-            await self.page.locator("#Search_Input0_end").fill(date_to)
+            return await self._submit_and_read(date_from, date_to, pending)
+        finally:
+            page.remove_listener("request", started)
+            page.remove_listener("requestfinished", ended)
+            page.remove_listener("requestfailed", ended)
+
+    async def _settle(self, pause_ms: int, pending: set, day: str) -> None:
+        """Wait ``pause_ms``, then until every listing request is answered and drawn."""
+        await self.page.wait_for_timeout(pause_ms)
+        deadline = time.monotonic() + _LISTING_TIMEOUT_S
+        while pending:
+            if time.monotonic() > deadline:
+                raise self._fail(
+                    f"result rows not served within {_LISTING_TIMEOUT_S}s for {day}", day, day,
+                )
+            await self.page.wait_for_timeout(100)
+
+    async def _submit_and_read(
+        self, date_from: str, date_to: str, pending: set,
+    ) -> tuple[int, list[dict]]:
+        try:
+            await self.page.locator(f"#{_SEARCH_NAME}_Input0").fill(date_from)
+            await self.page.locator(f"#{_SEARCH_NAME}_Input0_end").fill(date_to)
             await self.page.locator("input[type='submit'][value='Submit']").first.click()
         except Exception as exc:
             # A failed fill/submit means the search never ran; never read it as 0.
@@ -409,7 +453,7 @@ class LaserficheWebLinkScraper(BridgeScraper):
                     new += 1
             return new
 
-        await self.page.wait_for_timeout(1_500)
+        await self._settle(1_500, pending, date_from)
         empty_streak = 0
         for _ in range(200):
             new = await capture()
@@ -423,12 +467,12 @@ class LaserficheWebLinkScraper(BridgeScraper):
                 # threshold, so the last frames never render: oscillate to force them.
                 for sweep_top in (-2400, -1600, -800, 0, -2000, -1200, -400):
                     await self._scroll_to_bottom_offset(sweep_top)
-                    await self.page.wait_for_timeout(900)
+                    await self._settle(900, pending, date_from)
                     await capture()
                     if len(rows) >= total:
                         break
                 break
-            await self.page.wait_for_timeout(1_200)
+            await self._settle(1_200, pending, date_from)
         return total, list(rows.values())
 
     async def _scroll_to_bottom_offset(self, offset: int) -> None:
