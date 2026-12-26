@@ -1012,7 +1012,8 @@ def download_tracerfy_csv(download_url: str) -> str:
 # enrichment_data.source of the code-violation scrapers (king_wa_code_violation and its
 # king_cv_sources adapters, pierce_wa_code_violation).
 _KING_CODE_VIOLATION_SOURCES = frozenset({king_cv_sources.SEATTLE_SDCI, king_cv_sources.BELLEVUE,
-                                          king_cv_sources.BURIEN, king_cv_sources.KINGCO_ACCELA})
+                                          king_cv_sources.BURIEN, king_cv_sources.KINGCO_ACCELA,
+                                          king_cv_sources.SAMMAMISH})
 CODE_VIOLATION_SOURCES = _KING_CODE_VIOLATION_SOURCES | {"tacoma_code_violations"}
 
 

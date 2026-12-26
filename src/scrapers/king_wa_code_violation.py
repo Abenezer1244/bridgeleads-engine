@@ -23,6 +23,7 @@ import asyncio
 import threading
 from collections.abc import Sequence
 
+from src.config import settings
 from src.scrapers.base_scraper import BridgeScraper, ScrapedRecord
 from src.scrapers.king_cv_sources.base import (
     CodeViolationSource,
@@ -41,6 +42,17 @@ _logger = setup_logger("scraper.king_wa_code_violation")
 # The registration list: every adapter the King code_violation connector runs, in order.
 SOURCES: tuple[type[CodeViolationSource], ...] = (
     SeattleSDCISource, BellevueSource, BurienSource, KingCountyAccelaSource)
+
+
+
+def active_sources() -> tuple[type[CodeViolationSource], ...]:
+    """SOURCES, plus the cities whose permission is settled by a switch."""
+    if not settings.KING_CV_SAMMAMISH_ENABLED:
+        return SOURCES
+    from src.scrapers.king_cv_sources.sammamish import SammamishSource
+
+    return (*SOURCES[:-1], SammamishSource, SOURCES[-1])  # the slowest source stays last
+
 
 SOURCE_OK = "ok"
 SOURCE_FAILED = "failed"
@@ -180,13 +192,13 @@ class KingWACodeViolationScraper(BridgeScraper):
 
         if record_type != "code_violation":
             return None
-        return dataset(scope_note())
+        return dataset(scope_note(active_sources()))
 
     def __init__(self, record_type: str = "code_violation", *,
                  sources: Sequence[CodeViolationSource] | None = None):
         super().__init__()
         self.sources: list[CodeViolationSource] = (
-            list(sources) if sources is not None else [cls() for cls in SOURCES])
+            list(sources) if sources is not None else [cls() for cls in active_sources()])
         if not self.sources:
             raise ValueError("King code violations need at least one source")
         #: {source key: "ok" | "failed"} for the last scrape.

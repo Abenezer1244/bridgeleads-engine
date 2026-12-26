@@ -173,7 +173,7 @@ king AS (
     AND sc.record_type = :record_type AND j.finished_at >= :since
     AND j.finished_at < (SELECT finished_at FROM me)
 )"""
-_KING_OWNER_SQL = "WITH" + _KING_JOBS + """, prev AS (
+_KING_OWNER_SQL = f"""WITH {_KING_JOBS}, prev AS (
   SELECT k.id FROM king k JOIN me ON me.scraper_config_id = k.scraper_config_id
   ORDER BY k.finished_at DESC LIMIT 1
 ), leads AS (
@@ -192,7 +192,7 @@ SELECT count(*) FILTER (WHERE job_id = :job_id) AS run_n,
        count(*) FILTER (WHERE job_id <> :job_id) AS base_n,
        count(*) FILTER (WHERE job_id <> :job_id AND missing) AS base_missing
 FROM leads
-"""
+"""  # noqa: S608 -- splices only a module constant; every value is bound
 _KING_TYPES_SQL = """
 SELECT r.doc_type, CASE WHEN json_typeof(r.enrichment_data) = 'object'
                         THEN r.enrichment_data->>'source' END AS source, count(*) AS n

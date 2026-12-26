@@ -36,7 +36,7 @@ from typing import Any
 
 from sqlalchemy import Boolean, literal_column
 
-from src.scrapers.king_cv_sources import BELLEVUE, BURIEN, KINGCO_ACCELA, SEATTLE_SDCI
+from src.scrapers.king_cv_sources import BELLEVUE, BURIEN, KINGCO_ACCELA, SAMMAMISH, SEATTLE_SDCI
 from src.utils.located_parcel import located_parcel_id, shown_tier_sql
 
 # What both twins trim before judging a value. Spelled once, for both: Python's bare
@@ -86,6 +86,7 @@ OWNER_SOURCE_BY_SOURCE: dict[str, str] = {
     BELLEVUE: KING_OWNER_SOURCE,
     BURIEN: KING_OWNER_SOURCE,
     KINGCO_ACCELA: KING_OWNER_SOURCE,
+    SAMMAMISH: KING_OWNER_SOURCE,
     TACOMA: PIERCE_OWNER_SOURCE,
 }
 

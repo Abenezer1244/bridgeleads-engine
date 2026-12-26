@@ -456,6 +456,9 @@ class Settings(BaseSettings):
     # foreclosure. OFF until the county permits it: its website terms bar commercial use
     # without written permission.
     KING_TAX_FORECLOSURE_LIST_ENABLED: bool = False
+    # Adds Sammamish to King code violations. OFF until the city agrees: its layer states no
+    # licence.
+    KING_CV_SAMMAMISH_ENABLED: bool = False
     # Comma-separated STATE:county:record_type whose daily scrape may be reused by another
     # run asking the same question (src/workers/shared_scrape.py). Empty = off.
     SHARED_SCRAPE_TYPES: str = ""
