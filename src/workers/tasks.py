@@ -825,6 +825,15 @@ class _RunScrapeJobTask(app.Task):
             )
 
 
+def _king_strict(config) -> bool:
+    """King strict qualification applies to this run (switch on, a king_strict_v1 type)."""
+    from src.config import settings as _settings
+    from src.workers.king_owner_evidence import applies
+
+    return bool(_settings.KING_STRICT_QUALIFICATION) and applies(
+        config.county, config.record_type, config.state)
+
+
 def _snohomish_strict(config) -> bool:
     """Snohomish strict qualification applies to new rows of this run (switch on, and a
     Snohomish pre_foreclosure / trustee_sale / tax_delinquent config)."""
@@ -2366,13 +2375,18 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # both and the hold see current evidence (Codex). A failure on a run under the
         # policy (switch on, or any row already stamped) fails the attempt unbilled, like
         # the hold step; if that cannot be told, it fails closed.
-        _snoho_policy = False
+        #
+        # A King run under king_strict_v1 is prepared at the same point, for the same reasons.
+        _snoho_policy = _king_policy = False
+        from src.workers import king_owner_evidence as _king_ev
         from src.workers import snohomish_owner_evidence as _owner_ev
 
-        if _owner_ev.applies(config.county, config.record_type):
+        _is_snoho = _owner_ev.applies(config.county, config.record_type)
+        if not _is_snoho:
+            _owner_ev = _king_ev
+        _strict = _snohomish_strict if _is_snoho else _king_strict
+        if _is_snoho or _king_ev.applies(config.county, config.record_type, config.state):
             try:
-                from src.config import settings as _settings
-
                 # Fenced: the job row is locked and this attempt's ownership checked, and
                 # the lock is held through the commit, so a superseded worker can never
                 # rewrite the stamps or evidence a replacement qualified and billed on.
@@ -2382,23 +2396,24 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     attempt_state(db, job_id, _boot_user_id, attempt_token))
                 if _prep_exit is not None:
                     db.rollback()
-                    _logger.warning("Job %s: stopping before Snohomish qualification prep "
+                    _logger.warning("Job %s: stopping before qualification prep "
                                     "(%s)", job_id, _prep_exit)
                     if _prep_exit == "terminalized":
                         _terminal_cleanup(db, job_id, _boot_user_id)
                     return
-                _snoho_policy = _owner_ev.prepare_run(
+                _under = _owner_ev.prepare_run(
                     db, job_id, str(job.user_id), county=config.county,
                     record_type=config.record_type,
-                    enabled=bool(_settings.SNOHOMISH_STRICT_QUALIFICATION),
+                    enabled=_strict(config),
                 )
                 db.commit()
+                _snoho_policy, _king_policy = _under and _is_snoho, _under and not _is_snoho
             except Exception as exc:
                 reraise_time_limit(exc)
                 db.rollback()
-                _logger.error("Job %s: Snohomish qualification prep failed: %s", job_id,
+                _logger.error("Job %s: qualification prep failed: %s", job_id,
                               type(exc).__name__)
-                _under_policy = _snohomish_strict(config)
+                _under_policy = _strict(config)
                 if not _under_policy:
                     try:
                         _under_policy = _owner_ev.run_is_stamped(db, job_id, str(job.user_id))
@@ -2414,7 +2429,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                         reraise_time_limit(cleanup_exc)
                         db.rollback()
                         _alert_dedup_release_failed(job_id, _boot_user_id,
-                                                    "snohomish_qualification_prep", cleanup_exc)
+                                                    "snohomish_qualification_prep" if _is_snoho
+                                                    else "king_qualification_prep", cleanup_exc)
                     _fail_attempt(
                         "Lead checks could not be completed, so no file was delivered and "
                         "you were not charged. Please run the scraper again."
@@ -2640,7 +2656,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 mark_no_address_rows(db, job_id=job_id, user_id=str(job.user_id))
                 # King tax: rows with an address but no owner yet are held as not
                 # qualified (only stamped rows are subject; owner, 2026-11-30).
-                if is_king_tax(config.county, config.record_type):
+                if _king_policy or is_king_tax(config.county, config.record_type):
                     _owner_held = mark_not_qualified_rows(
                         db, job_id=job_id, user_id=str(job.user_id))
             db.commit()
@@ -2663,7 +2679,15 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "were not charged. Please run the scraper again."
             )
             return
-        if not _is_cv and is_king_tax(config.county, config.record_type) and _owner_held:
+        if _king_policy and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
+                "delivered and not billed, because the county's owner, the parcel, the property "
+                "address or the mailing address could not be confirmed yet.",
+                db=db,
+            )
+        elif not _is_cv and is_king_tax(config.county, config.record_type) and _owner_held:
             _publish_log(
                 r, job_id, "warning",
                 f"{_owner_held:,} tax record{'s' if _owner_held != 1 else ''} held back: "

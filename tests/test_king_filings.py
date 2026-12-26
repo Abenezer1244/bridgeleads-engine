@@ -455,3 +455,29 @@ async def test_the_mark_is_never_shown():
     from src.api.schemas import INTERNAL_ENRICHMENT_KEYS
 
     assert king_filings.RULE_KEY in INTERNAL_ENRICHMENT_KEYS
+
+
+async def test_a_new_filing_is_delivered_late_after_the_first_lead_was_purged(rig, both_on, late):
+    """The claim stands with no row left to point at; the new filing is still its own lead."""
+    first, _ = rig.deliver("probate", [("20260101000001", "01/01/2026")])
+    job, ids = rig.run("probate", [("20260601000002", "06/01/2026")])
+    rig.settle(job, "probate")
+    _hold(rig, ids[0])
+    rig.finish(job)
+    rig.purge(first)
+    assert late()["delivered"] == 1
+
+
+async def test_a_sibling_held_up_by_a_failed_run_is_not_lost_behind_a_charged_lead(rig, both_on, late):
+    a, b = ("20260601000001", "06/01/2026"), ("20260601000002", "06/01/2026")
+    rig.deliver("death_certificate", [a])
+    other, _ = rig.run("death_certificate", [b])
+    assert rig.settle(other, "death_certificate") == (0, 1)
+    job, ids = rig.run("probate", [a, b])
+    rig.settle(job, "probate")
+    assert rig.finish(job) == 0
+    assert late()["delivered"] == 0, "the other run is still going"
+    rig.db.execute(text("UPDATE jobs SET status = 'failed' WHERE id = :j"), {"j": other})
+    rig.db.commit()
+    assert late()["delivered"] == 1
+    assert (rig.row(ids[0]).is_duplicate, rig.row(ids[1]).is_duplicate) == (True, False)

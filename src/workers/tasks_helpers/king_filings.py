@@ -326,9 +326,18 @@ def settle_filings(db, job_id, user_id, record_type) -> tuple[int, int]:
             # place if there is one, otherwise there is nothing to charge for.
             others = sorted((m for m in members if m is not lead and _already_charged(
                 m, charged, record_type, cross=cross, same=by_filing) is None), key=rank)
-            unsure = not others and _already_charged(
-                lead, certain, record_type, cross=cross, same=by_filing) is None
-            _set_rule(db, user_id, lead["id"], WAITING_LEAD if unsure else SAME_FILING, charged_by=charged_by)
+            # None is free now, but one may be held only by an unfinished run: it waits for
+            # that run's outcome, the lead itself before its siblings.
+            waiting = [] if others else sorted((m for m in members if _already_charged(
+                m, certain, record_type, cross=cross, same=by_filing) is None),
+                key=lambda m: (m is not lead, rank(m)))
+            waits = waiting[0] if waiting else None
+            _set_rule(db, user_id, lead["id"], WAITING_LEAD if waits is lead else SAME_FILING,
+                      charged_by=charged_by)
+            if waits is not None and waits is not lead:
+                _set_rule(db, user_id, waits["id"], WAITING_LEAD, charged_by=_already_charged(
+                    waits, charged, record_type, cross=cross, same=by_filing))
+                _repoint_claim_anchor(db, user_id, dedup_hash, waits["id"], [lead["id"]])
             if others:
                 # Late delivery finds a held row by its claim.
                 _repoint_claim_anchor(db, user_id, dedup_hash, others[0]["id"], [lead["id"]])

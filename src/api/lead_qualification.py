@@ -54,7 +54,16 @@ POLICY_KING_TAX_OWNER = "king_tax_owner_v1"
 # Snohomish pre_foreclosure / trustee_sale / tax_delinquent (tasks/snohomish-wa-seven.md,
 # phase 2b). Stamped only while settings.SNOHOMISH_STRICT_QUALIFICATION is on.
 POLICY_SNOHOMISH = "snohomish_v1"
-POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER)
+# King probate / death_certificate / pre_foreclosure / trustee_sale / tax_delinquent: an owner
+# verified for the lead's own parcel, a property address and a mailing address. Stamped only
+# while settings.KING_STRICT_QUALIFICATION is on (src/workers/king_owner_evidence.py).
+POLICY_KING_STRICT = "king_strict_v1"
+POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER, POLICY_KING_STRICT)
+KING_FORECLOSURE_TYPES = ("pre_foreclosure", "trustee_sale")
+KING_STRICT_TYPES = ("probate", "death_certificate", *KING_FORECLOSURE_TYPES, "tax_delinquent")
+KING_EVIDENCE_SOURCE = "king_parcel_owners"
+# Mirror of enrich.KING_ACCOUNT_RESOLVER (a test pins them equal).
+KING_ACCOUNT_RESOLVER = "rpacct_account_number"
 # The record type a Snohomish row was stamped for: its event fields depend on it.
 POLICY_RECORD_TYPE_KEY = "qualification_record_type"
 SNOHOMISH_NTS_TYPES = ("pre_foreclosure", "trustee_sale")
@@ -226,6 +235,19 @@ def snohomish_pin(parcel_id: Any) -> str | None:
     return pin if pin.isascii() and _SNOHOMISH_PIN_RE.fullmatch(pin) else None
 
 
+def king_pin(parcel_id: Any, enrichment_data: Any) -> str | None:
+    """The 10-digit King PIN a row is about: as printed, or the one its printed tax account
+    number maps to exactly (rpacct). None for anything else."""
+    printed = parcel_id.strip(_TRIM) if isinstance(parcel_id, str) else ""
+    if printed.isascii() and _PARCEL_RE.fullmatch(printed):
+        return printed
+    ed = enrichment_data if isinstance(enrichment_data, dict) else {}
+    pin = _json_text(ed.get("resolved_parcel_id"))
+    if ed.get("resolved_by") == KING_ACCOUNT_RESOLVER and pin and pin.isascii() and _PARCEL_RE.fullmatch(pin):
+        return pin
+    return None
+
+
 def party_fingerprint(party_name: Any) -> str | None:
     """sha256 hex of the party name exactly as stored: evidence is valid only for it."""
     if not isinstance(party_name, str):
@@ -242,12 +264,7 @@ def _snohomish_reasons(row: Any, ed: dict) -> list[str]:
     if not _usable(party):
         reasons.append(MISSING_OWNER)
     if pin is not None and _usable(party):
-        evidence = ed.get(EVIDENCE_KEY)
-        evidence = evidence if isinstance(evidence, dict) else {}
-        current = (evidence.get("source") == EVIDENCE_SOURCE
-                   and evidence.get("pin") == pin
-                   and evidence.get("party_fp") == party_fingerprint(party))
-        match = evidence.get("match") if current else None
+        match = _owner_match(row, ed, EVIDENCE_SOURCE, pin)
         if match in ("review", "mismatch"):
             reasons.append(OWNER_CONFLICT)
         elif match in ("absent", "no_parcel"):
@@ -278,6 +295,34 @@ def _snohomish_reasons(row: Any, ed: dict) -> list[str]:
     return reasons
 
 
+def _owner_match(row: Any, ed: dict, source: str, pin: str) -> str | None:
+    """The stored owner evidence's match, if it is about this parcel and this party."""
+    evidence = ed.get(EVIDENCE_KEY)
+    evidence = evidence if isinstance(evidence, dict) else {}
+    current = (evidence.get("source") == source and evidence.get("pin") == pin
+               and evidence.get("party_fp") == party_fingerprint(_field(row, "party_name")))
+    return evidence.get("match") if current else None
+
+
+def _king_reasons(row: Any, ed: dict) -> list[str]:
+    reasons: list[str] = []
+    pin = king_pin(_field(row, "parcel_id"), ed)
+    if pin is None:
+        reasons.append(PARCEL_UNRESOLVED)
+    if not _usable(_str(_field(row, "party_name"))):
+        reasons.append(MISSING_OWNER)
+    elif pin is not None:
+        match = _owner_match(row, ed, KING_EVIDENCE_SOURCE, pin)
+        if match != "verified":
+            reasons.append({"different": OWNER_CONFLICT, "absent": OWNER_NOT_ON_RECORD}
+                           .get(match, OWNER_PENDING))
+    if not _known_address(_str(_field(row, "property_address"))):
+        reasons.append(MISSING_PROPERTY_ADDRESS)
+    if not _known_address(_str(_field(row, "mailing_address"))):
+        reasons.append(MAILING_UNRESOLVED)
+    return reasons
+
+
 def qualification_reasons(row: Any) -> list[str]:
     """Why a subject row is not a deliverable lead; [] when it qualifies or is not subject."""
     ed = _field(row, "enrichment_data")
@@ -288,6 +333,8 @@ def qualification_reasons(row: Any) -> list[str]:
         return [] if _usable(_str(_field(row, "party_name"))) else [MISSING_OWNER]
     if policy == POLICY_SNOHOMISH:
         return _snohomish_reasons(row, ed)
+    if policy == POLICY_KING_STRICT:
+        return _king_reasons(row, ed)
     reasons: list[str] = []
     expected_owner_source = OWNER_SOURCE_BY_SOURCE.get(_str(ed.get("source")) or "")
     if expected_owner_source is None:
@@ -337,6 +384,18 @@ def hold_record(row: Any) -> dict:
             "policy": policy_of(_field(row, "enrichment_data")) or POLICY_CODE_VIOLATION}
 
 
+# mailing_recovery outcomes after which no sweep asks again.
+_MAILING_SETTLED = frozenset({"none", "parcel_not_found", "parcel_mismatch", "gave_up"})
+
+
+def _owner_name_pending(row: Any, ed: dict) -> bool:
+    """The owner sweep still looks a King tax parcel up (the rule the Results page already
+    shows as "owner name pending")."""
+    from src.utils.owner_pending import owner_name_pending
+
+    return owner_name_pending(_field(row, "party_name"), _field(row, "parcel_id"), ed)
+
+
 def qualification_state(row: Any) -> str | None:
     """The state the API shows for a subject row; None for a row not subject to the policy.
 
@@ -352,14 +411,15 @@ def qualification_state(row: Any) -> str | None:
     if not reasons:
         return QUALIFIED
     if policy == POLICY_KING_TAX_OWNER:
-        # Pending exactly while the owner sweep still looks the parcel up (the rule the
-        # Results page already shows as "owner name pending").
-        from src.utils.owner_pending import owner_name_pending
-
-        pending = owner_name_pending(_field(row, "party_name"), _field(row, "parcel_id"), ed)
-        return ENRICHMENT_PENDING if pending else NOT_QUALIFIED_STATE
+        return ENRICHMENT_PENDING if _owner_name_pending(row, ed) else NOT_QUALIFIED_STATE
     if ADDRESS_AMBIGUOUS in reasons or OWNER_CONFLICT in reasons:
         return NEEDS_REVIEW
+    if policy == POLICY_KING_STRICT:
+        # Pending while a sweep or a later county answer can still complete it.
+        waiting = {OWNER_PENDING, MISSING_OWNER, MISSING_PROPERTY_ADDRESS, MAILING_UNRESOLVED}
+        settled = (MISSING_OWNER in reasons and not _owner_name_pending(row, ed)) or (
+            MAILING_UNRESOLVED in reasons and _str(ed.get("mailing_recovery_outcome")) in _MAILING_SETTLED)
+        return ENRICHMENT_PENDING if set(reasons) <= waiting and not settled else NOT_QUALIFIED_STATE
     if policy == POLICY_SNOHOMISH:
         # Evidence still to come (or a mailing the recovery sweep can find): retryable.
         return (ENRICHMENT_PENDING if set(reasons) <= {OWNER_PENDING, MAILING_UNRESOLVED}
@@ -393,6 +453,42 @@ def _known_address_sql(col: str) -> str:
     return (f"({_usable_sql(col)} AND NOT (({_btrim(col)}) COLLATE \"C\" ~* {_UNKNOWN_ADDRESS_SQL}))")
 
 
+def _owner_verified_sql(alias: str, source: str, pin_sql: str) -> tuple[str, ...]:
+    """SQL twin of ``_owner_match(...) == "verified"``."""
+    ev = f"({alias}.enrichment_data -> '{EVIDENCE_KEY}')"
+
+    def ev_str(field: str) -> str:
+        # Exact, byte-wise equality like Python's, whatever collation the column inherits.
+        return f"(json_typeof({ev}->'{field}') = 'string' AND {ev}->>'{field}' COLLATE \"C\""
+
+    return (
+        f"json_typeof({ev}) = 'object'",
+        f"{ev_str('source')} = '{source}')",
+        f"{ev_str('pin')} = {pin_sql})",
+        f"{ev_str('party_fp')} = encode(sha256(convert_to({alias}.party_name, 'UTF8')), 'hex'))",
+        f"{ev_str('match')} = 'verified')",
+    )
+
+
+def king_pin_sql(alias: str) -> str:
+    """SQL twin of king_pin; NULL for a row that is about no single King PIN."""
+    ed = f"{alias}.enrichment_data"
+    printed, mapped = _btrim(f"{alias}.parcel_id"), f"({ed}->>'resolved_parcel_id')"
+    return (f"(CASE WHEN {_ten_digits(printed)} THEN {printed} "
+            f"WHEN {ed}->>'resolved_by' = '{KING_ACCOUNT_RESOLVER}' AND {_ten_digits(mapped)} "
+            f"THEN {mapped} END)")
+
+
+def _king_checks_sql(alias: str) -> str:
+    """The king_strict_v1 checks (the SQL twin of _king_reasons returning [])."""
+    return " AND ".join((
+        _usable_sql(f"{alias}.party_name"),
+        *_owner_verified_sql(alias, KING_EVIDENCE_SOURCE, king_pin_sql(alias)),
+        _known_address_sql(f"{alias}.property_address"),
+        _known_address_sql(f"{alias}.mailing_address"),
+    ))
+
+
 def _snohomish_checks_sql(alias: str, *, owner: bool = True) -> str:
     """The snohomish_v1 checks over ``alias``, all of which must hold (the SQL twin of
     _snohomish_reasons returning []). ``owner=False`` leaves out the owner-of-record
@@ -406,12 +502,6 @@ def _snohomish_checks_sql(alias: str, *, owner: bool = True) -> str:
     ed = f"{alias}.enrichment_data"
     raw_pin = f"replace(replace({_btrim(f'{alias}.parcel_id')}, '-', ''), ' ', '')"
     pin_ok = f"(length({raw_pin}) = 14 AND {raw_pin} COLLATE \"C\" ~ '^[0-9]+$')"
-    ev = f"({ed} -> '{EVIDENCE_KEY}')"
-
-    def ev_str(field: str) -> str:
-        # Exact, byte-wise equality like Python's, whatever collation the column inherits.
-        return f"(json_typeof({ev}->'{field}') = 'string' AND {ev}->>'{field}' COLLATE \"C\""
-
     rt = f"(({ed}->>'{POLICY_RECORD_TYPE_KEY}') COLLATE \"C\")"
     nts_types = ", ".join(f"'{t}'" for t in SNOHOMISH_NTS_TYPES)
     top_ts = f"({ed}->>'ts_number')"
@@ -426,13 +516,7 @@ def _snohomish_checks_sql(alias: str, *, owner: bool = True) -> str:
         f"AND {alias}.delinquent_bill_year IS NOT NULL "
         f"AND json_typeof({ed}->'account_number') = 'string' AND {_usable_sql(account)}))"
     )
-    owner_checks = (
-        f"json_typeof({ev}) = 'object'",
-        f"{ev_str('source')} = '{EVIDENCE_SOURCE}')",
-        f"{ev_str('pin')} = {raw_pin})",
-        f"{ev_str('party_fp')} = encode(sha256(convert_to({alias}.party_name, 'UTF8')), 'hex'))",
-        f"{ev_str('match')} = 'verified')",
-    ) if owner else ()
+    owner_checks = _owner_verified_sql(alias, EVIDENCE_SOURCE, raw_pin) if owner else ()
     return " AND ".join((
         pin_ok,
         _usable_sql(f"{alias}.party_name"),
@@ -493,6 +577,7 @@ def qualified_sql(alias: str) -> str:
     return (f"({policy} NOT IN ({policies}) "
             f"OR ({policy} = '{POLICY_CODE_VIOLATION}' AND COALESCE(({checks}), false)) "
             f"OR ({policy} = '{POLICY_SNOHOMISH}' AND COALESCE(({_snohomish_checks_sql(alias)}), false)) "
+            f"OR ({policy} = '{POLICY_KING_STRICT}' AND COALESCE(({_king_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_TAX_OWNER}' "
             f"AND COALESCE({_usable_sql(f'{alias}.party_name')}, false)))")
 

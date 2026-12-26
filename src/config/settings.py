@@ -444,6 +444,14 @@ class Settings(BaseSettings):
     # property already delivered is a new lead, told apart by its filing number.
     KING_DEATH_FILING_ONE_CLAIM: bool = False
     KING_FILING_ID_DEDUP: bool = False
+    # King strict qualification (src/workers/king_owner_evidence.py king_strict_v1): a King
+    # probate, death-certificate, foreclosure or tax lead is delivered and billed only with an
+    # owner verified for its parcel, a property address and a mailing address; the rest are
+    # held. A billing change that waits for the owner.
+    # LATE_DELIVERY delivers and bills a held row once it completes. Switched off later, rows
+    # already stamped stay under the policy.
+    KING_STRICT_QUALIFICATION: bool = False
+    KING_STRICT_LATE_DELIVERY_ENABLED: bool = False
     # Reads King's Certificate of Delinquency (kingcounty.gov) to label a tax lead as in
     # foreclosure. OFF until the county permits it: its website terms bar commercial use
     # without written permission.

@@ -55,7 +55,9 @@ def test_a_credit_year_is_not_an_unpaid_year():
 
 @pytest.mark.parametrize("on, paid, due", [
     (date(2026, 3, 1), 0, False), (date(2026, 4, 30), 0, False), (date(2026, 5, 1), 0, True),
-    (date(2026, 7, 1), 50000, False), (date(2026, 10, 31), 50000, False), (date(2026, 11, 1), 50000, True),
+    (date(2026, 7, 1), 50000, False), (date(2026, 10, 31), 50000, False),
+    # October 31, 2026 is a Saturday, so the Monday still counts.
+    (date(2026, 11, 2), 50000, False), (date(2026, 11, 3), 50000, True),
     (date(2026, 7, 1), 49999, True)])
 def test_a_charge_is_past_due_only_after_its_due_date(on, paid, due):
     """RCW 84.56.020: April 30 for the first half, October 31 for the second once the first is paid."""
@@ -177,6 +179,7 @@ def test_the_api_row_carries_the_same_facts():
         "mailing_address": None, "enrichment_data": ed, "created_at": datetime.now(tax.COUNTY_TZ)})
     assert (row.tax_balance_status, row.tax_payment_status, row.tax_state) == ("Current", "Unpaid", "Past due")
     assert row.tax_balance_as_of == datetime.now(tax.COUNTY_TZ).date()
+    assert not {"payment_status", "tax_state"} & row.enrichment_data.keys(), "one answer, judged today"
 
 
 # ── The run and the recheck, over HTTP ──────────────────────────────────────────────────
@@ -242,9 +245,26 @@ def test_the_recheck_never_calls_an_unreadable_county_paid(county):
     county.rows = []
     with pytest.raises(RuntimeError, match="empty"):
         king.recheck_balances({"0123456789": [ACCT]})
-    county.rows, county.updated = [_line(2025, 70000)], None
-    with pytest.raises(RuntimeError, match="balance date"):
-        king.recheck_balances({"0123456789": [ACCT]})
+    for updated in (None, int(datetime(2026, 1, 2, tzinfo=tax.COUNTY_TZ).timestamp())):
+        county.rows, county.updated = [_line(2025, 70000)], updated     # undated, then months old
+        with pytest.raises(RuntimeError, match="balance date"):
+            king.recheck_balances({"0123456789": [ACCT]})
+
+
+def test_the_recheck_sums_a_parcel_whose_accounts_span_two_requests(county):
+    """$500 owed on one account and a $500 credit on the other is nothing owed."""
+    first, last = "012345678901", "012345678999"
+    filler = [f"0000000001{i:02d}" for i in range(99)]
+    county.rows = [_line(2025, 50000, acct=first), _line(2025, 0, 50000, acct=last)]
+    got = king.recheck_balances({"0123456789": [first, last], "0000000001": filler})
+    assert got["0123456789"] is None
+
+
+def test_a_window_with_only_charges_not_due_yet_is_not_a_broken_source():
+    rows = [_line(2026, 100000, acct=f"{i:010d}00") for i in range(king._CANARY_MIN_ROWS + 1)]
+    records, stats = king.aggregate_delinquent_rows(
+        rows, start_year=2026, effective_end_year=2026, as_of=date(2026, 2, 1))
+    assert not records and not king.is_parse_break(stats, 0)
 
 
 # ── The county's foreclosure filing ─────────────────────────────────────────────────────

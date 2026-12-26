@@ -121,10 +121,11 @@ _ELIGIBLE_ROW = """
   -- held only for having had no address when its run delivered (lead_actionability
   -- NO_ADDRESS): still enriched, as before that hold existed; never delivered by this
   AND (coalesce(r.enrichment_data->>'delivery_excluded_reason', '') IN ('', 'no_address')
-  -- or held until its owner is named (lead_qualification POLICY_KING_TAX_OWNER): naming
+  -- or held until its owner is named (lead_qualification, King policies): naming
   -- it is what releases it to late delivery
        OR (r.enrichment_data->>'delivery_excluded_reason' = 'not_qualified'
-           AND r.enrichment_data->>'qualification_policy' = 'king_tax_owner_v1'))
+           AND r.enrichment_data->>'qualification_policy'
+               IN ('king_tax_owner_v1', 'king_strict_v1')))
   AND coalesce(r.enrichment_data->>'owner_lookup_outcome', '') <> 'not_on_record'
   AND coalesce(r.enrichment_data->>'owner_recovery_outcome', '')
       NOT IN ('found', 'not_on_record', 'parcel_mismatch', 'gave_up', 'privacy_withheld')

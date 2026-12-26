@@ -166,7 +166,9 @@ def is_parse_break(stats: dict, n_emitted: int) -> bool:
     # Nothing emitted while amounts were unreadable: a decode/format break that a
     # business filter does not explain (X1).
     unreadable = stats.get("quarantined_amount_parcels", 0) > 0
-    return aggregated == 0 or all_overflowed or unreadable
+    # Every charge in the window was read and is simply not due yet (a January run).
+    nothing_parsed = aggregated == 0 and not stats.get("not_yet_due_in_window", 0)
+    return nothing_parsed or all_overflowed or unreadable
 
 
 def _page_params(where: str, offset: int) -> dict:
@@ -283,6 +285,7 @@ def aggregate_delinquent_rows(
         # emitted, since its balance would be short by that line (X1).
         "quarantined_amount_parcels": 0,
         "not_yet_due_rows": 0,
+        "not_yet_due_in_window": 0,
     }
     due_on = as_of or datetime.now(tax.COUNTY_TZ).date()
     not_due_cents: dict[str, int] = defaultdict(int)
@@ -338,6 +341,7 @@ def aggregate_delinquent_rows(
         parcel = acct[:_PARCEL_LEN]
         if owed_cents > 0 and not tax.line_is_due(year, billed, paid, due_on):
             stats["not_yet_due_rows"] += 1
+            stats["not_yet_due_in_window"] += year >= start_year
             not_due_cents[parcel] += owed_cents
             continue
         entry = agg.get(parcel)
@@ -497,19 +501,20 @@ def recheck_balances(accounts: dict[str, list[str]]) -> dict[str, dict | None]:
     scraper.scrape_warnings = []
     scraper._deadline = time.monotonic() + settings.DEFAULT_TIMEOUT * settings.MAX_RETRIES
     as_of = scraper._balance_date()
-    if as_of is None:
-        raise RuntimeError("King tax: no balance date, so nothing can be confirmed as owed now")
+    if tax.balance_status(as_of, datetime.now(tax.COUNTY_TZ).date()) != tax.CURRENT:
+        raise RuntimeError("King tax: no current balance date, so nothing can be confirmed as owed now")
     year = datetime.now(tax.COUNTY_TZ).year
     action = scraper._foreclosure_action()
     out: dict[str, dict | None] = dict.fromkeys(accounts)
+    rows: list[dict] = []                        # summed together: one parcel's accounts may span two pages
     for i in range(0, len(wanted), 100):
         listed = ",".join(f"'{a}'" for a in wanted[i:i + 100])  # digits only, checked above
-        rows = scraper._iter_api_rows(f"account_number in ({listed}) AND bill_year<='{year}'")
-        records, stats = aggregate_delinquent_rows(
-            rows, start_year=0, effective_end_year=year, as_of=as_of, foreclosure=action)
-        if stats["quarantined_amount_parcels"] or stats["overflow"] or stats["unknown_type_rows"]:
-            raise RuntimeError("King tax: a rechecked balance could not be read whole")
-        out.update({r.parcel_id: r.enrichment_data for r in records if r.parcel_id in out})
+        rows.extend(scraper._iter_api_rows(f"account_number in ({listed}) AND bill_year<='{year}'"))
+    records, stats = aggregate_delinquent_rows(
+        rows, start_year=0, effective_end_year=year, as_of=as_of, foreclosure=action)
+    if stats["quarantined_amount_parcels"] or stats["overflow"] or stats["unknown_type_rows"]:
+        raise RuntimeError("King tax: a rechecked balance could not be read whole")
+    out.update({r.parcel_id: r.enrichment_data for r in records if r.parcel_id in out})
     if wanted and not any(out.values()) and not scraper._fetch_page({"$limit": 1}, 0, 0):
         raise RuntimeError("King tax: the dataset is empty, so nothing is known to be paid")
     return out

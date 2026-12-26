@@ -6,13 +6,14 @@ dataset's own publication date and the county's foreclosure filing into one stat
 parcel. Pure (no I/O): the fetches live in sources/king_tax_foreclosure.py and the scraper.
 
 Due dates (RCW 84.56.020): the first half is due April 30 and, once missed, the full year
-is delinquent; when the first half was paid, the second half is due October 31. A charge
+is delinquent; when the first half was paid, the second half is due October 31. A deadline
+on a weekend moves to the Monday (RCW 1.12.070; no legal holiday falls next to either). A charge
 that is not due yet is never part of a "delinquent" balance.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from datetime import date
+from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
 SOURCE = "king_county_delinquent_taxes"
@@ -45,14 +46,18 @@ TAX_STATE_LABELS = {
 BALANCE_STALE_DAYS = 45
 
 
+def _deadline(day: date) -> date:
+    return day + timedelta(days=max(0, 7 - day.weekday()) if day.weekday() > 4 else 0)
+
+
 def line_is_due(bill_year: int, billed_cents: int, paid_cents: int, as_of: date) -> bool:
     """Whether an unpaid charge line was already past its due date on ``as_of``."""
     if bill_year != as_of.year:
         return bill_year < as_of.year
-    if as_of <= date(bill_year, 4, 30):
+    if as_of <= _deadline(date(bill_year, 4, 30)):
         return False
     first_half_paid = billed_cents > 0 and paid_cents * 2 >= billed_cents
-    return not first_half_paid or as_of > date(bill_year, 10, 31)
+    return not first_half_paid or as_of > _deadline(date(bill_year, 10, 31))
 
 
 def unpaid_years(net_cents_by_year: Mapping[int, int]) -> list[int]:
@@ -63,8 +68,9 @@ def unpaid_years(net_cents_by_year: Mapping[int, int]) -> list[int]:
 
 def tax_state(years_owed: Iterable[int], *, as_of: date, in_foreclosure: bool = False,
               sale_date: date | None = None, not_yet_due: bool = False) -> str:
-    """The parcel's state on ``as_of``. ``years_owed`` are past-due years only. ``in_foreclosure`` is only ever True for a parcel
-    the county itself lists in its Certificate of Delinquency."""
+    """The parcel's state on ``as_of``. ``years_owed`` are past-due years only.
+    ``in_foreclosure`` is only ever True for a parcel the county itself lists in its
+    Certificate of Delinquency."""
     years = list(years_owed)
     if not years:
         return NOT_YET_DUE if not_yet_due else PAID

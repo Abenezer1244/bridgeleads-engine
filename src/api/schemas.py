@@ -27,6 +27,7 @@ from src.config.constants import (
     JobStatus,
     NotificationType,
 )
+from src.scrapers.king_tax_state import SOURCE as KING_TAX_SOURCE
 
 # enrichment_data keys that are internal bookkeeping, never part of a customer response.
 # owner_evidence: Snohomish shadow owner-of-record evidence (src/workers/
@@ -34,10 +35,16 @@ from src.config.constants import (
 INTERNAL_ENRICHMENT_KEYS = frozenset({"owner_evidence", "filing_rule"})
 
 
-def _public_enrichment(value: Any) -> Any:
+def _public_enrichment(value: Any, *, tax_judged: bool = True) -> Any:
     """``value`` without internal keys (a new dict; anything else unchanged)."""
-    if isinstance(value, dict) and INTERNAL_ENRICHMENT_KEYS & value.keys():
-        return {k: v for k, v in value.items() if k not in INTERNAL_ENRICHMENT_KEYS}
+    if not isinstance(value, dict):
+        return value
+    # A King tax balance's payment status and stage are stored as of its scrape; the tax_*
+    # response fields say what still holds today, so the stored ones are not shown beside them.
+    hidden = INTERNAL_ENRICHMENT_KEYS | (
+        {"payment_status", "tax_state"} if tax_judged and value.get("source") == KING_TAX_SOURCE else frozenset())
+    if hidden & value.keys():
+        return {k: v for k, v in value.items() if k not in hidden}
     return value
 
 # ─── Auth ─────────────────────────────────────────────────────────────────────
@@ -1682,6 +1689,7 @@ class BatchLeadRow(BaseModel):
     @classmethod
     def _strip_internal_enrichment(cls, v: Any) -> Any:
         return _public_enrichment(v)
+
     # King tax only (king_tax_state.shown_fields): what the balance is worth today. A
     # balance is owed now only when tax_balance_status is "Current".
     tax_balance_as_of: date | None = None
@@ -2345,7 +2353,7 @@ class ResultRow(BaseModel):
     @field_validator("enrichment_data", mode="before")
     @classmethod
     def _strip_internal_enrichment(cls, v: Any) -> Any:
-        return _public_enrichment(v)
+        return _public_enrichment(v, tax_judged=False)   # model_post_init reads the stored tax facts
 
     # Sprint 4: skip trace fields (populated asynchronously via the
     # dispatcher + Tracerfy webhook ingest path)
@@ -2516,6 +2524,7 @@ class ResultRow(BaseModel):
         from src.scrapers.king_tax_state import shown_fields
         for field, value in shown_fields(self.enrichment_data, auction_reference_date(_now)).items():
             object.__setattr__(self, field, value)
+        object.__setattr__(self, "enrichment_data", _public_enrichment(self.enrichment_data))
         if self.located_parcel_id is None and not self.parcel_id:
             from src.utils.located_parcel import located_parcel_id, located_parcel_match
             object.__setattr__(self, "located_parcel_id",

@@ -67,6 +67,7 @@ from src.api.lead_actionability import (
 from src.api.lead_qualification import (
     POLICY_CODE_VIOLATION,
     POLICY_KEY,
+    POLICY_KING_STRICT,
     POLICY_KING_TAX_OWNER,
     POLICY_SNOHOMISH,
     qualified_sql,
@@ -76,6 +77,7 @@ from src.config import settings
 from src.config.constants import API_TRIGGER
 from src.scrapers.king_tax_state import SOURCE as KING_TAX_SOURCE
 from src.utils.logger import setup_logger
+from src.workers import king_owner_evidence
 from src.workers.tasks_helpers import claim_scope, king_filings
 from src.workers.tasks_helpers.king_filings import NEW_FILING, RULE_KEY
 
@@ -142,8 +144,13 @@ _HELD_SNOHOMISH = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
 #     sweep names it (KING_TAX_LATE_DELIVERY_ENABLED).
 _HELD_KING_TAX = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_TAX_OWNER}' "
                   f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
+#   * a King row king_strict_v1 held (any of its record types), once its owner is verified
+#     and both addresses are known (KING_STRICT_LATE_DELIVERY_ENABLED).
+_HELD_KING_STRICT = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_STRICT}' "
+                     f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
 _NOT_LATE = f"(r.enrichment_data -> '{LATE_KEY}') IS NULL"
-_HELD = (f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH} OR {_HELD_KING_TAX}) "
+_HELD = (f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH} OR {_HELD_KING_TAX} "
+         f"OR {_HELD_KING_STRICT}) "
          f"AND {_NOT_LATE}")
 # The column is json. A document jsonb would reject (a \u0000 escape, a number past
 # numeric's range) makes every json -> / ->> on it raise, and would fail the jsonb write
@@ -171,9 +178,16 @@ def _guarded(predicate: str, needs: str, column: str = "r.enrichment_data") -> s
             f"WHEN pg_input_is_valid({column}::text, 'jsonb') THEN ({predicate}) ELSE false END)")
 
 
+# Every king_strict_v1 row still held, whichever hold it carries.
+_KING_STRICT_WAITING = _guarded(
+    f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_STRICT}' AND r.is_duplicate = false "
+    f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' IN ('{NOT_QUALIFIED}', '{NO_ADDRESS}') "
+    f"AND {_NOT_LATE}", _HOLD_MARK)
+
+
 def _eligible(record_type: str) -> str:
     """The delivery rule for a row whose run's record type is the SQL expression
-    ``record_type``. Binds _rule_params(): the three kill switches (:cv_on, :na_on,
+    ``record_type``. Binds _rule_params(): the kill switches (:cv_on, :na_on,
     :sn_on) and today's tax cap year."""
     return _guarded(
             needs=_HOLD_MARK, predicate=
@@ -187,6 +201,7 @@ def _eligible(record_type: str) -> str:
             f"AND COALESCE(r.enrichment_data->>'payment_status', '') <> 'paid' "
             f"AND ((CAST(:cv_on AS boolean) AND {record_type} = 'code_violation' AND {_HELD_CV}) "
             f"  OR (CAST(:kt_on AS boolean) AND {record_type} = 'tax_delinquent' AND {_HELD_KING_TAX}) "
+            f"  OR (CAST(:ks_on AS boolean) AND {_HELD_KING_STRICT}) "
             f"  OR (CAST(:na_on AS boolean) AND {record_type} <> 'code_violation' "
             f"      AND {_HELD_NO_ADDRESS} AND {address_actionable_sql('r')}) "
             f"  OR (CAST(:sn_on AS boolean) AND {_HELD_SNOHOMISH}))")
@@ -281,8 +296,10 @@ def _recheck_king_tax(rows) -> tuple[list, dict]:
         db.rollback()
     if not tax:
         return rows, {}
-    asked = {r.parcel_id: list(r.accounts) for r in tax.values()
-             if r.parcel_id and isinstance(r.accounts, list) and r.accounts}
+    asked: dict[str, list] = {}
+    for r in tax.values():                       # two accounts may hold different snapshots of one parcel
+        if r.parcel_id and isinstance(r.accounts, list) and r.accounts:
+            asked.setdefault(r.parcel_id, []).extend(r.accounts)
     try:
         balances = recheck_balances(asked) if asked else {}
     except (SoftTimeLimitExceeded, TimeLimitExceeded):
@@ -311,11 +328,12 @@ def _recheck_king_tax(rows) -> tuple[list, dict]:
 
 
 def _rule_params() -> dict:
-    """The delivery rule's bound values: the three kill switches and today's tax cap year."""
+    """The delivery rule's bound values: the kill switches and today's tax cap year."""
     return {"cv_on": bool(settings.CV_LATE_DELIVERY_ENABLED),
             "kt_on": bool(settings.KING_TAX_LATE_DELIVERY_ENABLED),
             "na_on": bool(settings.NO_ADDRESS_LATE_DELIVERY_ENABLED),
             "sn_on": bool(settings.SNOHOMISH_LATE_DELIVERY_ENABLED),
+            "ks_on": bool(settings.KING_STRICT_LATE_DELIVERY_ENABLED),
             "kf_on": bool(settings.KING_FILING_ID_DEDUP),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date())}
 
@@ -327,11 +345,12 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
     stats = {"candidates": 0, "delivered": 0, "no_quota": 0, "blocked": 0, "stale": 0,
              "errors": 0, "privacy_withheld": 0, "skipped": ""}
     switches = _rule_params()
-    if not (switches["cv_on"] or switches["na_on"] or switches["sn_on"] or switches["kt_on"]):
+    if not any(switches[s] for s in ("cv_on", "na_on", "sn_on", "kt_on", "ks_on")):
         # No new delivery or charge; rows already delivered still get their contact
         # request, dialer decision and notice below (Codex, phase 2).
         stats["skipped"] = ("CV_LATE_DELIVERY_ENABLED, NO_ADDRESS_LATE_DELIVERY_ENABLED, "
-                            "SNOHOMISH_LATE_DELIVERY_ENABLED and KING_TAX_LATE_DELIVERY_ENABLED "
+                            "SNOHOMISH_LATE_DELIVERY_ENABLED, KING_TAX_LATE_DELIVERY_ENABLED "
+                            "and KING_STRICT_LATE_DELIVERY_ENABLED "
                             "are off")
         return {**stats, **_after_delivery()}
     from src.privacy.authorize import RuleSnapshotError, load_rule_snapshot
@@ -342,6 +361,13 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
         raise
     except Exception as exc:  # noqa: BLE001 -- those rows stay hidden and are asked again next tick
         _logger.warning("King filings waiting on another run not settled: %s", type(exc).__name__)
+    if switches["ks_on"] or switches["na_on"]:
+        try:
+            king_owner_evidence.refresh_held(_KING_STRICT_WAITING)
+        except (SoftTimeLimitExceeded, TimeLimitExceeded):
+            raise
+        except Exception as exc:  # noqa: BLE001 -- those rows stay held and are judged next tick
+            _logger.warning("King owner evidence not refreshed: %s", type(exc).__name__)
     with system_sync_session() as db:
         # The privacy rules before any delivery (Phase 6 P5g): a held row a rule
         # withholds is flagged, never charged. Unreadable rules: the whole tick does
@@ -775,11 +801,12 @@ def _deliver_one(db, row, privacy, switches, fresh_tax=None) -> str:
         if locked is None or not locked.dedup_hash:
             db.rollback()
             return "stale"
-        holder = db.execute(sa_text(_lock_claim_sql()),
-                            {"uid": row["user_id"], "hash": locked.dedup_hash,
-                             "rtype": run.record_type}).scalar()
+        claim = db.execute(sa_text(_lock_claim_sql()),
+                           {"uid": row["user_id"], "hash": locked.dedup_hash,
+                            "rtype": run.record_type}).first()
         new_filing = locked.filing_rule == NEW_FILING and settings.KING_FILING_ID_DEDUP
-        if holder != row["id"] and not (new_filing and holder):
+        # A claim whose first row was purged (NULL) still stands: only a new filing passes it.
+        if claim is None or (claim[0] != row["id"] and not new_filing):
             db.rollback()                        # a later run took the claim and delivered it
             return "stale"
         if king_filings.hide_if_charged(db, row["job_id"], row["user_id"], row["id"]):
@@ -801,7 +828,8 @@ def _deliver_one(db, row, privacy, switches, fresh_tax=None) -> str:
                            # the locked row.
                            "policy": (NO_ADDRESS if locked.held == NO_ADDRESS
                                       else locked.policy
-                                      if locked.policy in (POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER)
+                                      if locked.policy in (POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER,
+                                                       POLICY_KING_STRICT)
                                       else POLICY_CODE_VIOLATION),
                            # Announced by notify_late_deliveries, exactly once.
                            "notified": False}}
