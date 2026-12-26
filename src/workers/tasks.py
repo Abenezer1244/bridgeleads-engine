@@ -1528,22 +1528,24 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 doc_types=config.doc_types, date_from=date_from, date_to=date_to,
                 range_mode=range_mode, scraper_class=scraper_class,
             )
+            _covered_to = None
             records = shared_scrape.load(_share)
             if records is None:
-                _outcome_kw = {"outcome": {}} if _share or config.record_type == "code_violation" else {}
+                _outcome: dict = {}
                 records = asyncio.run(
                     asyncio.wait_for(
-                        _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage, **_outcome_kw),
+                        _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage, outcome=_outcome),
                         timeout=_SCRAPE_TIMEOUT,
                     )
                 )
                 if _share:
                     shared_scrape.save(
-                        _share, records, complete=_outcome_kw["outcome"].get("complete", False))
+                        _share, records, complete=_outcome.get("complete", False))
+                _covered_to = _outcome.get("covered_to")
                 if config.record_type == "code_violation" and is_king_run(config.county, config.state):
                     from src.workers.tasks_helpers.degradation import record_missing_sources
                     record_missing_sources(
-                        db, job_id, _outcome_kw["outcome"].get("missing_sources") or [], attempt_token)
+                        db, job_id, _outcome.get("missing_sources") or [], attempt_token)
         except TimeoutError:
             _logger.error("Scraper timed out after %ds for job %s", _SCRAPE_TIMEOUT, job_id)
             try:
@@ -1690,6 +1692,9 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 commit=False,
                 records_found=len(records),
                 last_progress_at=_now(),
+                # The county has published less than the window asked for: recorded as the
+                # window's end, so "since last run" comes back for the rest.
+                **({"date_to": _covered_to} if _covered_to else {}),
             )
             for _ in range(2)
         ):
@@ -1699,6 +1704,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "run it again."
             )
             return
+        if _covered_to:
+            set_committed_value(job, "date_to", _covered_to)
         _publish_log(r, job_id, "success", f"Scrape complete: {len(records)} records found", db=db)
 
         # ── Phase 3: honest probate output ────────────────────────────────────

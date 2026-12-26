@@ -96,6 +96,7 @@ class AsotinWAProbateScraper(BridgeScraper):
 
     def __init__(self, record_type: str = RECORD_TYPE) -> None:
         super().__init__()
+        self.scrape_warnings: list[str] = []
 
     async def scrape(self, date_from: str, date_to: str) -> list[ScrapedRecord]:
         self.report_stage("searching")
@@ -152,17 +153,22 @@ class AsotinWAProbateScraper(BridgeScraper):
             raise ScraperExecutionError(
                 _COUNTY, "probate_notices",
                 f"0 probate leads, and {stale}. Refusing to report an empty list that may "
-                "only mean the crawler is failing", record_type=RECORD_TYPE)
+                "only mean the crawler is failing", record_type=RECORD_TYPE,
+                health_state="source_unavailable")
         if pending and not records:
             raise ScraperExecutionError(
                 _COUNTY, "probate_notices",
                 f"0 probate leads, but {pending} notice(s) in the window are still waiting on "
                 "the county parcel layer; refusing to report an empty list",
-                record_type=RECORD_TYPE)
+                record_type=RECORD_TYPE, health_state="data_quality_failure")
         if pending:
             _logger.warning("asotin probate: %d notice(s) in the window still waiting on the "
                             "county parcel layer; this list may be short", pending)
         if stale:
+            self.scrape_warnings.append(
+                "Some recent probate notices may be missing from these results: "
+                "our copy of the legal notices was not refreshed on schedule."
+            )
             _logger.warning("asotin probate: delivering %d lead(s) from a stale cache: %s",
                             len(records), stale)
         _logger.info("asotin probate: %s..%s -> %d matched notice(s), %d lead(s), %d parcel(s) "

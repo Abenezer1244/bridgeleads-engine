@@ -12,6 +12,7 @@ from src.config.constants import (
     ZOMBIE_UNSTARTED_MINUTES,
 )
 from src.utils.logger import setup_logger
+from src.workers.scheduler_helpers import type_health as th
 from src.workers.scheduler_helpers.batch import BATCH_HARD_FORCE_MINUTES, BATCH_LEASE_MINUTES
 
 _logger = setup_logger("worker.scheduler")
@@ -681,13 +682,14 @@ def _canary_check_impl() -> None:
     try:
         for i, (connector, record_type) in enumerate(units):
             unit_alerts: list[tuple[str, str, str, str]] = []
-            mark = _probe_unit(connector, record_type, unit_alerts)
+            verdict: dict = {}
+            mark = _probe_unit(connector, record_type, unit_alerts, verdict)
             if connector.health_status == "down":
                 failed.add(connector.id)
             elif connector.id in failed or (connector.id in was_down and i < last_unit[connector.id]):
                 connector.health_status = "down"
             connector.last_checked = datetime.now(UTC)
-            if _record_unit(connector):
+            if _record_unit(connector, record_type, verdict):
                 committed_alerts.extend(unit_alerts)
                 committed_alerts.extend(_apply_mark(connector, record_type, mark))
                 if mark and mark[0] == _DOWN_UNSENT:
@@ -704,24 +706,35 @@ def _canary_check_impl() -> None:
                 _mark_down_paged(down_markers[key])
 
 
-def _record_unit(connector) -> bool:
-    """Write one unit's verdict in its own short transaction. False if the row is gone."""
-    from sqlalchemy import update
+def _record_unit(connector, record_type: str, verdict: dict) -> bool:
+    """Write one unit's verdict in its own short transaction. False if the row is gone.
+    Only this type's key changes, under the row lock, so no sibling's entry is lost."""
+    from sqlalchemy import select, update
 
     from src.db.models import CountyConnector
     from src.db.session import SyncSessionLocal
 
     with SyncSessionLocal() as db:
-        result = db.execute(
-            update(CountyConnector).where(CountyConnector.id == connector.id)
-            .values(health_status=connector.health_status, last_checked=connector.last_checked)
-        )
+        stored = db.execute(
+            select(CountyConnector.type_health).where(CountyConnector.id == connector.id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if stored is None:
+            return False
+        values = {"health_status": connector.health_status, "last_checked": connector.last_checked}
+        if verdict:
+            values["type_health"] = {**stored, record_type: th.next_entry(
+                stored.get(record_type), now=connector.last_checked, **verdict)}
+        db.execute(update(CountyConnector).where(CountyConnector.id == connector.id).values(**values))
         db.commit()
-    return result.rowcount == 1
+    return True
 
 
-def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str, str] | None:
+def _probe_unit(connector, record_type: str, pending_alerts: list,
+                verdict: dict | None = None) -> tuple[str, str] | None:
     """Probe one (connector, record type); set health_status; queue any ops alert.
+    ``verdict`` receives this type's own {state, detail, records}, judged on its own
+    evidence and never on the connector's status, which another type may have set.
 
     Returns this type's own verdict for _apply_mark: ("ok", evidence) when the type
     yielded, (alert kind, "") when it was paged as broken, None when the probe proved
@@ -739,6 +752,7 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
     # paged (Codex).
     already_down = _marked_bad(connector, record_type) == "canary"
     mark = None
+    verdict = {} if verdict is None else verdict
     try:
         scraper_class, matched_type = get_scraper_class(connector.county, connector.state, record_type)
         # Probe a 7-day window. A 1-day window produces false-positive "degraded"
@@ -753,6 +767,8 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
         if records:
             connector.health_status = "healthy"
             mark = ("ok", f"{len(records)} records in the last 7 days")
+            state, detail = th.judge_records(records)
+            verdict.update(state=state, detail=detail, records=len(records))
         elif getattr(scraper_class, "CANARY_ACCEPTS_VALIDATED_EMPTY", False):
             # The scraper proves an empty answer is the very search it asked for and
             # raises on anything else (a sparse source: Asotin's ~2 lis pendens a year),
@@ -760,14 +776,26 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
             # probe; a failure still takes the DOWN path below.
             connector.health_status = "healthy"
             mark = ("ok", "validated empty search")
+            verdict.update(state=th.VERIFIED_ZERO, detail="validated empty search", records=0)
         elif record_type in _NO_ZERO_OUTPUT_DOWNGRADE and prev_status == "healthy":
-            pass  # see _NO_ZERO_OUTPUT_DOWNGRADE
+            # see _NO_ZERO_OUTPUT_DOWNGRADE; a stale cache raises, so this one was fresh
+            verdict.update(state=th.VERIFIED_ZERO, detail="fresh cache, no auction leads in the probe window", records=0)
         else:
             # Empty this week. Tell a data-LAGGED but working source (records
             # further back, e.g. AcclaimWeb "released through" ~2 months behind)
             # from a broken one. Only a CONFIRMED empty history counts against a
             # source: a history probe that errored proves nothing either way.
-            history = _canary_probe_historical(scraper_class, today, matched_type)
+            older: list = []
+            history = _canary_probe_historical(scraper_class, today, matched_type, older)
+            if record_type in _NO_ZERO_OUTPUT_DOWNGRADE:
+                verdict.update(state=th.VERIFIED_ZERO, detail="fresh cache, no auction leads in the probe window", records=0)
+            else:
+                verdict.update(records=0, **{
+                    "hit": dict(zip(("state", "detail"), th.judge_records(older[0]), strict=True))
+                    if older else {},
+                    "empty": {"state": th.DATA_QUALITY_FAILURE,
+                              "detail": "no records this week or in any older window"},
+                }.get(history, {"state": th.DEGRADED, "detail": "none this week, history unreadable"}))
             if history == "hit":
                 connector.health_status = "healthy"
                 mark = ("ok", "none this week, older records found: extraction works, "
@@ -798,6 +826,9 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
                 # Empty now and the history could not be read: not proven working.
                 # A healthy source keeps its status until a probe can say.
                 connector.health_status = "degraded"
+        if not records and getattr(records, "warnings", None) and verdict.get("state") in th.GOOD:
+            # Part of the source failed and the rest was empty: not a zero, not proven well.
+            verdict.update(state=th.DEGRADED, detail="empty, and the scraper reported a partial result")
         _logger.info("Canary %s %s: %s (%d records)", where, record_type,
                      connector.health_status, len(records))
     except Exception as exc:
@@ -811,6 +842,9 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
             _logger.error("Canary failed for %s %s: %s at %s", where, record_type,
                           type(exc).__name__, site)
         connector.health_status = "down"
+        verdict.update(state=th.classify_failure(exc), records=None,
+                       detail=(th.STATED_DETAIL.get(exc.health_state, "stated by the scraper")
+                               if getattr(exc, "health_state", None) else f"{type(exc).__name__} at {site}"))
         # Stored as unsent until the page is delivered, so every failure on the way
         # (no route, Redis, a time limit) leaves it to page again, never silent (Codex).
         mark = ("canary", "") if already_down else (_DOWN_UNSENT, "")
@@ -823,6 +857,7 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
                 f"Canary DOWN: {where} {record_type} (was {prev_status})",
                 f"connector={where}\nrecord_type={record_type}\n"
                 f"previous_status={prev_status}\n"
+                f"failure={verdict['state']}\n"
                 f"error_class={type(exc).__name__}\n"
                 f"raise_site={site}",
             ))
@@ -971,6 +1006,12 @@ def _raise_site(exc: BaseException) -> str:
         return "unknown"
 
 
+class _Found(list):
+    """A probe's records, with what the scraper said about them."""
+
+    warnings: list = []  # noqa: RUF012 -- replaced per instance, never mutated
+
+
 async def _canary_scrape(scraper_class, date_from: str, date_to: str,
                          record_type: str | None = None) -> list:
     """One read-only scrape of ``record_type``. Built like _run_scraper builds it:
@@ -984,10 +1025,16 @@ async def _canary_scrape(scraper_class, date_from: str, date_to: str,
         params = {}
     kwargs = {"record_type": record_type} if record_type and "record_type" in params else {}
     async with scraper_class(**kwargs) as scraper:
-        return await scraper.scrape(date_from, date_to)
+        found = _Found(await scraper.scrape(date_from, date_to))
+        found.warnings = list(getattr(scraper, "scrape_warnings", None) or ())
+        # A source that is only days behind on publishing is working, not partial.
+        if getattr(scraper, "covered_to", None):
+            found.warnings = []
+        return found
 
 
-def _canary_probe_historical(scraper_class, today, record_type: str | None = None) -> str:
+def _canary_probe_historical(scraper_class, today, record_type: str | None = None,
+                             found: list | None = None) -> str:
     """"hit" if any historical fallback window has a record, "empty" if every
     window answered with none, "inconclusive" if none hit and one errored.
 
@@ -1019,6 +1066,8 @@ def _canary_probe_historical(scraper_class, today, record_type: str | None = Non
                 "Canary historical probe hit %s-%s: %d records",
                 win_from, win_to, len(records),
             )
+            if found is not None:
+                found.append(records)
             return "hit"
     return "inconclusive" if errored else "empty"
 

@@ -209,6 +209,7 @@ async def _run_scraper(
             if missing := getattr(scraper, "missing_sources", None):
                 outcome["missing_sources"] = list(missing)
             outcome["complete"] = scraper.scrape_complete is True and not warnings
+            outcome["covered_to"] = getattr(scraper, "covered_to", None)
 
     return records
 

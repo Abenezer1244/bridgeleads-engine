@@ -43,7 +43,12 @@ class ScraperExecutionError(RuntimeError):
         date_to: str | None = None,
         page: int | None = None,
         context: object | None = None,
+        health_state: str | None = None,
     ) -> None:
+        # The canary's state for this failure, when the raiser knows it better than the
+        # class does (scheduler_helpers/type_health.py). Its reason must then name no one:
+        # it is shown to operators.
+        self.health_state = health_state
         self.county = county
         self.platform = platform
         self.reason = reason

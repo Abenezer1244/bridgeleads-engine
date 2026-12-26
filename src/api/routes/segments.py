@@ -56,6 +56,7 @@ from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 # with src/workers/batch_export.py: both files used to carry an identical private
 # copy of it. The fallback still title-cases an unknown slug so an export never
 # shows a raw token.
+from src.config.constants import NTS_SOURCES_WITHOUT_AMOUNT
 from src.config.constants import record_type_label as _label
 from src.scrapers.king_tax_state import stored_sql as _king_tax_sql
 from src.utils.contact_decode import clean_phone_type, decode_array, decode_scalar
@@ -168,6 +169,12 @@ def _segment_csv_response(rows: list, filename_slug: str, user_id: str) -> Respo
 # rule is results_sort's, rendered once. Only those two record types' scrapers write
 # the origin keys it reads, so the CASE skips the (large) expression for every other
 # row. Braces are doubled because the templates below go through str.format.
+# What a lead's amount is; for a blank one, whether its source publishes amounts at all.
+_AMOUNT_BASIS_SQL = (
+    "(CASE WHEN r.default_amount IS NULL AND r.enrichment_data->'nts'->>'source' IN ("
+    + ", ".join(f"'{s}'" for s in sorted(NTS_SOURCES_WITHOUT_AMOUNT))
+    + ") THEN 'not_published' ELSE r.enrichment_data->'nts'->>'amount_basis' END)"
+)
 # A King tax row's balance facts, from the same row as its amount (lead_export).
 _KING_TAX_SQL = _king_tax_sql("r.enrichment_data")
 _OWNER_BASIS_SQL = basis_sql("r.party_name", "r.enrichment_data", KING_RUN_SQL)
@@ -214,7 +221,7 @@ WITH candidates AS (
            -- columns. batch_export.py was fixed for this; segments was not.
            r.auction_date, r.default_amount,
            -- What the amount is (migration 128), from the same row as the amount.
-           r.enrichment_data->'nts'->>'amount_basis' AS default_amount_basis,
+           {_AMOUNT_BASIS_SQL} AS default_amount_basis,
            -- The rest of what OVERLAP_LEAD_COLUMNS promises. Same silent
            -- failure as the auction pair: absent from the SELECT reads as
            -- NULL through getattr, so these printed headers over empty
@@ -334,7 +341,7 @@ WITH candidates AS (
            -- columns. batch_export.py was fixed for this; segments was not.
            r.auction_date, r.default_amount,
            -- What the amount is (migration 128), from the same row as the amount.
-           r.enrichment_data->'nts'->>'amount_basis' AS default_amount_basis,
+           {_AMOUNT_BASIS_SQL} AS default_amount_basis,
            -- The rest of what OVERLAP_LEAD_COLUMNS promises. Same silent
            -- failure as the auction pair: absent from the SELECT reads as
            -- NULL through getattr, so these printed headers over empty
@@ -464,7 +471,7 @@ WITH candidates AS (
            -- columns. batch_export.py was fixed for this; segments was not.
            r.auction_date, r.default_amount,
            -- What the amount is (migration 128), from the same row as the amount.
-           r.enrichment_data->'nts'->>'amount_basis' AS default_amount_basis,
+           {_AMOUNT_BASIS_SQL} AS default_amount_basis,
            -- The rest of what OVERLAP_LEAD_COLUMNS promises. Same silent
            -- failure as the auction pair: absent from the SELECT reads as
            -- NULL through getattr, so these printed headers over empty

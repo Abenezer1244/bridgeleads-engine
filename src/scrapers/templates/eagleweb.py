@@ -17,6 +17,7 @@ Lewis, Lincoln, Mason, Okanogan, Pacific, Spokane, Stevens, Thurston, Whitman
 
 import asyncio
 import re
+from datetime import datetime, timedelta
 
 from src.api.middleware.security import add_scrape_domain
 from src.config import settings
@@ -31,7 +32,12 @@ from src.scrapers.preforeclosure import (
     orient_pre_foreclosure_party,
 )
 from src.scrapers.probate import orient_probate_party
-from src.scrapers.reliability import detect_block
+from src.scrapers.reliability import (
+    ScraperBlockedError,
+    ScraperExecutionError,
+    TransientScrapeError,
+    detect_block,
+)
 from src.utils.logger import setup_logger
 from src.utils.safe_http import safe_get
 
@@ -148,13 +154,35 @@ def _pdf_page_count(data: bytes) -> int:
     return len(PdfReader(BytesIO(data)).pages)
 
 
+# The public (guest) login control, as an <input> or a <button>. Thurston's upgrade in
+# December 2026 turned it into <button>Public Log In</button>.
+_PUBLIC_LOGIN = (
+    "input[type='submit'][value*='Public Login' i], button:has-text('Public Login'), "
+    "input[type='submit'][value*='Public Log In' i], button:has-text('Public Log In')"
+)
+# The start-date field, under every id a portal gives it (ids are case-sensitive).
+_DATE_START = "#RecDateIDStart, #RecordingDateIDStart, #recordingDateIDStart, #StartDate"
+# A portal indexes recordings a few days behind and refuses a search ending later:
+# "Recording Date cannot end after 12/24/2026" (Lewis and Pacific, live 2026-12-26).
+_CEILING_RE = re.compile(r"Date cannot end after\s+(\d{1,2}/\d{1,2}/\d{4})", re.I)
+
+
+# "0 items found", never the tail of "100 items found".
+_ZERO_ITEMS_RE = re.compile(r"(?<![\d,])0 items found", re.I)
+
+
+def _search_ceiling(page_text: str) -> datetime | None:
+    """The last date the portal lets a search end on, from its own refusal, or None."""
+    m = _CEILING_RE.search(page_text or "")
+    return datetime.strptime(m.group(1), "%m/%d/%Y") if m else None
+
+
 def _date_chunks(date_from: str, date_to: str, chunk_days: int) -> list[tuple[str, str]]:
     """Inclusive MM/DD/YYYY search windows covering date_from..date_to.
 
     A same-day window yields one chunk (it used to yield none, so the portal was never
     searched). Boundaries overlap by one day, as they always have; the per-scrape hash
     dedupe absorbs the repeated boundary rows."""
-    from datetime import datetime, timedelta
     start = datetime.strptime(date_from, "%m/%d/%Y")
     end = datetime.strptime(date_to, "%m/%d/%Y")
     if start > end:
@@ -273,6 +301,8 @@ class EagleWebScraper(BridgeScraper):
         Returns:
             List of ScrapedRecord instances.
         """
+        self.covered_to = None
+        self.scrape_warnings: list[str] = []
         chunk_days = 7  # 7-day chunks keep result sets small
         chunks = _date_chunks(date_from, date_to, chunk_days)
 
@@ -282,6 +312,7 @@ class EagleWebScraper(BridgeScraper):
         )
 
         await self.navigate(self.base_url)
+        await self._wait_for_landing()
 
         # Step 0: some EagleWeb sites (Spokane) sit behind a Cloudflare managed JS
         # challenge. It auto-clears for a normal browser in ~15-20s; we just have
@@ -290,10 +321,16 @@ class EagleWebScraper(BridgeScraper):
 
         # Step 1: Accept disclaimer (only once)
         await self._accept_disclaimer()
+        # The challenge can also come after the login click (Spokane, live 2026-12-26).
+        await self._wait_through_cloudflare()
+        await self._raise_if_blocked()
 
         all_records: list[ScrapedRecord] = []
         seen_hashes: set[str] = set()
         for chunk_index, (cf, ct) in enumerate(chunks):
+            if self.covered_to and datetime.strptime(cf, "%m/%d/%Y") > datetime.strptime(
+                    self.covered_to, "%m/%d/%Y"):
+                break  # nothing published this late yet: covered_to says so
 
             _logger.info("Chunk: %s to %s", cf, ct)
 
@@ -329,7 +366,7 @@ class EagleWebScraper(BridgeScraper):
                 # Wait for search form to be ready
                 try:
                     await self.page.wait_for_selector(
-                        "#RecDateIDStart, #recordingDateIDStart, #StartDate",
+                        _DATE_START,
                         timeout=10_000,
                     )
                 except Exception:
@@ -348,6 +385,12 @@ class EagleWebScraper(BridgeScraper):
             _logger.info("Chunk %s-%s: %d new records (total: %d)", cf, ct, new_count, len(all_records))
 
             await self.polite_delay()
+
+        if self.covered_to:
+            self.scrape_warnings.append(
+                f"{self.county.title()} County has published recordings only through "
+                f"{self.covered_to} so far. Later filings will come in a later run."
+            )
 
         if self.county.lower() in _RECORDED_DOCUMENT_PARCEL_COUNTIES and self.active_record_type == "pre_foreclosure":
             await self._fill_parcels_from_recorded_documents(all_records)
@@ -667,6 +710,22 @@ class EagleWebScraper(BridgeScraper):
             f"{self.county}: could not verify NTS {instrument} against discontinuances: {last_error}"
         )
 
+    async def _wait_for_landing(self) -> None:
+        """Wait for the portal's own page. Pacific's "/" only forwards to it (a
+        <meta refresh>), and acting before it arrives finds no disclaimer, so the
+        scraper never logs in. Every EagleWeb page carries a form."""
+        try:
+            await self.page.locator("form").first.wait_for(state="attached", timeout=15_000)
+        except Exception as exc:  # noqa: BLE001 -- the steps below report a page that is not the app
+            _logger.warning("No form on the landing page: %s", type(exc).__name__)
+
+    async def _raise_if_blocked(self) -> None:
+        """Stop at once on a bot-check page: no search can run behind it."""
+        marker = detect_block(await self.page.inner_text("body"))
+        if marker:
+            raise ScraperBlockedError(self.county, "EagleWeb", f"portal shows a {marker} check",
+                                      record_type=self.active_record_type)
+
     async def _wait_through_cloudflare(self, timeout_s: int = 35) -> None:
         """Wait for a Cloudflare managed JS challenge to auto-clear after navigate.
 
@@ -730,7 +789,7 @@ class EagleWebScraper(BridgeScraper):
                 cleared = await self.page.locator(
                     "input[type='submit'][value*='Acknowledge' i], "
                     "input[type='submit'][value*='Login' i], "
-                    "button:has-text('Login'), a[href*='docSearch']"
+                    "button:has-text('Login'), a[href*='docSearch'], " + _DATE_START
                 ).count()
             except Exception:
                 cleared = 0
@@ -778,11 +837,7 @@ class EagleWebScraper(BridgeScraper):
                     _logger.info("Disclaimer clicked (no nav event), now at: %s", self.page.url)
 
                 # Step 2: Some EagleWeb sites need a second click (Login → Public Login)
-                public_btn = self.page.locator(
-                    "input[type='submit'][value*='Public Login' i], "
-                    "button:has-text('Public Login'), "
-                    "input[type='submit'][value*='Public Log In' i]"
-                )
+                public_btn = self.page.locator(_PUBLIC_LOGIN)
                 if await public_btn.count() > 0:
                     _logger.info("Found 'Public Login' button, clicking step 2")
                     try:
@@ -794,10 +849,7 @@ class EagleWebScraper(BridgeScraper):
                 return
 
             # Step 2 fallback: Try "Public Login" directly (Spokane-style)
-            public_btn = self.page.locator(
-                "input[type='submit'][value*='Public Login' i], "
-                "button:has-text('Public Login')"
-            )
+            public_btn = self.page.locator(_PUBLIC_LOGIN)
             if await public_btn.count() > 0:
                 _logger.info("Found 'Public Login' button (no disclaimer)")
                 try:
@@ -825,11 +877,7 @@ class EagleWebScraper(BridgeScraper):
 
                 # After generic Login, check for Public Login (Spokane-style 2-step)
                 await self.page.wait_for_timeout(1_000)
-                public_btn2 = self.page.locator(
-                    "input[type='submit'][value*='Public Login' i], "
-                    "button:has-text('Public Login'), "
-                    "input[type='submit'][value*='Public Log In' i]"
-                )
+                public_btn2 = self.page.locator(_PUBLIC_LOGIN)
                 if await public_btn2.count() > 0:
                     _logger.info("Found 'Public Login' after generic Login, clicking...")
                     try:
@@ -854,10 +902,7 @@ class EagleWebScraper(BridgeScraper):
         # Leave "Search All Types" checked — filter by type during extraction
         _logger.info("Searching all types, will filter '%s' during extraction", record_type)
 
-        # Date-submit state (consumed by _submit_search). When a known date-field
-        # id pair is matched below, _submit_search uses an atomic raw-set+submit
-        # (no blur) so the date window actually posts; an unmatched/fallback
-        # layout leaves ids None and uses the normal click/form.submit path.
+        # Consumed by _submit_search; an unmatched layout raises below.
         self._eagleweb_date_field_ids = None
         self._eagleweb_search_window = (date_from, date_to)
 
@@ -868,20 +913,12 @@ class EagleWebScraper(BridgeScraper):
             # Wait for the search form to load (date inputs may take a moment)
             try:
                 await self.page.wait_for_selector(
-                    "#RecDateIDStart, #recordingDateIDStart, #StartDate",
+                    _DATE_START,
                     timeout=10_000,
                 )
             except Exception:
-                # Try alternate selector
-                try:
-                    await self.page.wait_for_selector(
-                        "input[name*='Date'][name*='Start'], input[name*='recording']",
-                        timeout=5_000,
-                    )
-                except Exception:
-                    pass
+                pass  # reported below, once the known ids are looked for
 
-            filled = False
             for start_id, end_id in [
                 ("RecDateIDStart", "RecDateIDEnd"),
                 # Lewis uses #RecordingDateIDStart (capital R/D). CSS #id and
@@ -900,7 +937,7 @@ class EagleWebScraper(BridgeScraper):
                     # plain inputs on clallam/thurston) reset .value to their min
                     # default on blur — so the form then posts the full
                     # 1848->today range (slow, intermittently bounces) or an empty
-                    # window. When the field ids are known, _submit_search instead
+                    # window. _submit_search instead
                     # sets the raw values and submits in ONE JS transaction (no
                     # blur), which is the reliable path (verified Lewis/thurston/
                     # clallam). The typing here is harmless belt-and-suspenders.
@@ -910,35 +947,20 @@ class EagleWebScraper(BridgeScraper):
                     await end_el.click()
                     await end_el.fill("")  # clear first
                     await end_el.press_sequentially(date_to, delay=30)
-                    filled = True
                     self._eagleweb_date_field_ids = (start_id, end_id)
                     _logger.info(
                         "Date range entered: %s to %s (#%s)", date_from, date_to, start_id
                     )
                     break
-
-            if not filled:
-                # Fallback: find pre-filled date inputs
-                inputs = await self.page.locator("input[type='text']").all()
-                date_inputs = []
-                for inp in inputs:
-                    val = await inp.get_attribute("value") or ""
-                    if "/" in val and len(val) >= 8:
-                        date_inputs.append(inp)
-                if len(date_inputs) >= 2:
-                    await date_inputs[0].click()
-                    await date_inputs[0].fill("")
-                    await date_inputs[0].press_sequentially(date_from, delay=30)
-                    await date_inputs[1].click()
-                    await date_inputs[1].fill("")
-                    await date_inputs[1].press_sequentially(date_to, delay=30)
-                    filled = True
-                    _logger.info("Date range typed (fallback): %s to %s", date_from, date_to)
-
-            if not filled:
-                _logger.warning("Could not find date inputs to fill")
         except Exception as exc:
-            _logger.warning("Could not set date range: %s", str(exc)[:60])
+            _logger.warning("Could not type the date range: %s", str(exc)[:60])
+        if self._eagleweb_date_field_ids is None:
+            # Never search without our dates: the form's own default range would come back
+            # as if it were the window asked for (Codex).
+            await self._raise_if_blocked()
+            raise TransientScrapeError(
+                self.county, "EagleWeb", "the search form's date fields never appeared",
+                record_type=self.active_record_type, date_from=date_from, date_to=date_to)
 
     async def _select_doc_types(self, record_type: str) -> None:
         """Select document type checkboxes matching the record type via JavaScript."""
@@ -976,120 +998,65 @@ class EagleWebScraper(BridgeScraper):
         """)
         _logger.info("Selected %d doc type checkboxes for %s", selected, record_type)
 
-    async def _submit_search(self) -> None:
-        """Submit the search form using form.submit() for reliable redirect.
-
-        form.submit() follows the POST→redirect chain correctly,
-        unlike clicking the submit button which gets stuck on the
-        intermediate docSearchPOST.jsp page in headless mode.
-        """
-        # Reliable EagleWeb date submit: clicking the Search button blurs the date
-        # field, and these date widgets reset .value to their min default on blur,
-        # so the normal click-submit posts the full 1848->today range (slow,
-        # intermittently bounces to docSearchPOST) or an empty window. When the
-        # date-field ids are known, set the raw values and submit in ONE JS
-        # transaction so no input/change/blur fires before the POST — verified to
-        # post the correct window on Lewis (0->12), thurston (0->38), clallam (1).
-        # Falls through to the normal submit on any failure.
-        if getattr(self, "_eagleweb_date_field_ids", None):
-            start_id, end_id = self._eagleweb_date_field_ids
-            df, dt = self._eagleweb_search_window
-            try:
-                async with self.page.expect_navigation(
-                    url="**/docSearchResults*", timeout=60_000, wait_until="domcontentloaded"
-                ):
-                    await self.page.evaluate(
-                        """(d) => {
-                            const s = document.getElementById(d.s);
-                            const e = document.getElementById(d.e);
-                            s.value = d.a;
-                            e.value = d.b;
-                            const form = s.form || document.querySelector('form');
-                            HTMLFormElement.prototype.submit.call(form);
-                        }""",
-                        {"s": start_id, "e": end_id, "a": df, "b": dt},
-                    )
-                _logger.info("Raw-set+submit reached results: %s", self.page.url)
-                await self.page.wait_for_timeout(2_000)
-                return
-            except Exception as exc:
-                _logger.warning(
-                    "Raw-set+submit did not reach results (%s); using normal submit",
-                    str(exc)[:80],
-                )
-
-        try:
-            submit = self.page.locator("input[type='submit'][value='Search']")
-            if await submit.count() == 0:
-                submit = self.page.locator("button:has-text('Search')")
-
-            # Click submit and explicitly wait for navigation to complete.
-            # Use expect_navigation to properly catch the POST→redirect chain.
-            try:
-                async with self.page.expect_navigation(
-                    url="**/docSearchResults*",
-                    timeout=30_000,  # working installs redirect in seconds; the
-                    # form.submit() fallback below backs up any slow click.
-                    wait_until="domcontentloaded",
-                ):
-                    await submit.last.click()
-                _logger.info("Search submitted via expect_navigation, page: %s", self.page.url)
-            except Exception:
-                # expect_navigation timed out on POST page.
-                # Poll for the results link or URL change (server is processing).
-                _logger.info("Navigation timeout on POST, polling for results...")
-                for poll in range(12):  # up to 60s
-                    await self.page.wait_for_timeout(5_000)
-                    # Check if redirected
-                    if "Results" in self.page.url or "results" in self.page.url:
-                        _logger.info("Redirected to results after %ds", (poll+1)*5)
-                        break
-                    # Check for results link
-                    results_link = self.page.locator("a[href*='docSearchResults']")
-                    if await results_link.count() > 0:
-                        _logger.info("Found results link after %ds, clicking", (poll+1)*5)
-                        await results_link.first.click()
-                        await self.page.wait_for_timeout(3_000)
-                        break
-                    # Some installs (e.g. Spokane) never auto-redirect on click —
-                    # they stick on the intermediate docSearchPOST.jsp. Stop
-                    # polling early and let the form.submit() fallback handle it.
-                    if poll >= 1 and "docSearchPOST" in self.page.url:
-                        _logger.info("Stuck on docSearchPOST after %ds; using form.submit() fallback", (poll+1)*5)
-                        break
-
-            # Fallback: if a button click never reached the results page, submit
-            # the form directly. form.submit() follows the POST→redirect chain
-            # (per this method's documented design) where a click can stick on
-            # docSearchPOST.jsp. Guarded to fire ONLY while stuck on the search
-            # POST/form pages (never on a results page or any other page), so
-            # counties that redirect on click are unaffected and we never submit
-            # an unrelated form.
-            _url = self.page.url
-            stuck_on_search = ("docSearchResults" not in _url) and (
-                "docSearchPOST" in _url or "docSearch.jsp" in _url
+    async def _post_search_window(self, start_id: str, end_id: str, date_from: str,
+                                  date_to: str) -> datetime | None:
+        """Set both dates raw and submit in one step (see _submit_search). None once the
+        results page is up; the portal's own last searchable date when it refused the
+        window for ending later. Raises a Playwright error when it reached neither."""
+        async with self.page.expect_navigation(
+            url=re.compile(r"/docSearch(?:Results|POST)"), timeout=60_000, wait_until="domcontentloaded"
+        ):
+            await self.page.evaluate(
+                """(d) => {
+                    const s = document.getElementById(d.s);
+                    const e = document.getElementById(d.e);
+                    s.value = d.a;
+                    e.value = d.b;
+                    const form = s.form || document.querySelector('form');
+                    HTMLFormElement.prototype.submit.call(form);
+                }""",
+                {"s": start_id, "e": end_id, "a": date_from, "b": date_to},
             )
-            if stuck_on_search:
-                _logger.info("Not on results (url=%s); retrying via form.submit()", _url)
-                try:
-                    async with self.page.expect_navigation(
-                        url="**/docSearchResults*", timeout=60_000, wait_until="domcontentloaded"
-                    ):
-                        await self.page.evaluate(
-                            """() => {
-                                const btn = document.querySelector('input[type=submit][value=Search]');
-                                const form = (btn && btn.form) || document.querySelector('form');
-                                if (form) form.submit();
-                            }"""
-                        )
-                    _logger.info("form.submit() reached results: %s", self.page.url)
-                except Exception:
-                    _logger.info("form.submit() fallback did not reach results: %s", self.page.url)
+        if "docSearchResults" in self.page.url:
+            return None
+        # A refused search answers on docSearchPOST.jsp itself, with the reason in the page.
+        ceiling = _search_ceiling(await self.page.inner_text("body"))
+        if ceiling is None:
+            try:
+                await self.page.wait_for_url("**/docSearchResults*", timeout=60_000,
+                                             wait_until="domcontentloaded")
+            except Exception:
+                await self._raise_if_blocked()
+                raise
+        return ceiling
 
-            await self.page.wait_for_timeout(2_000)
-            _logger.info("Final page: %s", self.page.url)
-        except Exception as exc:
-            _logger.warning("Could not submit search: %s", str(exc)[:60])
+    async def _submit_search(self) -> None:
+        """Run the search for the window _configure_search recorded, or raise.
+
+        Clicking Search blurs the date field, and these widgets reset .value to their
+        minimum on blur, so a click posts the full 1848->today range. The raw values are
+        set and the form submitted in ONE JS step instead, so nothing fires in between.
+        There is no click fallback: in production it never once reached results
+        (2026-12-26), and what it posted was not the window asked for.
+        """
+        start_id, end_id = self._eagleweb_date_field_ids
+        df, dt = self._eagleweb_search_window
+        ceiling = await self._post_search_window(start_id, end_id, df, dt)
+        if ceiling is not None:
+            published = ceiling.strftime("%m/%d/%Y")
+            if datetime.strptime(df, "%m/%d/%Y") > ceiling:
+                raise TransientScrapeError(
+                    self.county, "EagleWeb",
+                    f"the county has published recordings only through {published}",
+                    record_type=self.active_record_type, date_from=df, date_to=dt)
+            _logger.info("Portal publishes through %s: searching %s to %s", published, df, published)
+            if await self._post_search_window(start_id, end_id, df, published) is not None:
+                raise ScraperExecutionError(
+                    self.county, "EagleWeb", "portal refused a search ending on its own last date",
+                    record_type=self.active_record_type, date_from=df, date_to=published)
+            self.covered_to = published
+        _logger.info("Raw-set+submit reached results: %s", self.page.url)
+        await self.page.wait_for_timeout(2_000)
 
     async def _extract_all_pages(self) -> list[ScrapedRecord]:
         """Extract records from all result pages, then fetch missing parcel IDs."""
@@ -1298,7 +1265,7 @@ class EagleWebScraper(BridgeScraper):
                 return []
             if not raw:
                 page_text = await self.page.inner_text("body")
-                if "No documents found" in page_text or "0 items found" in page_text:
+                if "No documents found" in page_text or _ZERO_ITEMS_RE.search(page_text):
                     _logger.info("No results found on this page")
                     self._page_rows_seen = 0
                     return []
@@ -1308,11 +1275,11 @@ class EagleWebScraper(BridgeScraper):
                 # a false-empty 0. On later pages an absent table is just the end
                 # of pagination, so return [] there.
                 if page_num == 1:
+                    await self._raise_if_blocked()
                     raise RuntimeError(
                         f"{self.county}: EagleWeb results table missing and no "
                         f"empty-marker present — page never loaded / blocked. "
-                        f"Block marker: {detect_block(page_text) or 'none'}; "  # P0-04: never the page text
-                        f"body {len(page_text or '')} chars"
+                        f"Body {len(page_text or '')} chars"  # P0-04: never the page text
                     )
                 # Paging stops on the portal's total or its last Next link, so a
                 # page we navigated to must render; a missing table is a failed read.

@@ -413,3 +413,49 @@ async def test_rows_the_portal_never_serves_fail_the_day(page, monkeypatch):
         await s._collect("11/12/2026", "11/12/2026")
     assert _listener_counts(page) == before
     await page.unroute_all(behavior="ignoreErrors")
+
+
+async def test_a_day_the_portal_never_drew_is_asked_for_again_then_fails(monkeypatch):
+    """Live 2026-12-26: the results count of one day never appeared, and a whole window failed."""
+    from src.config import settings
+
+    asked: list[str] = []
+    s = _FixturePortal({})
+
+    async def no_wait():
+        pass
+
+    async def search(day, _to, answers_on=2):
+        asked.append(day)
+        if asked.count(day) < answers_on:
+            raise s._fail("results count never appeared", day, day)
+        return 1, [{"date": day}]
+
+    monkeypatch.setattr(s, "polite_delay", no_wait)
+    monkeypatch.setattr(s, "_search", search)
+    assert [r["date"] for r in await s._collect("12/20/2026", "12/21/2026")] == ["12/20/2026", "12/21/2026"]
+    assert len(asked) == 4
+
+    asked.clear()
+    monkeypatch.setattr(s, "_search", lambda d, t: search(d, t, answers_on=99))
+    with pytest.raises(ScraperExecutionError, match="results count never appeared"):
+        await s._collect("12/20/2026", "12/21/2026")
+    assert asked == ["12/20/2026"] * settings.MAX_RETRIES
+
+
+async def test_a_document_that_never_settled_is_opened_again(monkeypatch):
+    opened: list[str] = []
+    s = _FixturePortal({})
+
+    async def no_wait():
+        pass
+
+    async def read(row):
+        opened.append(row["afn"])
+        if len(opened) == 1:
+            raise s._fail("entry properties never settled")
+        return {"Rec Doc AFN": [row["afn"]]}
+
+    monkeypatch.setattr(s, "polite_delay", no_wait)
+    assert await s._persist(read, {"afn": "1-0"}) == {"Rec Doc AFN": ["1-0"]}
+    assert opened == ["1-0", "1-0"]

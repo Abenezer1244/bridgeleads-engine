@@ -574,3 +574,8 @@ LEGAL_DOCUMENT_VERSIONS: dict[str, str] = {
 # bump, move the old current value here and set the cutoff 14 days after publish.
 PREVIOUS_PRIVACY_VERSION: str = "2026-10-30"
 PREVIOUS_PRIVACY_ACCEPTED_UNTIL: date = date(2026, 11, 22)
+
+# Auction-notice sources that never print the amount owed: Douglas's recorder shows an
+# index page and sells the notice's image. A blank amount from one of these is the
+# source's limit, not a notice we failed to read.
+NTS_SOURCES_WITHOUT_AMOUNT = frozenset({"douglas_recorder"})

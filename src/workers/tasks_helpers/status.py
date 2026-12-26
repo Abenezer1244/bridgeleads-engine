@@ -300,6 +300,7 @@ class JobProgressFields(TypedDict, total=False):
     a None to any of them.
     """
 
+    date_to: str  # the end of the window the county had really published
     stage: str
     stage_started_at: datetime
     records_found: int

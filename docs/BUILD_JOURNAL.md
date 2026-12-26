@@ -19,6 +19,29 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-26 — Ten counties' failing health checks, and Douglas's missing amounts
+
+**Built:** branch `fix/county-health-and-douglas-auction-owed` (migration 208), website branch `fix/amount-not-published`. Cause table and design: `tasks/county-health-plan.md`.
+- **EagleWeb (Lewis, Pacific, Thurston):** the portal refuses a search ending after the date it has published. The scraper now reads that date, searches up to it and stores it as the run's window end, so "since last run" comes back for the rest. The public login is matched as a button too, and a landing page that forwards is followed.
+- **Tyler (Okanogan):** an aborted disclaimer is tried again; a 403 is reported as a refusal.
+- **Cowlitz:** its renamed search form was fixed in #746. The portal still at times never draws a day or a document, so each is asked again (three tries) before the run fails.
+- **Benton tax:** the results sheet of a finished sale is a verified zero. An unknown document still fails.
+- **Asotin:** notices are found through the listing pages, since the sitemap has been 404 since 11-16. A paper that stopped posting never counts as read.
+- **Health:** one stored state per record type (healthy, verified zero, degraded, source unavailable, access blocked, parser, worker, data quality, unknown), printed by `python -m scripts.county_health`. `health_status` and its paging are unchanged.
+- **Douglas:** a blank amount says "Not published by the county" in both CSVs and on the website. No amount was filled in: the recorder's free page prints none.
+
+**Tried / Decided:** the click and `form.submit` fallbacks were removed from the EagleWeb search; in 30 hours of production logs they never once reached results, and what they post is not the window asked for. Douglas images are sold, so none was bought.
+
+**Failed / Blocked:** Spokane's search is answered by Cloudflare with a 429 and an interactive check. We do not bypass it. Asotin's paper has posted nothing since 12-01. Chelan and Cowlitz auction notices wait for an operator's review, and Clark's are held on purpose. Those types stay red.
+
+**Caught in review (Codex, four rounds):** a partial result counted as healthy; a name in an exception could have been stored; a failed Asotin notice could fall out of the catch-up window; the shorter window could be lost when the progress write was retried.
+
+**Facts learned:** nwmarket.com marks each notice `id="advert_N"` and every page but the last with a "Next Page" link. A local test Postgres with `fsync=off` runs the suite several times faster.
+
+**Pending / Handoff:** some Cowlitz probate and lis pendens documents are filed by section and township with no parcel number (live 2026-12-26), and leads without one are dropped by the existing rule: worth its own look. Not merged or deployed when this was written. After a deploy, watch the canary for a day before calling a county healthy.
+
+---
+
 ## 2026-12-26 — King County: the 28 gaps (local branch, not merged)
 
 **Built:** `feat/king-wa-28-gaps`, migrations 206 and 207, with a matching web branch. Tax balances carry a date, a stage and a payment status; a run must reconcile before it is done; every owner, property and mailing lookup ends within 30 days; a missing city makes a batch partial; wrong documents are refused and alerted. Filing-level duplicate checks and strict qualification are built behind switches that are off.

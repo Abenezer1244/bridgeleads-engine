@@ -27,6 +27,7 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 from src.api.middleware.security import add_scrape_domain
+from src.config import settings
 from src.scrapers.base_scraper import (
     BridgeScraper,
     ScrapedRecord,
@@ -312,7 +313,7 @@ class LaserficheWebLinkScraper(BridgeScraper):
         kept = [r for r in rows if self._type_matches(r["doc_type"])]
         records: list[ScrapedRecord] = []
         for row in kept:
-            fields = await self._read_entry(row)
+            fields = await self._persist(self._read_entry, row)
             record = self._build_record(row, fields)
             if record is not None:
                 records.append(record)
@@ -352,14 +353,29 @@ class LaserficheWebLinkScraper(BridgeScraper):
         rows: list[dict] = []
         for i in range(days):
             day = (start + timedelta(days=i)).strftime("%m/%d/%Y")
-            total, day_rows = await self._search(day, day)
-            if len(day_rows) != total:
-                raise self._fail(
-                    f"captured {len(day_rows)} of {total} rows for {day}", day, day,
-                )
-            rows.extend(day_rows)
+            rows.extend(await self._persist(self._read_day, day))
             if self.on_progress:
                 self.on_progress(i + 1, days, None, unit="day")
+        return rows
+
+    async def _persist(self, read, arg):
+        """``await read(arg)``, asked again when it fails. The portal at times never draws a
+        day's results or a document's properties (live 2026-12-26). Each read starts from its
+        own page load, so a repeat is a clean one; the last failure fails the run."""
+        for attempt in range(1, settings.MAX_RETRIES):
+            try:
+                return await read(arg)
+            except ScraperExecutionError as exc:
+                _logger.warning("Laserfiche %s: %s; asking again (%d/%d)", self.county,
+                                exc.reason, attempt + 1, settings.MAX_RETRIES)
+                await self.polite_delay()
+        return await read(arg)
+
+    async def _read_day(self, day: str) -> list[dict]:
+        """One day's rows, whole, or raise."""
+        total, rows = await self._search(day, day)
+        if len(rows) != total:
+            raise self._fail(f"captured {len(rows)} of {total} rows for {day}", day, day)
         return rows
 
     async def _search(self, date_from: str, date_to: str) -> tuple[int, list[dict]]:
@@ -721,7 +737,7 @@ class LaserficheWebLinkScraper(BridgeScraper):
             kind = _nts_kind(row["doc_type"])
             if kind is None:
                 continue
-            fields = await self._read_entry(row)
+            fields = await self._persist(self._read_entry, row)
             code = (fields.get("Rec Doc Document Type") or [""])[0].strip().upper()
             if (kind == "nod") != (code == "DISTRS") or (kind == "nts") != (code == "NTTRUS"):
                 raise self._fail(f"AFN {row['afn']}: type {row['doc_type']!r} carries code {code!r}")
