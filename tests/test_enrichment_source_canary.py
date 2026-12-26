@@ -238,3 +238,23 @@ class TestAbandonedProbeDoesNotBlockForever:
         )
         sync_db.commit()
         assert is_source_available(sync_db, _KEY) is False
+
+
+# --- every PACS portal has a probe (pacs_asotin sat cooled from 2026-11-27 with none)
+
+_PACS_FORM = ('<input name="__VIEWSTATE" value="x"><input name="propertySearchOptions$geoid">')
+
+
+@pytest.mark.parametrize(("status", "html", "healthy"), [
+    (200, _PACS_FORM, True), (403, "", False), (200, "<h1>Maintenance</h1>", False),
+])
+def test_a_pacs_portal_is_healthy_only_with_a_usable_search_form(monkeypatch, status, html, healthy):
+    from types import SimpleNamespace
+
+    from src.scrapers.enrichment import pacs_parcel
+    from src.scrapers.enrichment.source_probe import PROBES
+
+    monkeypatch.setattr(pacs_parcel, "_http_get",
+                        lambda _s, _u: SimpleNamespace(status_code=status, text=html))
+    assert PROBES["pacs_asotin"](None)[0] is healthy
+    assert {s.source_key for s in pacs_parcel.PACS_SITES.values()} <= set(PROBES)

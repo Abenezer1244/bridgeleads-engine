@@ -255,9 +255,9 @@ def test_a_run_stopped_by_its_time_limit_keeps_and_pages_what_it_finished(connec
     stopped = False
     real_record = health._record_unit
 
-    def record(c):
+    def record(c, *rest):
         nonlocal stopped
-        ok = real_record(c)
+        ok = real_record(c, *rest)
         stopped = True                     # the next unit runs out of time
         return ok
 
@@ -278,10 +278,10 @@ def test_a_failed_write_loses_only_its_own_unit(connector, monkeypatch):
     sent = _run_only(monkeypatch, [(a, "probate"), (b, "probate")])
     real_record = health._record_unit
 
-    def record(c):
+    def record(c, *rest):
         if c.id == b.id:
             raise ConnectionError("pooler dropped the connection")
-        return real_record(c)
+        return real_record(c, *rest)
 
     monkeypatch.setattr(health, "_record_unit", record)
 

@@ -122,7 +122,7 @@ def _get_with_retry(fetch, *, waits=None, sleep=time.sleep, deadline=None, clock
 
     from src.utils.celery_limits import reraise_time_limit
 
-    waits = _NWM_SITEMAP_WAITS if waits is None else waits
+    waits = _NWM_LISTING_WAITS if waits is None else waits
     last = None
     attempts = 0
     for wait in waits:
@@ -164,10 +164,17 @@ def _get_with_retry(fetch, *, waits=None, sleep=time.sleep, deadline=None, clock
 _NWM_WINDOW_DAYS = 7
 _NWM_MAX_ADVERTS = 60          # per run; the rest wait for the next run, logged
 _NWM_DEADLINE_S = 45 * 60      # under the 55 min soft limit
-_NWM_SEEN_TTL_S = 14 * 86400   # outlives the window
+_NWM_SEEN_TTL_S = 3 * 86400    # each advert in the window is read again after this
+_NWM_OLD_SEEN_TTL_S = 30 * 86400  # one read while catching up on an outage: once is enough
+_NWM_OLD_TRIES = 3             # reads an older advert gets before the catch-up moves on
+_NWM_MAX_REACH_DAYS = 60       # how far back a crawl reaches after an outage
+# shortcut: 500 adverts, twice what 60 days hold (4 a day, 2026-12-26); past it the crawl
+# fails loudly every run. Read in batches if the paper ever posts more than that.
+_NWM_MAX_PAGES = 20
+_NWM_MAX_SILENCE_DAYS = 10     # the paper posts every few days
 # The sitemap is the run's only door: one transient failure (prod 2026-11-16 10:00 UTC,
 # 'Target host could not be resolved') cost the whole day and froze the heartbeat.
-_NWM_SITEMAP_WAITS = (0, 15, 45)   # seconds before each attempt
+_NWM_LISTING_WAITS = (0, 15, 45)   # seconds before each attempt
 _NWM_MIN_TEXT_CHARS = 100      # below this a PDF is unreadable (scan); real notices are 800+
 # Probate re-checks run after the advert loop, inside this much of the soft limit's slack
 # (each is one county-layer query, 20 s timeout at worst; the loop's own last advert can
@@ -433,11 +440,60 @@ def crawl_nts_columbian_clark() -> dict:
     return summary
 
 
+def _nwm_window_start(db, today):
+    """Where discovery starts: the usual window, or back to the last complete read when the
+    source was down longer, so an outage's notices are still read. Bounded."""
+    from src.scrapers.enrichment.source_health import get_source_state
+    from src.scrapers.sources import nts_nwmarket as nwm
+    from src.scrapers.trustee_sale import nts_crawl_heartbeat_key
+
+    last = (get_source_state(db, nts_crawl_heartbeat_key(nwm.COUNTY)) or {}).get("last_success_at")
+    start = today - timedelta(days=_NWM_WINDOW_DAYS)
+    if last is None:
+        return start
+    return max(today - timedelta(days=_NWM_MAX_REACH_DAYS), min(start, last.date() - timedelta(days=2)))
+
+
+def _nwm_discover(get, since, *, headers, deadline):
+    """([(advert url, post date)] posted since ``since``, OLDEST first; the newest post date
+    seen). Raises when a listing page cannot be read: a gap in the listing is not a quiet
+    week. Oldest first, so a run cut short leaves the notices with the longest to live."""
+    from src.scrapers.sources import nts_nwmarket as nwm
+
+    found: dict[str, object] = {}
+    full_page = 0
+    for page in range(1, _NWM_MAX_PAGES + 1):
+        if page > 1:
+            time.sleep(nwm.CRAWL_DELAY_S)
+        url = nwm.LISTING_URL + (f"?page={page}" if page > 1 else "")
+        resp, _attempts, last = _get_with_retry(
+            lambda url=url: get(url, timeout=25, same_origin_as=nwm.BASE_URL, headers=headers),
+            deadline=deadline)
+        if resp is None or resp.status_code != 200:
+            raise RuntimeError(f"listing page {page}: "
+                               + (f"HTTP {resp.status_code}" if resp is not None else type(last).__name__))
+        listed = nwm.listed_adverts(resp.text)
+        if not listed:
+            raise RuntimeError(f"listing page {page} shows no adverts")
+        if all(u in found for u, _day in listed):
+            # The site stopped turning pages before the window's start (Codex).
+            raise RuntimeError(f"listing page {page} repeats earlier adverts")
+        found.update(listed)
+        full_page = max(full_page, len(listed))
+        # Past the window's start, or a short page: the listing's last.
+        if max(day for _u, day in listed) < since or len(listed) < full_page:
+            break
+    else:
+        raise RuntimeError(f"{_NWM_MAX_PAGES} listing pages did not reach {since.isoformat()}")
+    due = sorted(((u, day) for u, day in found.items() if day >= since), key=lambda x: x[1])
+    return [(u, day.isoformat()) for u, day in due], max(found.values())
+
+
 @app.task(name="src.workers.nts_crawler.crawl_nts_nwmarket_asotin")
 def crawl_nts_nwmarket_asotin() -> dict:
     """Crawl + upsert Asotin County NTS notices from the Lewiston Tribune (nwmarket.com).
 
-    Sitemap -> adverts changed in the last _NWM_WINDOW_DAYS -> each advert page -> its PDF
+    Listing pages -> adverts posted since the last complete read -> each advert -> its PDF
     -> shared parser -> kept only when the property is in Asotin County, WA. Every request
     waits the robots.txt crawl delay. An advert is remembered in Redis only after its PDF
     was read and parsed, so a failure is retried next run and a success never re-fetched.
@@ -464,7 +520,7 @@ def crawl_nts_nwmarket_asotin() -> dict:
     headers = {"User-Agent": _PDF_BROWSER_UA}
 
     # Retention first and on its own: expired probate notices are deleted even when the
-    # sitemap or the privacy rules are unavailable this run.
+    # listing or the privacy rules are unavailable this run.
     with system_sync_session() as db:
         summary["probate_purged"] = probate_ingest.purge_expired(db, today=today)
         db.commit()
@@ -475,32 +531,26 @@ def crawl_nts_nwmarket_asotin() -> dict:
         gate = probate_ingest.privacy_gate(db)
         db.rollback()
 
+    with system_sync_session() as db:
+        since = _nwm_window_start(db, today)
+        db.rollback()
     try:
-        resp, attempts, last = _get_with_retry(lambda: safe_get(
-            nwm.SITEMAP_URL, timeout=25, same_origin_as=nwm.BASE_URL, headers=headers),
-            deadline=deadline)
-    except Exception as exc:  # noqa: BLE001 — a bad sitemap fetch must not crash the beat
+        adverts, newest = _nwm_discover(safe_get, since, headers=headers, deadline=deadline)
+    except Exception as exc:  # noqa: BLE001 — a failed listing must not crash the beat
         from src.utils.celery_limits import reraise_time_limit
 
         reraise_time_limit(exc)
-        resp, attempts, last = None, 1, exc
-    if resp is None:
-        _logger.warning("Asotin NTS sitemap fetch failed after %d attempt(s): %s",
-                        attempts, str(last)[:140])
+        _logger.warning("Asotin NTS listing unreadable: %s", str(exc)[:140])
         _alert_if_crawl_barren(nwm.SOURCE, discovered=0, upserted=0)
         return summary
-    if attempts > 1:
-        _logger.info("Asotin NTS sitemap answered on attempt %d", attempts)
-    if resp.status_code != 200:
-        _logger.warning("Asotin NTS sitemap HTTP %d", resp.status_code)
-        _alert_if_crawl_barren(nwm.SOURCE, discovered=0, upserted=0)
-        return summary
-
-    adverts = nwm.recent_adverts(resp.text, today - timedelta(days=_NWM_WINDOW_DAYS))
     summary["discovered"] = len(adverts)
+    # A paper that posts every few days and has posted nothing for this long has stopped
+    # publishing here: reading its old notices again proves nothing about new ones.
+    stopped = (today - newest).days > _NWM_MAX_SILENCE_DAYS
 
     def seen_key(advert: str, version: str) -> str:
-        # Keyed on the advert's lastmod too: a republished (postponed) notice is new.
+        # Keyed on the post date too: a republished (postponed) notice is new. One changed
+        # under its old date is caught when the key expires (_NWM_SEEN_TTL_S).
         # v2: probate notices are read from the same adverts (2026-11-14), so adverts
         # remembered before that are read once more.
         return f"bl:nwmarket:v2:seen:{advert.rsplit('_', 1)[-1]}:{version}"
@@ -513,14 +563,27 @@ def crawl_nts_nwmarket_asotin() -> dict:
         rds, todo = None, adverts
 
     attempted = 0
+    truncated = False
+    # Next run's window starts here once the heartbeat moves: an unread advert dated before
+    # it would never be asked for again.
+    kept_from = (today + timedelta(days=1 - _NWM_WINDOW_DAYS)).isoformat()
+    unread_old: set[str] = set()
     with system_sync_session() as db:
         for i, (advert, version) in enumerate(todo):
             if i >= _NWM_MAX_ADVERTS or time.monotonic() > deadline:
                 # Never truncate silently: the rest stay unseen and are read next run.
                 _logger.warning("Asotin NTS run stopped with %d adverts unread", len(todo) - i)
+                truncated = True
                 break
             attempted += 1
+            if version < kept_from:
+                unread_old.add(advert)
             try:
+                if advert in unread_old and rds is not None:
+                    tries = f"{seen_key(advert, version)}:tries"
+                    if rds.incr(tries) >= _NWM_OLD_TRIES:
+                        unread_old.discard(advert)  # its last try: never hold the crawl forever
+                    rds.expire(tries, _NWM_OLD_SEEN_TTL_S)
                 time.sleep(nwm.CRAWL_DELAY_S)
                 # Follows the site's case-canonicalising 301 (every hop re-validated);
                 # the answer must still come from nwmarket itself.
@@ -565,8 +628,10 @@ def crawl_nts_nwmarket_asotin() -> dict:
                     # not "read", so it is retried next run (and after a parser fix).
                     continue
                 summary["read"] += 1
+                unread_old.discard(advert)
                 if rds is not None:
-                    rds.set(seen_key(advert, version), "1", ex=_NWM_SEEN_TTL_S)
+                    rds.set(seen_key(advert, version), "1",
+                            ex=_NWM_OLD_SEEN_TTL_S if version < kept_from else _NWM_SEEN_TTL_S)
             except Exception as exc:  # noqa: BLE001 — one advert must not stop the run
                 db.rollback()
                 summary["errored"] += 1
@@ -592,11 +657,23 @@ def crawl_nts_nwmarket_asotin() -> dict:
         except Exception as exc:  # noqa: BLE001 — upkeep must not lose the crawl's heartbeat
             db.rollback()
             _logger.warning("Asotin probate upkeep failed: %s", str(exc)[:120])
-        # A read is the sitemap plus at least one parsed advert, or nothing new to read.
-        if summary["read"] or (adverts and not todo):
+        # A read is the whole listing plus at least one parsed advert, or nothing new to
+        # read. A run cut short is not one: the window start reaches back to the last
+        # heartbeat, so moving it would drop the adverts still unread (Codex).
+        if not stopped and not truncated and not unread_old and (summary["read"] or not todo):
             _record_crawl_heartbeat(db, nwm.COUNTY)
 
     _logger.info("Asotin NTS crawl done: %s", summary)
+    if stopped:
+        from src.workers.ops_alerts import send_ops_alert
+
+        send_ops_alert(
+            "nts_crawl_barren", f"nts_crawl_stopped:{nwm.SOURCE}",
+            "Asotin's legal newspaper has stopped posting notices",
+            f"The newest legal notice on {nwm.LISTING_URL} is dated {newest.isoformat()}. "
+            "Asotin probate and auction leads stay marked stale until the paper posts "
+            "again or another source is found.",
+        )
     # Most adverts are not Asotin trustee sales, so 0 upserts is normal (as Clark). Alert
     # when discovery found nothing, or when every advert this run attempted failed.
     _alert_if_crawl_barren(

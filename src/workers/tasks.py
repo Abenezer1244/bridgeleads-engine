@@ -1521,16 +1521,29 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             )
             records = shared_scrape.load(_share)
             if records is None:
-                _outcome_kw = {"outcome": {}} if _share else {}
+                _outcome: dict = {}
                 records = asyncio.run(
                     asyncio.wait_for(
-                        _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage, **_outcome_kw),
+                        _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage, outcome=_outcome),
                         timeout=_SCRAPE_TIMEOUT,
                     )
                 )
                 if _share:
                     shared_scrape.save(
-                        _share, records, complete=_outcome_kw["outcome"].get("complete", False))
+                        _share, records, complete=_outcome.get("complete", False))
+                if _outcome.get("covered_to"):
+                    # The county has published less than the window asked for. Recorded as
+                    # the window's end, so "since last run" comes back for the rest. Fenced
+                    # like the window write above: a stale attempt records nothing.
+                    _covered = db.execute(
+                        _sa_update(Job)
+                        .where(Job.id == job_id, Job.status.not_in(_TERMINAL_STATUSES),
+                               *_attempt_clauses(attempt_token))
+                        .values(date_to=_outcome["covered_to"])
+                    ).rowcount
+                    if not _still_ours(_covered == 1):
+                        return
+                    set_committed_value(job, "date_to", _outcome["covered_to"])
         except TimeoutError:
             _logger.error("Scraper timed out after %ds for job %s", _SCRAPE_TIMEOUT, job_id)
             try:

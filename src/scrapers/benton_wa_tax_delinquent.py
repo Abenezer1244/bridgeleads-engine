@@ -34,9 +34,10 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from urllib.parse import quote, urljoin
+from zoneinfo import ZoneInfo
 
 from src.api.middleware.security import add_scrape_domain
 from src.config import settings
@@ -66,6 +67,9 @@ _VALID_THROUGH_RE = re.compile(r"VALID\s+THROUGH\s+(\d{1,2}/\d{1,2}/\d{4})", re.
 _SALE_LINE_RE = re.compile(r"SALE\s+IS\s+SCHEDULED\s+ON\s+(\S+)\s+AT\s+([^,]+),\s*(.+)", re.I)
 _DATE_RE = re.compile(r"\d{1,2}/\d{1,2}/\d{4}")
 _UPDATED_RE = re.compile(r"Last\s+Updated:\s*\w+,\s*(\w+\s+\d{1,2},\s*\d{4})", re.I)
+# What the Treasurer puts in the listing's place once the sale is over (live 2026-12-26).
+_RESULTS_RE = re.compile(r"FORECLOSURE\s+SALE\s+RESULTS", re.I)
+_HELD_RE = re.compile(r"FORECLOSURE\s+SALE\s+WAS\s+HELD\s+([A-Z]+\s+\d{1,2},\s*\d{4})", re.I)
 _TOTAL_RE = re.compile(r"TOTAL:\s*\$([\d,]+\.\d{2})", re.I)
 
 
@@ -130,8 +134,18 @@ def parse_listing(text: str) -> Listing:
     )
 
 
-def find_listing_url(page_html: str, page_url: str = _PAGE_URL) -> str:
-    """The current foreclosure listing PDF. The signed notice of sale is not a listing.
+def sale_is_over(text: str, today: date) -> bool:
+    """True for the results report of a sale already held: it lists sold parcels, not
+    delinquent ones."""
+    text = re.sub(r"\s+", " ", text)
+    held = _HELD_RE.search(text)
+    if not (_RESULTS_RE.search(text) and held) or _COUNT_RE.search(text):
+        return False
+    return datetime.strptime(re.sub(r",\s*", ", ", held.group(1)), "%B %d, %Y").date() < today
+
+
+def find_listing_urls(page_html: str, page_url: str = _PAGE_URL) -> list[str]:
+    """Every PDF under "Current Listings". The signed notice of sale is not a listing.
 
     Raises when the page names none: a renamed folder or changed link markup looks
     exactly like "no listing", so absence is never taken as a verified zero.
@@ -140,10 +154,11 @@ def find_listing_url(page_html: str, page_url: str = _PAGE_URL) -> str:
     browser does, not against the page's own path."""
     base_m = _BASE_HREF_RE.search(page_html)
     base = urljoin(page_url, base_m.group(1)) if base_m else page_url
-    for href in _LISTING_HREF_RE.findall(page_html):
-        if "notice of sale" in href.replace("%20", " ").lower():
-            continue
-        return urljoin(base, quote(href, safe="/:?=&%."))
+    urls = [urljoin(base, quote(href, safe="/:?=&%."))
+            for href in dict.fromkeys(_LISTING_HREF_RE.findall(page_html))
+            if "notice of sale" not in href.replace("%20", " ").lower()]
+    if urls:
+        return urls
     raise RuntimeError("Benton Treasurer page links no current foreclosure listing PDF; "
                        "cannot tell an empty cycle from a changed page")
 
@@ -224,6 +239,10 @@ def build_records(listing: Listing, answers: dict[str, pacs_tax.TaxAnswer], list
 class BentonWATaxDelinquentScraper(BridgeScraper):
     """Benton tax-foreclosure parcels that are still unpaid. Pure HTTP."""
 
+    # An empty answer is proven (the sale is over, or every listed parcel is paid) and
+    # everything else raises. Between sales the list is empty for months.
+    CANARY_ACCEPTS_VALIDATED_EMPTY = True
+
     @classmethod
     def collection_scope(cls, record_type: str):
         from src.scrapers.doc_scope import dataset
@@ -247,13 +266,22 @@ class BentonWATaxDelinquentScraper(BridgeScraper):
         page.raise_for_status()
         if "Foreclosure" not in page.text:
             raise RuntimeError("Benton Treasurer foreclosure page did not load as expected")
-        listing_url = find_listing_url(page.text)
-        pdf = safe_get(listing_url, require_allowlisted=True, headers=_HEADERS,
-                       timeout=settings.DEFAULT_TIMEOUT, max_bytes=_MAX_PDF_BYTES)
-        pdf.raise_for_status()
-        listing = parse_listing(extract_pdf_text(pdf.content))
-        if not listing.parcels:
+        today = datetime.now(ZoneInfo("America/Los_Angeles")).date()
+        current: list[tuple[str, Listing]] = []
+        for url in find_listing_urls(page.text):
+            pdf = safe_get(url, require_allowlisted=True, headers=_HEADERS,
+                           timeout=settings.DEFAULT_TIMEOUT, max_bytes=_MAX_PDF_BYTES)
+            pdf.raise_for_status()
+            text = extract_pdf_text(pdf.content)
+            if not sale_is_over(text, today):
+                current.append((url, parse_listing(text)))  # raises on anything unrecognised
+        if len(current) > 1:
+            raise RuntimeError("Benton Treasurer page links several current foreclosure listings; "
+                               "cannot tell which one is in force")
+        if not current or not current[0][1].parcels:
+            _logger.info("Benton tax foreclosure: no listing in force (the last sale is over)")
             return []
+        listing_url, listing = current[0]
         answers = await asyncio.to_thread(
             pacs_parcel.resolve_tax, "benton", [p.parcel for p in listing.parcels])
         records, skipped = build_records(listing, answers, listing_url)
@@ -264,6 +292,10 @@ class BentonWATaxDelinquentScraper(BridgeScraper):
                 f"Benton tax foreclosure: {skipped['unresolved']} of {len(listing.parcels)} "
                 "parcel accounts could not be read; results incomplete"
             )
+        if skipped["owner_not_verified"] and not records:
+            # Still unpaid, but no owner could be verified: a changed page, not a zero.
+            raise RuntimeError(f"Benton tax foreclosure: {skipped['owner_not_verified']} unpaid "
+                               "parcel(s) and no owner verified")
         _logger.info(
             "Benton tax foreclosure: %d listed, %d still delinquent, skipped %s (as of %s)",
             len(listing.parcels), len(records), skipped, datetime.now(UTC).date(),

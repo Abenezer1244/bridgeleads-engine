@@ -249,6 +249,12 @@ def test_the_csv_says_principal_only_when_the_notice_does():
     assert label(lead("254015.94")) == "Amount stated in notice"  # read before migration 128
     assert label(lead("254015.94", nts=False)) == "Amount stated in notice"
     assert label(lead(None, "principal")) == ""
+    # Blank because the source never prints one, not because we failed to read it.
+    douglas = {"default_amount": None, "enrichment_data": {"nts": {"source": "douglas_recorder"}}}
+    assert label(douglas) == "Not published by the county"
+    tacoma = {"default_amount": None, "enrichment_data": {"nts": {"source": "tacoma_daily_index"}}}
+    assert label(tacoma) == ""
+    assert label({"default_amount": None, "enrichment_data": {"nts": {"source": []}}}) == ""
     # A Lists (segment) row has no enrichment_data: its query projects the basis.
     seg = SimpleNamespace(default_amount=Decimal("1.00"), default_amount_basis="principal",
                           enrichment_data=None)

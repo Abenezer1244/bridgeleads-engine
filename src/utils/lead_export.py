@@ -24,7 +24,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from src.api.middleware.security import sanitize_for_csv
-from src.config.constants import record_type_label
+from src.config.constants import NTS_SOURCES_WITHOUT_AMOUNT, record_type_label
 from src.utils.lead_formatting import (
     NAME_ORDER_COMMA_ONLY,
     NAME_ORDER_NATURAL,
@@ -456,9 +456,11 @@ def _amount_type(record: Any, enr: dict) -> str:
     the figure principal says so; an unlabelled total and an amount read before the
     type was recorded both say what is certain. Segment rows carry no enrichment, so
     their query projects the basis as default_amount_basis."""
-    if _get(record, "default_amount") is None:
-        return ""
     basis = _get(record, "default_amount_basis") or _nts(enr).get("amount_basis")
+    if _get(record, "default_amount") is None:
+        not_published = (basis == "not_published"
+                         or str(_nts(enr).get("source")) in NTS_SOURCES_WITHOUT_AMOUNT)
+        return "Not published by the county" if not_published else ""
     return "Principal" if basis == "principal" else "Amount stated in notice"
 
 

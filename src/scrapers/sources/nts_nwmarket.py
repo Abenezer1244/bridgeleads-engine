@@ -7,10 +7,11 @@ hosted on iPublish MarketPlace (www.nwmarket.com), ONE notice per PDF at
 ``/marketplace/advert/-Notices_<n>``. The feed mixes Idaho and Washington notices from
 several counties (probate, bids, hearings, summons) with the occasional trustee sale.
 
-Discovery: robots.txt disallows ``/marketplace/search/`` (the listing's only pagination),
-so the full set comes from the published sitemap, whose per-advert ``<lastmod>`` lets a
-run take just the recent adverts. robots.txt asks for a 20 s crawl delay; the crawler
-honours it on every request.
+Discovery: the legal-notices category pages, newest first, 25 adverts each, read with
+``?page=N`` until a page is older than the window. (The published sitemap answers 404 since
+the site's maintenance of 2026-11-16.) robots.txt allows ``/marketplace/category/`` but not
+``/marketplace/search/``, which the page's own pager calls; it asks for a 20 s crawl delay,
+which the crawler honours on every request.
 
 Completeness (as nts_columbian): every recent advert's PDF is parsed. The listing
 snippet is too short to pre-filter safely, so ``is_valid_nts`` + ``is_asotin_property``
@@ -22,21 +23,21 @@ from __future__ import annotations
 
 import re
 from datetime import date
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 BASE_URL = "https://www.nwmarket.com"
-SITEMAP_URL = BASE_URL + "/marketplace/sitemap.xml"
+LISTING_URL = BASE_URL + "/marketplace/category/legal-notices"
 CRAWL_DELAY_S = 20.0  # robots.txt Crawl-Delay
 # nts_notices.source is varchar(32) and part of the natural key.
 SOURCE = "lmtribune_nwmarket"
 COUNTY = "asotin"
 _HOST = "www.nwmarket.com"
 
-_SITEMAP_ENTRY = re.compile(
-    r"<url>\s*<loc>\s*([^<\s]+)\s*</loc>(?:\s*<lastmod>\s*(\d{4}-\d{2}-\d{2})[^<]*</lastmod>)?",
-    re.I,
-)
-_ADVERT_PATH = re.compile(r"^/marketplace/advert/-Notices_\d+$")
+# One advert on a listing page: its post date, then its own "Show More" link. Between them
+# there is never another advert's date, so a date is never read against the wrong advert.
+_LISTED = re.compile(
+    r'<time datetime="(\d{4}-\d{2}-\d{2})[^"]*">(?:(?!<time ).)*?'
+    r'href="https://www\.nwmarket\.com(/marketplace/advert/-notices_\d+)"', re.I | re.S)
 _PDF_HREF = re.compile(r"""href=["'](/marketplace/image/notices/(\d+)/\2_pdf\.pdf)["']""")
 # Where the PROPERTY is, never just where the sale is held or a court sits: the
 # statutory "situated in the County of Asotin, State of Washington" and the recording
@@ -48,25 +49,10 @@ _ASOTIN_PROPERTY = re.compile(
 )
 
 
-def recent_adverts(sitemap_xml: str, since: date) -> list[tuple[str, str]]:
-    """``(advert_url, lastmod)`` for host-pinned adverts changed on or after ``since``.
-
-    ``lastmod`` is the advert's version: a postponement republished at the same URL
-    gets a new one, so a crawler that remembers (url, lastmod) re-reads it. The live
-    sitemap repeats some adverts; the latest lastmod wins. An entry with no lastmod is
-    kept with version "" (we cannot tell it is old). Sitemap order.
-    """
-    out: dict[str, str] = {}
-    for loc, lastmod in _SITEMAP_ENTRY.findall(sitemap_xml):
-        parsed = urlparse(loc)
-        if parsed.hostname != _HOST or not _ADVERT_PATH.match(parsed.path):
-            continue
-        if lastmod and date.fromisoformat(lastmod) < since:
-            continue
-        # The site 301s "-Notices_N" to "-notices_N"; ask for the canonical form so a
-        # fetch is one request, not two inside the crawl delay (seen live 2026-11-12).
-        url = f"https://{_HOST}{parsed.path.lower()}"
-        out[url] = max(out.get(url, ""), lastmod)
+def listed_adverts(listing_html: str) -> list[tuple[str, date]]:
+    """``(advert_url, post date)`` for every advert on one listing page, in page order."""
+    out = {f"https://{_HOST}{path.lower()}": date.fromisoformat(day)
+           for day, path in _LISTED.findall(listing_html)}
     return list(out.items())
 
 

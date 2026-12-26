@@ -7,6 +7,7 @@ real paid-up account (statements at $0.00). Account pages are read by the shared
 pacs_tax parser (Asotin), the same reader every PACS county uses.
 """
 import gzip
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -15,8 +16,9 @@ import pytest
 from src.scrapers.benton_wa_tax_delinquent import (
     SOURCE,
     build_records,
-    find_listing_url,
+    find_listing_urls,
     parse_listing,
+    sale_is_over,
 )
 from src.scrapers.enrichment import pacs_tax
 from src.scrapers.enrichment.pacs_parcel import normalize_pacs_parcel
@@ -58,7 +60,7 @@ def test_a_listing_that_does_not_add_up_is_refused():
 
 def test_the_listing_link_resolves_against_the_site_root():
     html = gzip.decompress((_DIR / "treasurer_page.html.gz").read_bytes()).decode("utf-8")
-    url = find_listing_url(html)
+    (url,) = find_listing_urls(html)
     assert url.startswith("https://www.bentoncountywa.gov/Documents/Government/Elected%20Officials/"
                           "Treasurer/Foreclosure%20and%20Distraint/Current%20Listings/2026%20Web%20Posting")
     assert "Notice%20of%20Sale" not in url
@@ -67,7 +69,7 @@ def test_the_listing_link_resolves_against_the_site_root():
 def test_a_page_whose_listing_link_moved_fails_loud_rather_than_reading_as_empty():
     html = gzip.decompress((_DIR / "treasurer_page.html.gz").read_bytes()).decode("utf-8")
     with pytest.raises(RuntimeError, match="links no current foreclosure listing"):
-        find_listing_url(html.replace("Current Listings/", "Archive/"))
+        find_listing_urls(html.replace("Current Listings/", "Archive/"))
 
 
 def _page(parcel: str) -> str:
@@ -158,3 +160,62 @@ def test_separate_co_owner_cells_still_verify_against_the_listed_taxpayer():
     records, skipped = build_records(parse_listing(_listing_text()), {**_answers(), "102892110004002": co}, "u")
     assert skipped["owner_not_verified"] == 0
     assert {r.parcel_id: r.party_name for r in records}["102892110004002"] == "NELSON SHIRLEY L"
+
+
+# --- after the sale the Treasurer replaces the listing with its results (live 2026-12-26)
+
+_RESULTS = """2026 FORECLOSURE SALE RESULTS
+CAUSE NO. 26-2-00000-03
+FORECLOSURE SALE WAS HELD NOVEMBER 16, 2026
+PARCEL NO. PREVIOUS OWNER(S) CURRENT OWNER(S) SITUS ADDRESS
+100000000000001 DOE JANE ROE RICHARD 1 EXAMPLE AVE RICHLAND, WA 99354
+$218,030.00 $11,612.00 $156,912.00"""
+
+
+def test_only_the_results_of_a_past_sale_end_the_cycle():
+    assert sale_is_over(_RESULTS, date(2026, 12, 26))
+    assert not sale_is_over(_RESULTS, date(2026, 11, 16))         # the day itself is not over
+    assert not sale_is_over(_listing_text(), date(2026, 12, 26))  # a listing is a listing
+    assert not sale_is_over("FORECLOSURE SALE RESULTS", date(2026, 12, 26))  # no date held
+    assert not sale_is_over(_RESULTS + " 3 PARCELS IN TAX FORECLOSURE", date(2026, 12, 26))
+
+
+class _Answer:
+    def __init__(self, text="", content=b""):
+        self.text, self.content = text, content
+
+    def raise_for_status(self):
+        pass
+
+
+def _county(monkeypatch, pdfs: dict[str, str]):
+    """The Treasurer's page linking these PDFs, each answering with its text."""
+    import src.scrapers.benton_wa_tax_delinquent as mod
+
+    links = "".join(f'<a href="Documents/Current Listings/{n}.pdf">x</a>' for n in pdfs)
+
+    def get(url, **_kw):
+        if url.endswith(".php"):
+            return _Answer(text=f"<base href='/'>Foreclosure {links}")
+        return _Answer(content=url.rsplit("/", 1)[-1].removesuffix(".pdf").encode())
+
+    monkeypatch.setattr(mod, "safe_get", get)
+    monkeypatch.setattr(mod, "extract_pdf_text", lambda content: pdfs[content.decode()])
+    return mod.BentonWATaxDelinquentScraper()
+
+
+async def test_a_finished_sale_is_a_verified_zero(monkeypatch):
+    assert await _county(monkeypatch, {"results": _RESULTS}).scrape("", "") == []
+
+
+async def test_a_listing_beside_old_results_is_still_read(monkeypatch):
+    import src.scrapers.benton_wa_tax_delinquent as mod
+
+    scraper = _county(monkeypatch, {"results": _RESULTS, "listing": _listing_text()})
+    monkeypatch.setattr(mod.pacs_parcel, "resolve_tax", lambda _c, _p: _answers())
+    assert {r.parcel_id for r in await scraper.scrape("", "")}
+
+
+async def test_an_unknown_document_is_never_a_zero(monkeypatch):
+    with pytest.raises(ValueError, match="PARCELS IN TAX FORECLOSURE"):
+        await _county(monkeypatch, {"results": _RESULTS, "new": "2027 SOMETHING ELSE"}).scrape("", "")
