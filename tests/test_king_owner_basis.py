@@ -74,3 +74,17 @@ async def test_every_screen_and_file_reads_the_runs_own_county(client, starter_u
     assert [r.owner_name_basis for r, _ in pairs] == [basis]
     page = (await client.get(f"/jobs/{job}/results", headers={"Authorization": f"Bearer {starter_token}"})).json()
     assert [r["owner_name_basis"] for r in page["items"]] == [basis]
+
+
+@pytest.mark.parametrize("county, basis", [("king", FILING), ("clark", None)])
+def test_the_public_api_says_it_too(county, basis):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from src.api.v1.leads import Lead, _lead
+
+    fields = dict.fromkeys([*Lead.model_fields, "job_id", "scraper_config_id", "created_at"])
+    row = SimpleNamespace(**{**fields, "id": "00000000-0000-0000-0000-000000000001", "county": county, "state": "WA",
+                             "record_type": "probate", "party_name": "SMITH JOHN", "created_at": datetime.now(UTC),
+                             "delivered_at": datetime.now(UTC), "enrichment_data": {"source": "king_landmark_json"}})
+    assert _lead(row, False).owner_name_basis == basis
