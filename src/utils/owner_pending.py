@@ -44,6 +44,11 @@ def owner_name_pending(party_name: Any, parcel_id: Any, enrichment_data: Any) ->
     return data.get("owner_recovery_outcome") not in _SETTLED_RECOVERY
 
 
+def is_king_run(county: Any, state: Any) -> bool:
+    return (isinstance(county, str) and county.strip().lower() == "king"
+            and isinstance(state, str) and state.strip().upper() == "WA")
+
+
 def is_king_tax(county: Any, record_type: Any) -> bool:
     return (isinstance(county, str) and county.strip().lower() == "king"
             and record_type == "tax_delinquent")

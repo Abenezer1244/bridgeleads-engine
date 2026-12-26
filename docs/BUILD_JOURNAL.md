@@ -19,6 +19,22 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-26 — King County: the 28 gaps (local branch, not merged)
+
+**Built:** `feat/king-wa-28-gaps`, migrations 206 and 207, with a matching web branch. Tax balances carry a date, a stage and a payment status; a run must reconcile before it is done; every owner, property and mailing lookup ends within 30 days; a missing city makes a batch partial; wrong documents are refused and alerted. Filing-level duplicate checks and strict qualification are built behind switches that are off.
+
+**Tried / Decided:** the first design for filing-level duplicates gave a new filing its own property hash; it was dropped for a ledger of charged filings (206), so claims are never rewritten. A name says whether it is the taxpayer or a filing's party, and is never called the legal owner.
+
+**Failed / Blocked:** King divorce, court probate, a separate death record and ownership history have no new source; each waits for an owner decision.
+
+**Caught & fixed:** several Codex rounds. The most serious: a strict lead could be billed on an owner answer that had expired or changed; it is now confirmed under the lock that bills it. The browser check passed 208 pages while a Terms dialog covered them all; an open dialog now fails it.
+
+**Facts learned:** `test_privacy_erasure_driver` fails when `test_schedule_catch_up` runs just before it, on main too (file order hides it). Another county runs on King's recorder software and stores King's source strings, so a rule about King must read the run's county, never the row's source.
+
+**Pending / Handoff:** Backend ships before the frontend.
+
+---
+
 ## 2026-12-25 — Public API: final review, still switched off
 
 **Built / Shipped:** migration 202 (slow webhook receivers get a lane of their own; four sender processes) with a load-test harness, and migration 205 with the fixes from the final review.

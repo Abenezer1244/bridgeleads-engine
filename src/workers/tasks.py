@@ -46,7 +46,7 @@ from src.scrapers.probate import (
 from src.utils.address_intel import compute_owner_flags
 from src.utils.celery_limits import reraise_time_limit
 from src.utils.logger import setup_logger
-from src.utils.owner_pending import is_king_tax
+from src.utils.owner_pending import is_king_run, is_king_tax
 from src.workers import app, shared_scrape
 from src.workers.property_identity import (
     compute_property_key as _compute_property_key,  # noqa: F401  (re-export)
@@ -825,6 +825,15 @@ class _RunScrapeJobTask(app.Task):
             )
 
 
+def _king_strict(config) -> bool:
+    """King strict qualification applies to this run (switch on, a king_strict_v1 type)."""
+    from src.config import settings as _settings
+    from src.workers.king_owner_evidence import applies
+
+    return bool(_settings.KING_STRICT_QUALIFICATION) and applies(
+        config.county, config.record_type, config.state)
+
+
 def _snohomish_strict(config) -> bool:
     """Snohomish strict qualification applies to new rows of this run (switch on, and a
     Snohomish pre_foreclosure / trustee_sale / tax_delinquent config)."""
@@ -1521,7 +1530,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             )
             records = shared_scrape.load(_share)
             if records is None:
-                _outcome_kw = {"outcome": {}} if _share else {}
+                _outcome_kw = {"outcome": {}} if _share or config.record_type == "code_violation" else {}
                 records = asyncio.run(
                     asyncio.wait_for(
                         _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage, **_outcome_kw),
@@ -1531,6 +1540,10 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 if _share:
                     shared_scrape.save(
                         _share, records, complete=_outcome_kw["outcome"].get("complete", False))
+                if config.record_type == "code_violation" and is_king_run(config.county, config.state):
+                    from src.workers.tasks_helpers.degradation import record_missing_sources
+                    record_missing_sources(
+                        db, job_id, _outcome_kw["outcome"].get("missing_sources") or [], attempt_token)
         except TimeoutError:
             _logger.error("Scraper timed out after %ds for job %s", _SCRAPE_TIMEOUT, job_id)
             try:
@@ -1846,6 +1859,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         validate_tax_delinquent_records(records, config.record_type)
 
         batch_size = 1000
+        _saved_keys: set[str] = set()
         for i in range(0, len(records), batch_size):
             batch = records[i:i + batch_size]
             rows = []
@@ -1861,6 +1875,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 # scrape-time identity tuple. Both are stable across re-runs, so
                 # ON CONFLICT skips an already-present row instead of appending.
                 _fingerprint = rec.raw_html_hash or _source_fingerprint(rec)
+                _saved_keys.add(_fingerprint)
                 # Tier 0 (057): best-effort owner-location flags at insert. mailing
                 # is usually NULL pre-enrichment (so absentee/out_of_state come back
                 # NULL here); the end-of-job recompute after _run_inline_enrichment
@@ -1959,6 +1974,10 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                                       commit=False)):
             return
         _publish_log(r, job_id, "info", "Checking for duplicate leads...", db=db)
+        from src.workers.tasks_helpers import king_filings
+        _king_filings = king_filings.applies_to(config.county, config.state, config.record_type)
+        if king_filings.is_filing_run(config.county, config.state, config.record_type):
+            king_filings.reset_marks(db, job_id, job.user_id)
         _logger.info("Job %s: dedup step 1 — SELECT fresh rows", job_id)
 
         # Step 1: pull the freshly-inserted results back so we have their
@@ -2362,13 +2381,18 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # both and the hold see current evidence (Codex). A failure on a run under the
         # policy (switch on, or any row already stamped) fails the attempt unbilled, like
         # the hold step; if that cannot be told, it fails closed.
-        _snoho_policy = False
+        #
+        # A King run under king_strict_v1 is prepared at the same point, for the same reasons.
+        _snoho_policy = _king_policy = False
+        from src.workers import king_owner_evidence as _king_ev
         from src.workers import snohomish_owner_evidence as _owner_ev
 
-        if _owner_ev.applies(config.county, config.record_type):
+        _is_snoho = _owner_ev.applies(config.county, config.record_type)
+        if not _is_snoho:
+            _owner_ev = _king_ev
+        _strict = _snohomish_strict if _is_snoho else _king_strict
+        if _is_snoho or _king_ev.applies(config.county, config.record_type, config.state):
             try:
-                from src.config import settings as _settings
-
                 # Fenced: the job row is locked and this attempt's ownership checked, and
                 # the lock is held through the commit, so a superseded worker can never
                 # rewrite the stamps or evidence a replacement qualified and billed on.
@@ -2378,23 +2402,24 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     attempt_state(db, job_id, _boot_user_id, attempt_token))
                 if _prep_exit is not None:
                     db.rollback()
-                    _logger.warning("Job %s: stopping before Snohomish qualification prep "
+                    _logger.warning("Job %s: stopping before qualification prep "
                                     "(%s)", job_id, _prep_exit)
                     if _prep_exit == "terminalized":
                         _terminal_cleanup(db, job_id, _boot_user_id)
                     return
-                _snoho_policy = _owner_ev.prepare_run(
+                _under = _owner_ev.prepare_run(
                     db, job_id, str(job.user_id), county=config.county,
                     record_type=config.record_type,
-                    enabled=bool(_settings.SNOHOMISH_STRICT_QUALIFICATION),
+                    enabled=_strict(config),
                 )
                 db.commit()
+                _snoho_policy, _king_policy = _under and _is_snoho, _under and not _is_snoho
             except Exception as exc:
                 reraise_time_limit(exc)
                 db.rollback()
-                _logger.error("Job %s: Snohomish qualification prep failed: %s", job_id,
+                _logger.error("Job %s: qualification prep failed: %s", job_id,
                               type(exc).__name__)
-                _under_policy = _snohomish_strict(config)
+                _under_policy = _strict(config)
                 if not _under_policy:
                     try:
                         _under_policy = _owner_ev.run_is_stamped(db, job_id, str(job.user_id))
@@ -2410,7 +2435,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                         reraise_time_limit(cleanup_exc)
                         db.rollback()
                         _alert_dedup_release_failed(job_id, _boot_user_id,
-                                                    "snohomish_qualification_prep", cleanup_exc)
+                                                    "snohomish_qualification_prep" if _is_snoho
+                                                    else "king_qualification_prep", cleanup_exc)
                     _fail_attempt(
                         "Lead checks could not be completed, so no file was delivered and "
                         "you were not charged. Please run the scraper again."
@@ -2488,6 +2514,11 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "Job %s: claim transfer failed: %s", job_id, type(exc).__name__
             )
             record_degraded(db, r, job_id, "claim_transfer", exc)
+
+        if _king_filings:
+            # Not caught: a charge decided without it could be a second one for the same
+            # filing. The attempt fails unbilled and is retried.
+            king_filings.settle_filings(db, job_id, job.user_id, config.record_type)
 
         # ── Phase 6 P5f: privacy gate over everything this job wrote (design section 6) ──
         # Every in-job writer that can add a subject or contact to a saved row has run by
@@ -2631,7 +2662,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 mark_no_address_rows(db, job_id=job_id, user_id=str(job.user_id))
                 # King tax: rows with an address but no owner yet are held as not
                 # qualified (only stamped rows are subject; owner, 2026-11-30).
-                if is_king_tax(config.county, config.record_type):
+                if _king_policy or is_king_tax(config.county, config.record_type):
                     _owner_held = mark_not_qualified_rows(
                         db, job_id=job_id, user_id=str(job.user_id))
             db.commit()
@@ -2654,7 +2685,15 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "were not charged. Please run the scraper again."
             )
             return
-        if not _is_cv and is_king_tax(config.county, config.record_type) and _owner_held:
+        if _king_policy and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
+                "delivered and not billed, because the county's owner, the parcel, the property "
+                "address or the mailing address could not be confirmed yet.",
+                db=db,
+            )
+        elif not _is_cv and is_king_tax(config.county, config.record_type) and _owner_held:
             _publish_log(
                 r, job_id, "warning",
                 f"{_owner_held:,} tax record{'s' if _owner_held != 1 else ''} held back: "
@@ -3012,7 +3051,21 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             db, r, job=job, user=user, config=config, job_id=job_id,
             attempt_token=attempt_token, object_key=object_key,
             boot_user_id=_boot_user_id,
+            expected_keys=_saved_keys if is_king_run(config.county, config.state) else None,
         )
+        if _outcome.kind is FinalizeKind.NOT_RECONCILED:
+            try:
+                release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
+                db.commit()
+            except Exception as exc:
+                reraise_time_limit(exc)
+                db.rollback()
+                _alert_dedup_release_failed(job_id, _boot_user_id, "not_reconciled", exc)
+            _fail_attempt(
+                "The number of records saved did not match the number collected, so no file "
+                "was delivered and you were not charged. Please run the scraper again."
+            )
+            return
         if _outcome.kind is not FinalizeKind.DONE:
             return
         display_count = _outcome.display_count

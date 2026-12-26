@@ -30,6 +30,7 @@ from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 # not a route, so both call sites can share the one map.
 from src.config.constants import record_type_label as _label
 from src.db.models import BatchRun, Job, ScraperBatch
+from src.scrapers.king_tax_state import stored_sql as _king_tax_sql
 from src.utils.contact_decode import clean_phone_type, decode_array, decode_scalar
 from src.utils.data_exporter import DataExporter
 from src.utils.lead_export import (
@@ -39,6 +40,7 @@ from src.utils.lead_export import (
 )
 from src.utils.located_parcel import shown_tier_sql
 from src.utils.logger import setup_logger
+from src.utils.owner_basis import KING_RUN_SQL, basis_sql
 
 _logger = setup_logger("worker.batch_export")
 
@@ -77,6 +79,7 @@ WITH candidates AS (
            r.delinquent_amount, r.delinquent_bill_year,
            r.phone, r.phone_type, r.email, r.phones, r.emails,
            r.absentee_owner, r.out_of_state_owner, r.owner_state,
+           {basis_sql("r.party_name", "r.enrichment_data", KING_RUN_SQL)} AS owner_name_basis,
            r.auction_date, r.default_amount, r.enrichment_data,
            r.property_key, r.is_duplicate,
            -- The canonical "an EARLIER run delivered this" (results_category). Not
@@ -311,8 +314,9 @@ SELECT rk.id, rk.date_recorded, rk.date_recorded_parsed, rk.party_name, rk.heirs
        ts.src_delinquent_bill_year AS delinquent_bill_year,
        -- From the same tax row as the amount, whatever type represents the property.
        ts.tax_enrichment ->> 'foreclosure_minimum_bid' AS foreclosure_minimum_bid,
+       """ + _king_tax_sql("ts.tax_enrichment") + """ AS king_tax,
        rk.phone, rk.phone_type, rk.email, rk.phones, rk.emails,
-       rk.absentee_owner, rk.out_of_state_owner, rk.owner_state,
+       rk.absentee_owner, rk.out_of_state_owner, rk.owner_state, rk.owner_name_basis,
        aus.src_auction_date AS auction_date, aus.src_default_amount AS default_amount,
        rk.enrichment_data,
        -- Merged into a copy of enrichment_data by apply_group_sources().
@@ -427,9 +431,11 @@ SELECT
 # columns are native uuid — psycopg2 has no uuid=text operator without the cast).
 _FAILED_CHILDREN_SQL = """
 SELECT j.id::text AS job_id, j.status AS status,
-       sc.county AS county, sc.record_type AS record_type
+       sc.county AS county, sc.record_type AS record_type,
+       d.detail AS missing_sources
 FROM jobs j
 JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = CAST(:uid AS uuid)
+LEFT JOIN job_degradations d ON d.job_id = j.id AND d.reason = 'sources_missing'
 WHERE j.user_id = CAST(:uid AS uuid) AND j.id = ANY(CAST(:job_ids AS uuid[]))
 """
 
@@ -721,6 +727,14 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
             if row.status in ("failed", "cancelled")
         ]
 
+    # A finished run that could not collect one of its cities: its leads are in the file, and
+    # the batch says which city is not (207).
+    incomplete = [
+        {"job_id": row.job_id, "county": row.county, "record_type": row.record_type,
+         "code": "sources_missing", "reason": f"{row.missing_sources} not collected"}
+        for row in child_rows if row.status == "done" and row.missing_sources
+    ]
+
     # The parent batch owns output shape: delivery_mode (what the combined
     # export contains) + fields (hideable-column visibility).
     from src.utils.lead_export import resolve_hidden_output_fields
@@ -773,7 +787,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     failed = prior_blocked + failed
 
     total_children = len(run.child_job_ids or []) + len(prior_blocked)
-    if not failed:
+    if not failed and not incomplete:
         new_status = "done"
     elif len(failed) >= total_children and total_children > 0:
         new_status = "failed"
@@ -790,7 +804,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
         .where(*guard)
         .values(
             combined_export_key=object_key,
-            failed_children=failed or None,
+            failed_children=(failed + incomplete) or None,
             status=new_status,
             completed_at=datetime.now(UTC),
             delivery_counts=counts,
@@ -808,7 +822,9 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     _deliver(
         db, run, len(pairs), object_key,
         new_status=new_status,
-        summary=_delivery_summary(delivery_mode, counts),
+        summary=_delivery_summary(delivery_mode, counts) + "".join(
+            f" Not collected this run: {row.missing_sources}."
+            for row in child_rows if row.status == "done" and row.missing_sources),
     )
     _logger.info(
         "finalize_batch_run %s: %d leads, status=%s, failed_children=%d",

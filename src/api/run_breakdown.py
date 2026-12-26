@@ -251,6 +251,26 @@ def decide_snapshot(
     )
 
 
+def not_reconciled(partition: RowPartition, *, expected_rows: int, present: int,
+                   records_found: int | None, retried: bool) -> str | None:
+    """Why a run's totals do not add up, or None when they do.
+
+    ``expected_rows``: the distinct records this attempt handed to the insert, which skips
+    only a repeat of one already saved; ``present``: how many of those very records the run
+    holds. A first attempt must hold exactly those rows; a retried run also keeps an earlier
+    attempt's, so it may hold more, and one of those never stands in for a lost one."""
+    saved = partition.persisted
+    if partition.unclassified:
+        return f"{partition.unclassified} saved row(s) fit no count"
+    if records_found is None or records_found < expected_rows:
+        return f"{expected_rows} to save but {records_found} recorded as found"
+    if present != expected_rows:
+        return f"{present} of {expected_rows} collected record(s) saved"
+    if saved > expected_rows and not retried:
+        return f"{saved} saved but {expected_rows} expected"
+    return None
+
+
 def _invalid(values: dict[str, int | None], records_found: int) -> str | None:
     if any(v is None or v < 0 for v in values.values()):
         return "a bucket is missing or negative"

@@ -9,7 +9,10 @@ the stamp keep the old rule. Real Postgres.
 """
 from __future__ import annotations
 
+import re
+import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import text
@@ -90,7 +93,8 @@ async def _add(db, user, job, *, party=None, situs=SITUS, stamped=True, claim=Tr
     h = legacy_strong_signature(parcel, None)
     db.add(Result(id=rid, job_id=job, user_id=user.id, parcel_id=parcel, dedup_hash=h,
                   party_name=party, property_address=situs, is_duplicate=False,
-                  enrichment_data={**(STAMP if stamped else {}), **(ed or {})}))
+                  enrichment_data={"account_numbers": [f"{parcel}00"],
+                                   **(STAMP if stamped else {}), **(ed or {})}))
     await db.commit()
     if claim:
         db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=user.id, dedup_hash=h,
@@ -171,6 +175,75 @@ async def test_the_owner_sweep_still_looks_up_a_held_row(db, business_user):
         f"SELECT r.id::text FROM results r WHERE r.job_id = :j AND {_ELIGIBLE_ROW}"),  # noqa: S608
         {"j": job, "max_attempts": 5})).scalars())
     assert unnamed in eligible and other_hold not in eligible
+
+
+@pytest.fixture(autouse=True)
+def _county(monkeypatch):
+    """What King's dataset answers when a held row's balance is asked again: every account
+    still owes $700, unless a test says otherwise."""
+    from src.scrapers import king_wa_tax_delinquent as king
+
+    class County:
+        paid = False
+        down = False
+
+        def get(self, url, *, params=None, **_kw):
+            if self.down:
+                raise OSError("county unreachable")
+            asked = re.findall(r"'(\d{12})'", (params or {}).get("$where", "")) or ["999999999900"]
+            rows = [] if self.paid and asked != ["999999999900"] else [
+                {"account_number": a, "bill_year": "2025", "receivable_type": "R",
+                 "billed_amount": "0000070000", "paid_amount": "0000000000"} for a in asked]
+            payload = {"rowsUpdatedAt": int(time.time())} if url == king._META_URL else rows
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+
+    county = County()
+    monkeypatch.setattr(king, "safe_get", county.get)
+    return county
+
+
+async def _named_and_held(db, user) -> str:
+    job = await _job(db, user, await _config(db, user))
+    rid = await _add(db, user, job, ed={"delinquent_amount": "900.00", "bill_year": 2024})
+    _hold(job, user)
+    await db.execute(text("UPDATE results SET party_name = 'SMITH JOHN', delinquent_amount = 900, "
+                          "delinquent_bill_year = 2024 WHERE id = :i"), {"i": rid})
+    await db.commit()
+    return rid
+
+
+@pytest.mark.asyncio
+async def test_a_late_lead_carries_the_balance_owed_now(db, business_user, _switches):
+    rid = await _named_and_held(db, business_user)
+    assert late.deliver_completed_held_rows()["delivered"] == 1
+    amount, year = (await db.execute(text(
+        "SELECT delinquent_amount, delinquent_bill_year FROM results WHERE id = :i"), {"i": rid})).one()
+    ed = await _ed(db, rid)
+    assert (float(amount), year, ed["payment_status"]) == (700.0, 2025, "unpaid")
+    assert ed["payment_checked_at"] and ed["as_of_date"]
+
+
+@pytest.mark.asyncio
+async def test_a_balance_paid_while_it_waited_is_never_charged(db, business_user, _switches, _county):
+    rid = await _named_and_held(db, business_user)
+    used = await _used(db, business_user)
+    _county.paid = True
+    assert late.deliver_completed_held_rows()["delivered"] == 0
+    ed = await _ed(db, rid)
+    assert (ed["payment_status"], ed["tax_state"]) == ("paid", "paid") and DELIVERY_EXCLUDED_KEY in ed
+    _county.paid = False
+    assert late.deliver_completed_held_rows()["candidates"] == 0
+    assert await _used(db, business_user) == used
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_county_delivers_nothing_yet(db, business_user, _switches, _county):
+    rid = await _named_and_held(db, business_user)
+    _county.down = True
+    assert late.deliver_completed_held_rows()["delivered"] == 0
+    assert "payment_status" not in await _ed(db, rid)
+    _county.down = False
+    assert late.deliver_completed_held_rows()["delivered"] == 1
 
 
 @pytest.fixture

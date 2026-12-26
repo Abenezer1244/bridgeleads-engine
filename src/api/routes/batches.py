@@ -76,6 +76,7 @@ from src.config.constants import (
 )
 from src.db import CountyConnector
 from src.db.models import BatchRun, Job, Result, ScraperBatch, ScraperConfig
+from src.scrapers.king_tax_state import shown_fields
 from src.scrapers.probate import new_probate_config_tod_default
 from src.utils.contact_decode import clean_phone_type, decode_array, decode_scalar
 from src.utils.lead_export import HIDEABLE_OUTPUT_FIELDS, resolve_hidden_output_fields
@@ -1361,6 +1362,7 @@ async def _leads_page(
             and all(is_king_tax(c, data.get("record_type")) for c in counties)
             and owner_name_pending(data.get("party_name"), data.get("parcel_id"), enrichment)
         )
+        data.update(shown_fields(data.pop("king_tax", None), auction_today))
         data["skip_trace_status"] = data.get("skip_trace_status") or "not_attempted"
         data["contact_reused"] = data.pop("skip_trace_source", None) == "reused"
         leads.append(BatchLeadRow(**data))
