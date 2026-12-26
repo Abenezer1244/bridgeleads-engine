@@ -27,6 +27,7 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 from src.api.middleware.security import add_scrape_domain
+from src.config import settings
 from src.scrapers.base_scraper import (
     BridgeScraper,
     ScrapedRecord,
@@ -352,15 +353,27 @@ class LaserficheWebLinkScraper(BridgeScraper):
         rows: list[dict] = []
         for i in range(days):
             day = (start + timedelta(days=i)).strftime("%m/%d/%Y")
-            total, day_rows = await self._search(day, day)
-            if len(day_rows) != total:
-                raise self._fail(
-                    f"captured {len(day_rows)} of {total} rows for {day}", day, day,
-                )
-            rows.extend(day_rows)
+            rows.extend(await self._read_day(day))
             if self.on_progress:
                 self.on_progress(i + 1, days, None, unit="day")
         return rows
+
+    async def _read_day(self, day: str) -> list[dict]:
+        """One day's rows, whole. The portal at times never draws a day's results (live
+        2026-12-26); each search stands alone, so that day is asked again before the run fails."""
+        for attempt in range(1, settings.MAX_RETRIES + 1):
+            try:
+                total, rows = await self._search(day, day)
+                if len(rows) != total:
+                    raise self._fail(f"captured {len(rows)} of {total} rows for {day}", day, day)
+                return rows
+            except ScraperExecutionError as exc:
+                if attempt == settings.MAX_RETRIES:
+                    raise
+                _logger.warning("Laserfiche %s: %s; asking for %s again (%d/%d)", self.county,
+                                exc.reason, day, attempt + 1, settings.MAX_RETRIES)
+                await self.polite_delay()
+        raise AssertionError("unreachable")
 
     async def _search(self, date_from: str, date_to: str) -> tuple[int, list[dict]]:
         """Run one date-range search; return (portal count, distinct raw rows)."""

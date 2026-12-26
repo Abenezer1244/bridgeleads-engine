@@ -123,7 +123,7 @@ def test_every_segment_query_projects_the_amount_basis(name):
     """Without it a principal reads as "Amount stated in notice" in every Lists CSV:
     segment rows carry no enrichment_data, so the alias is the only carrier."""
     sql = _sql_without_comments(ALL_SEGMENT_SQL[name])
-    assert "r.enrichment_data->'nts'->>'amount_basis' AS default_amount_basis" in sql
+    assert "ELSE r.enrichment_data->'nts'->>'amount_basis' END) AS default_amount_basis" in sql
     assert "rk.default_amount_basis" in sql
 
 
