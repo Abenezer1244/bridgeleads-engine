@@ -1649,7 +1649,7 @@ class CountyConnector(Base):
     gis_endpoint = Column(Text, nullable=True)  # Free ArcGIS REST API URL
     assessor_url = Column(Text, nullable=True)  # County assessor website (PACS enrichment)
     health_status = Column(String(16), nullable=False, default="unknown")  # healthy | degraded | down | unknown
-    # Per record type, for operators: src/workers/scheduler_helpers/type_health.py (migration 206).
+    # Per record type, for operators: src/workers/scheduler_helpers/type_health.py (migration 208).
     type_health = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     max_date_range_days = Column(Integer, nullable=True)  # null = unlimited, 30 = single-date portals
     last_checked = Column(DateTime(timezone=True), nullable=True)

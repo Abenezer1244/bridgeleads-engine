@@ -34,7 +34,8 @@ from src.api.v1.auth import Db, require_api_key
 from src.api.v1.errors import V1Error, statement_deadline
 from src.config.constants import ALL_RECORD_TYPES
 from src.db.models import Job, Result, ScraperConfig
-from src.utils.owner_pending import is_king_tax, owner_name_pending
+from src.utils.owner_basis import owner_name_basis
+from src.utils.owner_pending import is_king_run, is_king_tax, owner_name_pending
 
 router = APIRouter()
 
@@ -95,6 +96,21 @@ class Lead(BaseModel):
     out_of_state_owner: bool | None
     delinquent_amount: float | None
     delinquent_bill_year: int | None
+    tax_balance_as_of: date | None = Field(
+        description="King tax only: the day the county published this balance.")
+    tax_balance_status: str | None = Field(
+        description="King tax only: Current, Out of date, or Date not recorded. "
+                    "Only a Current balance may be read as owed now.")
+    tax_payment_status: str | None = Field(
+        description="King tax only: Unpaid, Paid, or Not confirmed (the balance is not Current).")
+    tax_state: str | None = Field(
+        description="King tax only: Not yet due; Past due; Past due, more than one year; "
+                    "In tax foreclosure; Tax auction scheduled; Past tax sale date; or Paid.")
+    tax_sale_date: date | None = Field(
+        description="King tax only: the county's sale date, when the parcel is in its foreclosure filing.")
+    owner_name_basis: str | None = Field(
+        description="King only: whether party_name is the taxpayer on the county tax account or a name "
+                    "in the recorded filing. Never a confirmed legal owner.")
     auction_date: date | None
     default_amount: float | None
     contacts: Contacts | None = Field(
@@ -154,6 +170,11 @@ def _lead(row, with_contacts: bool) -> Lead:
         property_state=row.property_state, owner_state=row.owner_state,
         absentee_owner=row.absentee_owner, out_of_state_owner=row.out_of_state_owner,
         delinquent_amount=row.delinquent_amount, delinquent_bill_year=row.delinquent_bill_year,
+        tax_balance_as_of=shown.tax_balance_as_of, tax_balance_status=shown.tax_balance_status,
+        tax_payment_status=shown.tax_payment_status, tax_state=shown.tax_state,
+        tax_sale_date=shown.tax_sale_date,
+        owner_name_basis=owner_name_basis(
+            shown.party_name, enrichment, king=is_king_run(row.county, row.state)),
         auction_date=row.auction_date, default_amount=row.default_amount,
         contacts=_contacts(row) if with_contacts else None,
     )

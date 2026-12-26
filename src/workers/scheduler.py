@@ -425,6 +425,12 @@ app.conf.beat_schedule = {
         "task": "src.workers.mailing_recovery.recover_deferred_mailing",
         "schedule": crontab(minute="3-59/10"),  # every 10 minutes from :03
     },
+    "settle-overdue-king-lookups": {
+        # Settles King owner/mailing lookups still unanswered after 30 days as gave_up.
+        # Database only: no county request, so it is clear of every source lease.
+        "task": "src.workers.king_lookup_deadline.settle_overdue_king_lookups",
+        "schedule": crontab(minute=48),  # hourly at :48
+    },
     "data-quality-sweep": {
         # Judges each job that finished in the last day, once, against its county x
         # record-type baseline (parcel / property / mailing / phone / email coverage,

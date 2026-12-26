@@ -387,8 +387,8 @@ def test_prep_is_fenced_on_the_attempt_before_it_writes():
     fence = body.index("_prep_exit = finalize_exit(\n"
                        "                    attempt_state(db, job_id, _boot_user_id, attempt_token))")
     assert body.index('if _prep_exit == "terminalized":', fence) < body.index(
-        "_snoho_policy = _owner_ev.prepare_run(")
-    assert fence < body.index("_snoho_policy = _owner_ev.prepare_run(")
+        "_under = _owner_ev.prepare_run(")
+    assert fence < body.index("_under = _owner_ev.prepare_run(")
 
 
 def test_a_legacy_no_address_hold_is_cleared_for_the_qualification_hold():

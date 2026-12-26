@@ -31,6 +31,7 @@ from src.scrapers.base_scraper import (
     chunk_windows,
     normalize_party_text,
 )
+from src.scrapers.king_record_type import wrong_type
 from src.scrapers.preforeclosure import (
     is_cancellation_or_admin,
     orient_pre_foreclosure_party,
@@ -40,6 +41,27 @@ from src.scrapers.reliability import TransientScrapeError
 from src.utils.logger import setup_logger
 
 _logger = setup_logger("scraper.king_wa_probate")
+
+
+def _refuse(county: str, record_type: str, doc_type: str | None, refused: dict[str, int]) -> bool:
+    """True when a King document is not of the type being collected; counts it by reason."""
+    reason = wrong_type(record_type, doc_type) if county.lower() == "king" else None
+    if reason:
+        refused[reason] = refused.get(reason, 0) + 1
+    return reason is not None
+
+
+def _alert_refused(record_type: str, refused: dict[str, int]) -> None:
+    """The category search returning other documents means its label moved. Counts only."""
+    if not refused:
+        return
+    from src.workers.ops_alerts import send_ops_alert
+
+    found = ", ".join(f"{n} {reason}" for reason, n in sorted(refused.items()))
+    _logger.warning("King %s: refused document(s) of another type: %s", record_type, found)
+    send_ops_alert("king_wrong_type", record_type, f"King {record_type}: wrong document types returned",
+                   f"The recorder search for {record_type} returned documents of another type, "
+                   f"which were not saved: {found}. Check the category it selects.")
 
 # Positive doc-type allowlist for pre_foreclosure. King selects the NTS dropdown
 # CATEGORY but accepts every returned row, and the ClarkWaProbateScraper subclass
@@ -261,6 +283,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
             from src.scrapers.doc_types import canonical_tokens_or_raise
             self.DOC_TYPE_SEARCH_TEXTS = canonical_tokens_or_raise(county, state, doc_types)
         self.DOC_TYPE_LABEL = cfg["label"]
+        self._refused: dict[str, int] = {}  # documents of another type, by reason
         self.GRANTOR_LABEL = cfg["grantor"]
         self.GRANTEE_LABEL = cfg["grantee"]
 
@@ -364,6 +387,7 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
                 self.on_progress(chunks_done, total_chunks, len(all_records), unit="chunk")
 
 
+        _alert_refused(self._record_type, self._refused)
         _logger.info("King County %s complete — %d records with parcel IDs", self.DOC_TYPE_LABEL, len(all_records))
         return all_records
 
@@ -1069,6 +1093,8 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
 
             if not grantor and not date_str:
                 continue
+            if _refuse(self._county, self._record_type, doc_type, self._refused):
+                continue
 
             # Pre-foreclosure correctness guards. King selects the "Notice of
             # Trustee Sale" CATEGORY but the dropdown also returns
@@ -1241,6 +1267,8 @@ class KingCountyLandmarkWebScraper(BridgeScraper):
 
                 # Doc type (read early — needed by the pre_foreclosure guard)
                 doc_type = (item.get("doc_type") or "").strip()
+                if _refuse(self._county, self._record_type, doc_type, self._refused):
+                    continue
 
                 # Party names (normalize stacked owners -> " / ").
                 # Default orientation: grantor = subject (deceased for probate),

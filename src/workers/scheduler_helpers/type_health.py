@@ -1,7 +1,7 @@
 """What the canary last saw for each (connector, record type), in words that say what to do.
 
 ``health_status`` stays the one flag that decides what customers are offered; this is the
-operator's view beside it (migration 206, scripts/county_health.py).
+operator's view beside it (migration 208, scripts/county_health.py).
 """
 from __future__ import annotations
 

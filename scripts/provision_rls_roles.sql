@@ -698,7 +698,7 @@ BEGIN
             REVOKE ALL ON job_degradations FROM service_role;
         END IF;
         GRANT SELECT, INSERT ON job_degradations TO bridgeleads_system;
-        GRANT UPDATE (repair_status, attempts, next_attempt_at, last_error_type)
+        GRANT UPDATE (repair_status, attempts, next_attempt_at, last_error_type, detail)
               ON job_degradations TO bridgeleads_system;
         DROP POLICY IF EXISTS job_degradations_system ON job_degradations;
         CREATE POLICY job_degradations_system ON job_degradations
@@ -721,6 +721,24 @@ BEGIN
         GRANT SELECT, INSERT, UPDATE ON king_parcel_owners TO bridgeleads_system;
         DROP POLICY IF EXISTS king_parcel_owners_system ON king_parcel_owners;
         CREATE POLICY king_parcel_owners_system ON king_parcel_owners
+            FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
+    END IF;
+    -- King filing ledger (206): which filings an account was charged for. Worker-only,
+    -- append-only (no UPDATE, no DELETE). Must stay AFTER the system ALL TABLES grant.
+    IF to_regclass('public.king_filing_deliveries') IS NOT NULL THEN
+        REVOKE ALL ON king_filing_deliveries FROM PUBLIC, bridgeleads_app, bridgeleads_system;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+            REVOKE ALL ON king_filing_deliveries FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+            REVOKE ALL ON king_filing_deliveries FROM authenticated;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+            REVOKE ALL ON king_filing_deliveries FROM service_role;
+        END IF;
+        GRANT SELECT, INSERT ON king_filing_deliveries TO bridgeleads_system;
+        DROP POLICY IF EXISTS king_filing_deliveries_system ON king_filing_deliveries;
+        CREATE POLICY king_filing_deliveries_system ON king_filing_deliveries
             FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
     END IF;
     -- users CASCADEs into account_deletions: only the owner may delete/truncate it.

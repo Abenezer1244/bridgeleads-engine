@@ -23,6 +23,7 @@ from src.api.run_breakdown import (
     SNAPSHOT_COLUMNS,
     breakdown_from_job,
     decide_snapshot,
+    not_reconciled,
     read_partition,
 )
 from src.config.constants import API_TRIGGER, DELIVERY_CHANNELS
@@ -46,6 +47,7 @@ class FinalizeKind(str, Enum):
     DONE = "done"                          # billed (or already billed) and marked done
     ALREADY_TERMINAL = "already_terminal"  # cancelled/failed/done under us: nothing billed
     BILLING_FAILED = "billing_failed"      # the user counter did not move; job failed
+    NOT_RECONCILED = "not_reconciled"      # its totals do not add up: nothing billed, the caller fails it
     LOST_OWNERSHIP = "lost_ownership"      # another attempt holds the job: did nothing
 
 
@@ -150,12 +152,14 @@ def _release_claims_of_cancelled_job(db, job_id: str, user_id) -> None:
 
 def finalize_billing_and_done(
     db, r, *, job, user, config, job_id: str, attempt_token, object_key,
-    boot_user_id,
+    boot_user_id, expected_keys: set[str] | None = None,
 ) -> FinalizeOutcome:
     """Bill the run and mark it done in ONE transaction, or say why not.
 
     ``boot_user_id`` is the plain user id cached before any rollback (see
-    _alert_dedup_release_failed). Returns DONE with the count the customer was
+    _alert_dedup_release_failed). ``expected_keys``: the fingerprints this attempt saved,
+    checked against the stored rows before anything is billed (King runs; None: not
+    checked). Returns DONE with the count the customer was
     charged for; any other kind means run_scrape_job must stop."""
     _boot_user_id = boot_user_id
     # Force-finalize guard (Codex P2): a batch force-finalize may have
@@ -222,6 +226,25 @@ def finalize_billing_and_done(
     # is_duplicate = false AND actionable.
     _partition = read_partition(db, job_id, job.user_id)
     billable_count = _partition.new
+    if expected_keys is not None:
+        _row = db.execute(sa_text(
+            "SELECT records_found, retry_count, billing_applied_at IS NOT NULL AS billed, "
+            "(SELECT count(*) FROM results r WHERE r.job_id = jobs.id AND r.user_id = jobs.user_id "
+            " AND r.source_fingerprint = ANY(:keys)) AS present FROM jobs "
+            "WHERE id = :jid AND user_id = CAST(:uid AS uuid)"),
+            {"jid": job_id, "uid": str(job.user_id), "keys": sorted(expected_keys)}).one()
+        # A run an earlier attempt already billed is only being closed: it stays payable.
+        _gap = None if _row.billed else not_reconciled(
+            _partition, expected_rows=len(expected_keys), present=_row.present,
+            records_found=_row.records_found,
+            retried=bool(_row.retry_count))
+        if _gap is not None:
+            db.rollback()
+            from src.workers.ops_alerts import send_ops_alert
+            _logger.error("Job %s: totals do not reconcile (%s); not billed", job_id, _gap)
+            send_ops_alert("run_not_reconciled", job_id, "A run's totals do not add up",
+                           f"Job {job_id}: {_gap}. The run is failed and not billed.")
+            return FinalizeOutcome(FinalizeKind.NOT_RECONCILED)
     from sqlalchemy import update as sa_update
     # Idempotent billing (migration 063): claim billing for THIS job via a CAS
     # on billing_applied_at. Only the attempt that flips it from NULL bills the
@@ -268,6 +291,8 @@ def finalize_billing_and_done(
             "Job %s: no run-count breakdown frozen (%s)", job_id, _snapshot_refused,
         )
     if billed_now:
+        from src.workers.tasks_helpers.king_filings import record_charged
+        record_charged(db, job_id, job.user_id)
         # PERIOD-AWARE increment. The counter is rolled forward in the SAME
         # statement that charges it, so the month boundary is applied at the
         # moment of billing rather than whenever the daily beat task next

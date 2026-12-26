@@ -21,7 +21,7 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ## 2026-12-26 — Ten counties' failing health checks, and Douglas's missing amounts
 
-**Built:** branch `fix/county-health-and-douglas-auction-owed` (migration 206), website branch `fix/amount-not-published`. Cause table and design: `tasks/county-health-plan.md`.
+**Built:** branch `fix/county-health-and-douglas-auction-owed` (migration 208), website branch `fix/amount-not-published`. Cause table and design: `tasks/county-health-plan.md`.
 - **EagleWeb (Lewis, Pacific, Thurston):** the portal refuses a search ending after the date it has published. The scraper now reads that date, searches up to it and stores it as the run's window end, so "since last run" comes back for the rest. The public login is matched as a button too, and a landing page that forwards is followed.
 - **Tyler (Okanogan):** an aborted disclaimer is tried again; a 403 is reported as a refusal.
 - **Cowlitz:** its renamed search form was fixed in #746. The portal still at times never draws a day or a document, so each is asked again (three tries) before the run fails.
@@ -39,6 +39,22 @@ to understand *why* the code is the way it is and *what's been attempted before*
 **Facts learned:** nwmarket.com marks each notice `id="advert_N"` and every page but the last with a "Next Page" link. A local test Postgres with `fsync=off` runs the suite several times faster.
 
 **Pending / Handoff:** some Cowlitz probate and lis pendens documents are filed by section and township with no parcel number (live 2026-12-26), and leads without one are dropped by the existing rule: worth its own look. Not merged or deployed when this was written. After a deploy, watch the canary for a day before calling a county healthy.
+
+---
+
+## 2026-12-26 — King County: the 28 gaps (local branch, not merged)
+
+**Built:** `feat/king-wa-28-gaps`, migrations 206 and 207, with a matching web branch. Tax balances carry a date, a stage and a payment status; a run must reconcile before it is done; every owner, property and mailing lookup ends within 30 days; a missing city makes a batch partial; wrong documents are refused and alerted. Filing-level duplicate checks and strict qualification are built behind switches that are off.
+
+**Tried / Decided:** the first design for filing-level duplicates gave a new filing its own property hash; it was dropped for a ledger of charged filings (206), so claims are never rewritten. A name says whether it is the taxpayer or a filing's party, and is never called the legal owner.
+
+**Failed / Blocked:** King divorce, court probate, a separate death record and ownership history have no new source; each waits for an owner decision.
+
+**Caught & fixed:** several Codex rounds. The most serious: a strict lead could be billed on an owner answer that had expired or changed; it is now confirmed under the lock that bills it. The browser check passed 208 pages while a Terms dialog covered them all; an open dialog now fails it.
+
+**Facts learned:** `test_privacy_erasure_driver` fails when `test_schedule_catch_up` runs just before it, on main too (file order hides it). Another county runs on King's recorder software and stores King's source strings, so a rule about King must read the run's county, never the row's source.
+
+**Pending / Handoff:** Backend ships before the frontend.
 
 ---
 

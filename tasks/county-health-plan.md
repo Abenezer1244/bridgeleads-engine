@@ -27,7 +27,7 @@ Branch `fix/county-health-and-douglas-auction-owed`. Not merged or deployed when
 4. `benton_wa_tax_delinquent.py`: a results report for a held sale, with no listing beside it, is a verified zero.
 5. `nts_nwmarket.py` + crawler: discovery from the category pages; no heartbeat when the paper stopped posting.
 6. `source_probe.py`: a PACS probe for every PACS county.
-7. `health.py` + migration 206: per-type state on the connector (healthy, verified_zero, degraded, source_unavailable, access_blocked, parser_failure, worker_failure, data_quality_failure, unknown); `scripts/county_health.py` prints the matrix. `health_status` rules unchanged.
+7. `health.py` + migration 208: per-type state on the connector (healthy, verified_zero, degraded, source_unavailable, access_blocked, parser_failure, worker_failure, data_quality_failure, unknown); `scripts/county_health.py` prints the matrix. `health_status` rules unchanged.
 8. Douglas: a blank amount from a source that prints none reads "Not published by the county" in both CSVs and on the website. Derived when read, from the notice's source, so no stored value changes and no new API field is needed. A blank from any other source stays blank for the customer and still raises the null-amount alert, which is what tells a failed read apart.
 
 Codex reviewed the plan (15 findings) and then the code four times (every P0/P1 fixed, the only one declined being a separate machine-readable `amount_status` field, dropped for the reason in 8).

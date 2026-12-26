@@ -6,16 +6,16 @@ the same. One entry per type:
 {state, detail, records, checked_at, last_success_at, failing_since}.
 The column is written by the canary only and never shown to customers.
 
-Revision ID: 206
-Revises: 205
+Revision ID: 208
+Revises: 207
 Create Date: 2026-12-26
 """
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
-revision = "206"
-down_revision = "205"
+revision = "208"
+down_revision = "207"
 branch_labels = None
 depends_on = None
 

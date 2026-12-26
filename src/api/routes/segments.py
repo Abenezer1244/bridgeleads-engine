@@ -58,9 +58,11 @@ from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 # shows a raw token.
 from src.config.constants import NTS_SOURCES_WITHOUT_AMOUNT
 from src.config.constants import record_type_label as _label
+from src.scrapers.king_tax_state import stored_sql as _king_tax_sql
 from src.utils.contact_decode import clean_phone_type, decode_array, decode_scalar
 from src.utils.lead_export import PROBATE_SUBTYPE_AGG_SQL, write_lead_csv_with_overlap
 from src.utils.logger import setup_logger
+from src.utils.owner_basis import KING_RUN_SQL, basis_sql
 from src.utils.owner_pending import is_king_tax, owner_name_pending
 
 _logger = setup_logger("api.segments")
@@ -173,6 +175,9 @@ _AMOUNT_BASIS_SQL = (
     + ", ".join(f"'{s}'" for s in sorted(NTS_SOURCES_WITHOUT_AMOUNT))
     + ") THEN 'not_published' ELSE r.enrichment_data->'nts'->>'amount_basis' END)"
 )
+# A King tax row's balance facts, from the same row as its amount (lead_export).
+_KING_TAX_SQL = _king_tax_sql("r.enrichment_data")
+_OWNER_BASIS_SQL = basis_sql("r.party_name", "r.enrichment_data", KING_RUN_SQL)
 _STAND_IN_SQL = (
     "(CASE WHEN sc.record_type IN ('trustee_sale', 'pre_foreclosure') THEN "
     + auction_date_fallback_sql("r")
@@ -228,6 +233,7 @@ WITH candidates AS (
            -- Tax rows only: another type's enrichment never supplies one (Codex).
            CASE WHEN sc.record_type = 'tax_delinquent'
                 THEN r.enrichment_data->>'foreclosure_minimum_bid' END AS foreclosure_minimum_bid,
+           {_KING_TAX_SQL} AS king_tax, {_OWNER_BASIS_SQL} AS owner_name_basis,
            r.enrichment_data->>'lead_subtype' AS lead_subtype,
            -- Owner lookup state, for owner_name_pending (src/utils/owner_pending.py).
            r.enrichment_data->>'owner_lookup_outcome' AS owner_lookup_outcome,
@@ -286,7 +292,7 @@ SELECT rk.id, rk.date_recorded, rk.party_name, rk.parcel_id, rk.property_address
        -- is the representative row's own type, which is what name order needs.
        rk.record_type,
        rk.owner_lookup_outcome, rk.owner_recovery_outcome, rk.owner_recovery_attempts,
-       rk.delinquent_amount, rk.delinquent_bill_year,
+       rk.delinquent_amount, rk.delinquent_bill_year, rk.king_tax, rk.owner_name_basis,
        -- From the property's own newest tax row, whichever row represents it: for a
        -- bid-only listing (Cowlitz) it is the lead's only tax amount (Codex High).
        (SELECT c2.foreclosure_minimum_bid FROM candidates c2
@@ -347,6 +353,7 @@ WITH candidates AS (
            -- Tax rows only: another type's enrichment never supplies one (Codex).
            CASE WHEN sc.record_type = 'tax_delinquent'
                 THEN r.enrichment_data->>'foreclosure_minimum_bid' END AS foreclosure_minimum_bid,
+           {_KING_TAX_SQL} AS king_tax, {_OWNER_BASIS_SQL} AS owner_name_basis,
            r.enrichment_data->>'lead_subtype' AS lead_subtype,
            -- Owner lookup state, for owner_name_pending (src/utils/owner_pending.py).
            r.enrichment_data->>'owner_lookup_outcome' AS owner_lookup_outcome,
@@ -429,7 +436,7 @@ SELECT rk.id, rk.date_recorded, rk.party_name, rk.parcel_id, rk.property_address
        -- is the representative row's own type, which is what name order needs.
        rk.record_type,
        rk.owner_lookup_outcome, rk.owner_recovery_outcome, rk.owner_recovery_attempts,
-       rk.delinquent_amount, rk.delinquent_bill_year,
+       rk.delinquent_amount, rk.delinquent_bill_year, rk.king_tax, rk.owner_name_basis,
        -- From the property's own newest tax row, whichever row represents it: for a
        -- bid-only listing (Cowlitz) it is the lead's only tax amount (Codex High).
        (SELECT c2.foreclosure_minimum_bid FROM candidates c2
@@ -476,6 +483,7 @@ WITH candidates AS (
            -- Tax rows only: another type's enrichment never supplies one (Codex).
            CASE WHEN sc.record_type = 'tax_delinquent'
                 THEN r.enrichment_data->>'foreclosure_minimum_bid' END AS foreclosure_minimum_bid,
+           {_KING_TAX_SQL} AS king_tax, {_OWNER_BASIS_SQL} AS owner_name_basis,
            r.enrichment_data->>'lead_subtype' AS lead_subtype,
            -- Owner lookup state, for owner_name_pending (src/utils/owner_pending.py).
            r.enrichment_data->>'owner_lookup_outcome' AS owner_lookup_outcome,
@@ -531,7 +539,7 @@ SELECT rk.id, rk.date_recorded, rk.party_name, rk.parcel_id, rk.property_address
        -- is the representative row's own type, which is what name order needs.
        rk.record_type,
        rk.owner_lookup_outcome, rk.owner_recovery_outcome, rk.owner_recovery_attempts,
-       rk.delinquent_amount, rk.delinquent_bill_year,
+       rk.delinquent_amount, rk.delinquent_bill_year, rk.king_tax, rk.owner_name_basis,
        -- From the property's own newest tax row, whichever row represents it: for a
        -- bid-only listing (Cowlitz) it is the lead's only tax amount (Codex High).
        (SELECT c2.foreclosure_minimum_bid FROM candidates c2
