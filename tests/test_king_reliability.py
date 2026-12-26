@@ -18,9 +18,10 @@ from src.db.session import SyncSessionLocal
 from src.workers import data_quality as dq
 from src.workers import king_lookup_deadline as deadline
 from src.workers import king_owner_evidence
-from tests.test_batch_force_deadline import _run_with, _state, _sweep
+from tests.test_batch_force_deadline import _run_with as _batch_run
+from tests.test_batch_force_deadline import _state, _sweep
 from tests.test_king_strict_qualification import _filing, _pin, county  # noqa: F401 -- fixture
-from tests.test_snohomish_strict_run import _cleanup, _job  # noqa: F401 -- autouse teardown
+from tests.test_snohomish_strict_run import _USERS, _cleanup, _job  # noqa: F401 -- autouse teardown
 
 
 def _sql(statement: str, **params):
@@ -29,6 +30,13 @@ def _sql(statement: str, **params):
         rows = out.all() if out.returns_rows else None
         s.commit()
         return rows
+
+
+def _run_with(minutes_running: float, child_statuses: list[str]) -> tuple[str, list[str]]:
+    """A batch run whose account `_cleanup` deletes: later files count King rows."""
+    run_id, jobs = _batch_run(minutes_running, child_statuses)
+    _USERS.append(str(_sql("SELECT user_id AS u FROM batch_runs WHERE id = :r", r=run_id)[0].u))
+    return run_id, jobs
 
 
 # ── 14: totals reconcile ────────────────────────────────────────────────────────────────
