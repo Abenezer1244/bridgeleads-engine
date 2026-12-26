@@ -331,7 +331,7 @@ def test_only_a_proven_warning_free_scrape_counts_as_complete(
     monkeypatch.setattr(enrich, "_publish_log", lambda *a, **k: None)
     outcome: dict = {}
     asyncio.run(enrich._run_scraper(Portal, "a", "b", None, "j", outcome=outcome))
-    assert outcome == {"complete": expected}
+    assert outcome == {"complete": expected, "covered_to": None}
 
 
 _INST_0, _INST_1 = "202608240000", "202608240001"
