@@ -97,6 +97,8 @@ def test_the_mapping_covers_the_csv_contract():
         "foreclosure_minimum_bid",
         # Derived from auction_date at export time (2026-11-28), like days_to_auction.
         "auction_status",
+        # Derived from the projected king_tax facts (2026-12-26).
+        "tax_balance_as_of", "tax_balance_status", "tax_payment_status", "tax_state", "tax_sale_date",
     }
     assert unclassified == known_non_row, (
         "OVERLAP_LEAD_COLUMNS changed. Classify the new column as row-backed "

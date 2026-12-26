@@ -269,7 +269,7 @@ def test_the_new_column_lands_after_every_existing_one():
     # auction_status (2026-11-28) follows both, in every layout that carries auctions.
     for cols in (LEAD_CSV_COLUMNS, OVERLAP_LEAD_COLUMNS, BATCH_LEAD_COLUMNS,
                  resolve_crm_export_columns(None)):
-        assert cols[-3:] == ["default_amount_type", "foreclosure_minimum_bid", "auction_status"]
+        assert cols[-8:-5] == ["default_amount_type", "foreclosure_minimum_bid", "auction_status"]
         assert cols.count("default_amount_type") == 1
     for cols in (resolve_lead_export_columns("pre_foreclosure"),
                  resolve_lead_export_columns("trustee_sale"),

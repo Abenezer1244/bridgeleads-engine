@@ -684,9 +684,10 @@ class TestBatchLeadParity:
         header = next(csv.reader(io.StringIO(resp.text)))
         # default_amount_type, foreclosure_minimum_bid and auction_status came after the
         # batch extras, so they are last here.
-        assert header[:len(OVERLAP_LEAD_COLUMNS) - 3] == OVERLAP_LEAD_COLUMNS[:-3]
-        assert header[-3:] == OVERLAP_LEAD_COLUMNS[-3:] == [
-            "default_amount_type", "foreclosure_minimum_bid", "auction_status"]
+        assert header[:len(OVERLAP_LEAD_COLUMNS) - 8] == OVERLAP_LEAD_COLUMNS[:-8]
+        assert header[-8:] == OVERLAP_LEAD_COLUMNS[-8:] == [
+            "default_amount_type", "foreclosure_minimum_bid", "auction_status", "tax_balance_as_of", "tax_balance_status",
+            "tax_payment_status", "tax_state", "tax_sale_date"]
         assert set(header) == set(OVERLAP_LEAD_COLUMNS) | (set(LEAD_CSV_COLUMNS) - {"date_recorded"})
         assert len(header) == len(set(header))
 

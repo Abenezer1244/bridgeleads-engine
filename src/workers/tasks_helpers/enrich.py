@@ -2915,6 +2915,7 @@ def settle_charged_unanswered(db, user_id, rows: list) -> tuple[list, int]:
     from sqlalchemy import text as _sa_text
 
     from src.workers.tasks_helpers import claim_scope
+    from src.workers.tasks_helpers.king_filings import NEW_FILING, RULE_KEY
 
     delivered_before = [rec for rec in rows if rec.is_duplicate and rec.dedup_hash]
     fresh = [rec for rec in rows if not rec.is_duplicate and rec.dedup_hash]
@@ -2935,7 +2936,9 @@ def settle_charged_unanswered(db, user_id, rows: list) -> tuple[list, int]:
             ),
             {"uid": str(user_id), "ids": [str(rec.id) for rec in fresh]},
         ).scalars()}
-        delivered_before += [rec for rec in fresh if str(rec.id) in crossed]
+        # A later King filing on a delivered property (king_filings) is the same case.
+        delivered_before += [rec for rec in fresh if str(rec.id) in crossed
+                             or (rec.enrichment_data or {}).get(RULE_KEY) == NEW_FILING]
     if not delivered_before:
         return rows, 0
     charged_unanswered = set(db.execute(

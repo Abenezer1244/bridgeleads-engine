@@ -25,6 +25,8 @@ from typing import Any
 
 from src.api.middleware.security import sanitize_for_csv
 from src.config.constants import record_type_label
+from src.scrapers.king_tax_state import SHOWN as TAX_BALANCE_COLUMNS
+from src.scrapers.king_tax_state import shown_fields as tax_balance_fields
 from src.utils.lead_formatting import (
     NAME_ORDER_COMMA_ONLY,
     NAME_ORDER_NATURAL,
@@ -105,6 +107,10 @@ LEAD_CSV_COLUMNS: list[str] = [
     # / "Passed" from days_to_auction's county-local clock; blank without an auction
     # date. Derived at export time, so a regenerated file can move to "Passed".
     "auction_status",
+    # What a King tax balance is worth today (2026-12-26): its date, whether it is still
+    # current, whether it is confirmed unpaid, what stage the debt is at, and the county's
+    # tax sale date. Blank elsewhere. Judged at export time. Appended at END.
+    *TAX_BALANCE_COLUMNS,
 ]
 
 
@@ -146,7 +152,7 @@ _TYPE_EXTRA_COLUMNS: dict[str, tuple[str, ...]] = {
         "delinquent_amount", "delinquent_bill_year",
         "tax_billed_amount", "tax_paid_amount", "tax_account_status",
         "months_delinquent", "wa_foreclosure_eligible",
-        "foreclosure_minimum_bid",
+        "foreclosure_minimum_bid", *TAX_BALANCE_COLUMNS,
     ),
     "code_violation": (
         "code_violation_type", "code_violation_status",
@@ -270,10 +276,13 @@ _CRM_AUCTION_TAIL: tuple[tuple[str, str], ...] = (("default_amount_type", "Amoun
 _CRM_TAX_TAIL: tuple[tuple[str, str], ...] = (("foreclosure_minimum_bid", "Foreclosure Minimum Bid"),)
 # Later still, so after both tails: no existing column moves in any layout.
 _CRM_AUCTION_STATUS_TAIL: tuple[tuple[str, str], ...] = (("auction_status", "Auction Status"),)
+_CRM_TAX_BALANCE_TAIL: tuple[tuple[str, str], ...] = tuple(zip(TAX_BALANCE_COLUMNS, (
+    "Tax Balance As Of", "Tax Balance Status", "Tax Payment Status", "Tax Stage", "Tax Sale Date",
+), strict=True))
 CRM_V1_LABELS: dict[str, str] = dict(
     (*_CRM_CORE, *_CRM_AUCTION, *_CRM_TAX, *_CRM_CODE_VIOLATION,
      *_CRM_TYPE_BLOCKS["probate"], *_CRM_REFERENCE, *_CRM_AUCTION_TAIL, *_CRM_TAX_TAIL,
-     *_CRM_AUCTION_STATUS_TAIL)
+     *_CRM_AUCTION_STATUS_TAIL, *_CRM_TAX_BALANCE_TAIL)
 )
 
 
@@ -292,7 +301,8 @@ def resolve_crm_export_columns(record_type: str | None) -> list[str]:
     keys: list[str] = []
     tail = (*(_CRM_AUCTION_TAIL if _CRM_AUCTION in blocks else ()),
             *(_CRM_TAX_TAIL if _CRM_TAX in blocks else ()),
-            *(_CRM_AUCTION_STATUS_TAIL if _CRM_AUCTION in blocks else ()))
+            *(_CRM_AUCTION_STATUS_TAIL if _CRM_AUCTION in blocks else ()),
+            *(_CRM_TAX_BALANCE_TAIL if _CRM_TAX in blocks else ()))
     for key, _label in (*_CRM_CORE, *(pair for block in blocks for pair in block),
                         *_CRM_REFERENCE, *tail):
         if key not in keys:
@@ -706,6 +716,10 @@ def build_lead_export_row(
         "tax_paid_amount": _enrich_num(enr, "paid_amount"),
         "tax_account_status": _enrich_str(enr, "account_status"),
         "foreclosure_minimum_bid": _minimum_bid(record, enr),
+        # SQL-fed rows project the tax row's own fields (king_tax_state.stored_sql), so the
+        # date always belongs to the balance beside it. County-local day, like the sale clock.
+        **{k: _plain(v) for k, v in tax_balance_fields(
+            _get(record, "king_tax") or enr, auction_today).items()},
         # Derived signals — blank/Yes rendering keeps the dialer CSV scannable.
         "months_delinquent": "" if sig["months_delinquent"] is None else str(sig["months_delinquent"]),
         "wa_foreclosure_eligible": "Yes" if sig["wa_foreclosure_eligible"] else "",
@@ -886,7 +900,7 @@ _OVERLAP_V1_COLUMNS: list[str] = [
 # default_amount_type (migration 128) came later: appended at the very end of both
 # files, so neither the overlap columns nor the batch extras move.
 OVERLAP_LEAD_COLUMNS: list[str] = _OVERLAP_V1_COLUMNS + [
-    "default_amount_type", "foreclosure_minimum_bid", "auction_status"]
+    "default_amount_type", "foreclosure_minimum_bid", "auction_status", *TAX_BALANCE_COLUMNS]
 BATCH_LEAD_COLUMNS: list[str] = _OVERLAP_V1_COLUMNS + [
     "assessed_value", "instrument_number",
     "code_violation_type", "code_violation_status",
@@ -897,6 +911,7 @@ BATCH_LEAD_COLUMNS: list[str] = _OVERLAP_V1_COLUMNS + [
     "absentee_owner", "out_of_state_owner", "owner_state",
     "trustee", "ts_number", "current_owner", "title_status", "parcel_source",
     "default_amount_type", "foreclosure_minimum_bid", "auction_status",
+    *TAX_BALANCE_COLUMNS,
 ]
 
 

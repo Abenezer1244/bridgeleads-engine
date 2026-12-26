@@ -31,7 +31,7 @@ from src.config.constants import (
 # enrichment_data keys that are internal bookkeeping, never part of a customer response.
 # owner_evidence: Snohomish shadow owner-of-record evidence (src/workers/
 # snohomish_owner_evidence.py), measured before strict qualification is switched on.
-INTERNAL_ENRICHMENT_KEYS = frozenset({"owner_evidence"})
+INTERNAL_ENRICHMENT_KEYS = frozenset({"owner_evidence", "filing_rule"})
 
 
 def _public_enrichment(value: Any) -> Any:
@@ -1682,6 +1682,13 @@ class BatchLeadRow(BaseModel):
     @classmethod
     def _strip_internal_enrichment(cls, v: Any) -> Any:
         return _public_enrichment(v)
+    # King tax only (king_tax_state.shown_fields): what the balance is worth today. A
+    # balance is owed now only when tax_balance_status is "Current".
+    tax_balance_as_of: date | None = None
+    tax_balance_status: str | None = None
+    tax_payment_status: str | None = None
+    tax_state: str | None = None
+    tax_sale_date: date | None = None
     delinquent_amount: float | None = None
     delinquent_bill_year: int | None = None
     auction_date: date | None = None
@@ -2378,6 +2385,13 @@ class ResultRow(BaseModel):
     # elsewhere). Surfaced so the results view can show + filter by them.
     delinquent_amount: float | None = None
     delinquent_bill_year: int | None = None
+    # King tax only (king_tax_state.shown_fields): what the balance is worth today. A
+    # balance is owed now only when tax_balance_status is "Current".
+    tax_balance_as_of: date | None = None
+    tax_balance_status: str | None = None
+    tax_payment_status: str | None = None
+    tax_state: str | None = None
+    tax_sale_date: date | None = None
     # Tier 0 (migration 057): owner-location flags, straight passthrough from the
     # stored columns (tri-state True/False/None=unknown).
     property_state: str | None = None
@@ -2499,6 +2513,9 @@ class ResultRow(BaseModel):
         object.__setattr__(self, "freshness_days", sig["freshness_days"])
         object.__setattr__(self, "contactability_score", sig["contactability_score"])
         object.__setattr__(self, "days_to_auction", sig["days_to_auction"])
+        from src.scrapers.king_tax_state import shown_fields
+        for field, value in shown_fields(self.enrichment_data, auction_reference_date(_now)).items():
+            object.__setattr__(self, field, value)
         if self.located_parcel_id is None and not self.parcel_id:
             from src.utils.located_parcel import located_parcel_id, located_parcel_match
             object.__setattr__(self, "located_parcel_id",

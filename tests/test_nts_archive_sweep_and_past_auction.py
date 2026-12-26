@@ -240,11 +240,13 @@ def test_auction_columns_are_appended_not_inserted():
     """Column order is a compatibility contract for anyone consuming these CSVs."""
     from src.utils.lead_export import OVERLAP_LEAD_COLUMNS
 
-    assert OVERLAP_LEAD_COLUMNS[-6:] == [
+    assert OVERLAP_LEAD_COLUMNS[-11:-5] == [
         "auction_date", "days_to_auction", "default_amount", "default_amount_type",
         "foreclosure_minimum_bid",   # appended after (2026-11-17)
         "auction_status",            # appended after (2026-11-28)
     ]
+    assert OVERLAP_LEAD_COLUMNS[-5:] == [   # appended after (2026-12-26)
+        "tax_balance_as_of", "tax_balance_status", "tax_payment_status", "tax_state", "tax_sale_date"]
 
 
 @pytest.mark.parametrize("record_type", ["pre_foreclosure", "trustee_sale"])

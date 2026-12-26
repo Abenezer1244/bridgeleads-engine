@@ -30,6 +30,7 @@ from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 # not a route, so both call sites can share the one map.
 from src.config.constants import record_type_label as _label
 from src.db.models import BatchRun, Job, ScraperBatch
+from src.scrapers.king_tax_state import stored_sql as _king_tax_sql
 from src.utils.contact_decode import clean_phone_type, decode_array, decode_scalar
 from src.utils.data_exporter import DataExporter
 from src.utils.lead_export import (
@@ -311,6 +312,7 @@ SELECT rk.id, rk.date_recorded, rk.date_recorded_parsed, rk.party_name, rk.heirs
        ts.src_delinquent_bill_year AS delinquent_bill_year,
        -- From the same tax row as the amount, whatever type represents the property.
        ts.tax_enrichment ->> 'foreclosure_minimum_bid' AS foreclosure_minimum_bid,
+       """ + _king_tax_sql("ts.tax_enrichment") + """ AS king_tax,
        rk.phone, rk.phone_type, rk.email, rk.phones, rk.emails,
        rk.absentee_owner, rk.out_of_state_owner, rk.owner_state,
        aus.src_auction_date AS auction_date, aus.src_default_amount AS default_amount,

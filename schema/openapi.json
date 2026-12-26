@@ -1466,6 +1466,52 @@
             "title": "Source Counties",
             "type": "array"
           },
+          "tax_balance_as_of": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Balance As Of"
+          },
+          "tax_balance_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Balance Status"
+          },
+          "tax_payment_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Payment Status"
+          },
+          "tax_sale_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Sale Date"
+          },
           "tax_source_id": {
             "anyOf": [
               {
@@ -1476,6 +1522,17 @@
               }
             ],
             "title": "Tax Source Id"
+          },
+          "tax_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax State"
           },
           "violation_source_id": {
             "anyOf": [
@@ -5410,6 +5467,63 @@
             "default": "not_attempted",
             "title": "Skip Trace Status",
             "type": "string"
+          },
+          "tax_balance_as_of": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Balance As Of"
+          },
+          "tax_balance_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Balance Status"
+          },
+          "tax_payment_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Payment Status"
+          },
+          "tax_sale_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Sale Date"
+          },
+          "tax_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax State"
           },
           "wa_foreclosure_eligible": {
             "default": false,

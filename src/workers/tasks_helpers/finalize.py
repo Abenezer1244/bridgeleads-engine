@@ -268,6 +268,8 @@ def finalize_billing_and_done(
             "Job %s: no run-count breakdown frozen (%s)", job_id, _snapshot_refused,
         )
     if billed_now:
+        from src.workers.tasks_helpers.king_filings import record_charged
+        record_charged(db, job_id, job.user_id)
         # PERIOD-AWARE increment. The counter is rolled forward in the SAME
         # statement that charges it, so the month boundary is applied at the
         # moment of billing rather than whenever the daily beat task next

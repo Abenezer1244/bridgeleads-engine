@@ -74,8 +74,10 @@ from src.api.lead_qualification import (
 from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 from src.config import settings
 from src.config.constants import API_TRIGGER
+from src.scrapers.king_tax_state import SOURCE as KING_TAX_SOURCE
 from src.utils.logger import setup_logger
-from src.workers.tasks_helpers import claim_scope
+from src.workers.tasks_helpers import claim_scope, king_filings
+from src.workers.tasks_helpers.king_filings import NEW_FILING, RULE_KEY
 
 _logger = setup_logger("worker.cv_late_delivery")
 
@@ -181,6 +183,8 @@ def _eligible(record_type: str) -> str:
             # The standing tax recency cap (Codex, phase 2): a capped tax row is hidden from
             # every list, export and dialer, so it is never charged either.
             f"AND {tax_cap_sql('r')} "
+            # A King tax balance the county no longer lists (_recheck_king_tax).
+            f"AND COALESCE(r.enrichment_data->>'payment_status', '') <> 'paid' "
             f"AND ((CAST(:cv_on AS boolean) AND {record_type} = 'code_violation' AND {_HELD_CV}) "
             f"  OR (CAST(:kt_on AS boolean) AND {record_type} = 'tax_delinquent' AND {_HELD_KING_TAX}) "
             f"  OR (CAST(:na_on AS boolean) AND {record_type} <> 'code_violation' "
@@ -189,6 +193,10 @@ def _eligible(record_type: str) -> str:
 # Not withheld by a privacy rule (migration 126): a held row a person asked to be removed
 # from must never be delivered or billed late. In discovery AND under the row lock, so a
 # row flagged between the two is skipped as stale.
+
+# A later King filing on a delivered property (king_filings): its claim stays with the row
+# delivered first, so it is found by its mark. Nothing carries one unless that switch was on.
+_NEW_KING_FILING = _guarded(f"r.enrichment_data->>'{RULE_KEY}' = '{NEW_FILING}'", RULE_KEY)
 
 # Discovery only (ids, on the system session: it spans accounts). Round-robin across
 # accounts, oldest first within each. Every condition is decided again under the locks,
@@ -202,7 +210,9 @@ _CANDIDATES_SQL = f"""
       JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
       JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
       JOIN delivered_records dr ON dr.user_id = r.user_id AND dr.dedup_hash = r.dedup_hash
-                               AND dr.first_result_id = r.id
+                               AND (dr.first_result_id = r.id OR (CAST(:kf_on AS boolean)
+                                    AND {claim_scope.applies_sql('dr', 'sc.record_type')}
+                                    AND {_NEW_KING_FILING}))
       WHERE {_eligible('sc.record_type')}
     ) c
     WHERE rn <= :per_account
@@ -220,6 +230,7 @@ _LOCK_ROW_SQL = f"""
     SELECT r.dedup_hash,
            (r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}') AS held,
            (r.enrichment_data->>'{POLICY_KEY}') AS policy,
+           (r.enrichment_data->>'{RULE_KEY}') AS filing_rule,
            (r.property_address IS NOT NULL AND btrim(r.property_address) <> ''
             AND btrim(r.property_address) <> '{ADDRESS_PLACEHOLDER}') AS has_situs
     FROM results r
@@ -239,12 +250,73 @@ _DELIVER_SQL = f"""
 """  # noqa: S608 -- splices only module constants; every value is bound
 
 
+_KING_TAX_ROWS_SQL = f"""
+    SELECT r.id::text AS id, r.parcel_id, r.enrichment_data->'account_numbers' AS accounts
+    FROM results r JOIN jobs j ON j.id = r.job_id JOIN scraper_configs sc ON sc.id = j.scraper_config_id
+    WHERE r.id = ANY(CAST(:ids AS uuid[])) AND sc.record_type = 'tax_delinquent'
+      AND {_guarded(f"r.enrichment_data->>'source' = '{KING_TAX_SOURCE}'", "source")}
+"""  # noqa: S608 -- splices only module constants; every value is bound
+_KING_TAX_BALANCE_SQL = """
+    UPDATE results SET
+      delinquent_amount = COALESCE(CAST(:amount AS numeric), delinquent_amount),
+      delinquent_bill_year = COALESCE(CAST(:year AS integer), delinquent_bill_year),
+      enrichment_data = ((enrichment_data::jsonb - 'tax_sale_date' - 'not_yet_due_amount')
+                         || CAST(:fresh AS jsonb))::json
+    WHERE id = CAST(:rid AS uuid) AND user_id = CAST(:uid AS uuid)
+"""
+
+
+def _recheck_king_tax(rows) -> tuple[list, dict]:
+    """(rows that may still be delivered, fresh balance per row id).
+
+    A King tax lead can wait days for its owner, and the balance may be paid meanwhile: it
+    is asked again before any charge. A parcel the county no longer lists is marked paid and
+    never charged; when the county cannot be asked, its rows wait for the next tick. The
+    other rows are untouched. No database session is open while the county answers."""
+    from src.db.session import rls_sync_session, system_sync_session
+    from src.scrapers.king_wa_tax_delinquent import recheck_balances
+
+    with system_sync_session() as db:
+        tax = {r.id: r for r in db.execute(sa_text(_KING_TAX_ROWS_SQL), {"ids": [r["id"] for r in rows]})}
+        db.rollback()
+    if not tax:
+        return rows, {}
+    asked = {r.parcel_id: list(r.accounts) for r in tax.values()
+             if r.parcel_id and isinstance(r.accounts, list) and r.accounts}
+    try:
+        balances = recheck_balances(asked) if asked else {}
+    except (SoftTimeLimitExceeded, TimeLimitExceeded):
+        raise
+    except Exception as exc:  # noqa: BLE001 -- unconfirmed is not delivered; asked again next tick
+        _logger.warning("Late delivery: King tax balances not confirmed: %s", type(exc).__name__)
+        return [r for r in rows if r["id"] not in tax], {}
+    keep, fresh = [], {}
+    for row in rows:
+        lead = tax.get(row["id"])
+        if lead is None:
+            keep.append(row)
+        elif lead.parcel_id not in balances:
+            continue                             # no account number to ask about
+        elif balances[lead.parcel_id] is not None:
+            keep.append(row)
+            fresh[row["id"]] = balances[lead.parcel_id]
+        else:
+            with rls_sync_session(row["user_id"]) as db:
+                db.execute(sa_text(_KING_TAX_BALANCE_SQL), {
+                    "rid": row["id"], "uid": row["user_id"], "amount": None, "year": None,
+                    "fresh": json.dumps({"payment_status": "paid", "tax_state": "paid",
+                                         "payment_checked_at": datetime.now(UTC).isoformat()})})
+                db.commit()
+    return keep, fresh
+
+
 def _rule_params() -> dict:
     """The delivery rule's bound values: the three kill switches and today's tax cap year."""
     return {"cv_on": bool(settings.CV_LATE_DELIVERY_ENABLED),
             "kt_on": bool(settings.KING_TAX_LATE_DELIVERY_ENABLED),
             "na_on": bool(settings.NO_ADDRESS_LATE_DELIVERY_ENABLED),
             "sn_on": bool(settings.SNOHOMISH_LATE_DELIVERY_ENABLED),
+            "kf_on": bool(settings.KING_FILING_ID_DEDUP),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date())}
 
 
@@ -264,6 +336,12 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
         return {**stats, **_after_delivery()}
     from src.privacy.authorize import RuleSnapshotError, load_rule_snapshot
 
+    try:
+        king_filings.settle_waiting()
+    except (SoftTimeLimitExceeded, TimeLimitExceeded):
+        raise
+    except Exception as exc:  # noqa: BLE001 -- those rows stay hidden and are asked again next tick
+        _logger.warning("King filings waiting on another run not settled: %s", type(exc).__name__)
     with system_sync_session() as db:
         # The privacy rules before any delivery (Phase 6 P5g): a held row a rule
         # withholds is flagged, never charged. Unreadable rules: the whole tick does
@@ -280,6 +358,7 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
                           {"batch": batch, "per_account": _PER_ACCOUNT_ROWS, **switches}).mappings().all()
         db.rollback()
     stats["candidates"] = len(rows)
+    rows, fresh_tax = _recheck_king_tax(rows)
     by_account: dict[str, list] = {}
     for row in rows:
         by_account.setdefault(row["user_id"], []).append(row)
@@ -288,7 +367,7 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
     for user_id, account_rows in by_account.items():
         with rls_sync_session(user_id) as db:
             for row in account_rows:
-                outcome = _deliver_one(db, row, privacy, switches)
+                outcome = _deliver_one(db, row, privacy, switches, fresh_tax.get(row["id"]))
                 stats[outcome] += 1
                 if outcome in ("no_quota", "blocked"):
                     break                        # the rest of this account cannot be charged either
@@ -673,18 +752,20 @@ def notify_late_deliveries() -> int:
     return announced
 
 
-def _deliver_one(db, row, privacy, switches) -> str:
+def _deliver_one(db, row, privacy, switches, fresh_tax=None) -> str:
     """Deliver and charge one row in its own transaction; the stats key for the outcome.
 
     The row is authorized under `privacy` while locked and BEFORE any charge: a row a
     rule withholds is flagged and never charged (`privacy_withheld`); a rule error rolls
-    the row back like any other failure."""
+    the row back like any other failure. `fresh_tax`: a King tax row's balance as just
+    rechecked (_recheck_king_tax), stored with the delivery."""
     from src.privacy.enforce import enforce_rows
     from src.workers.tasks import grant_records
 
     params = {"rid": row["id"], "uid": row["user_id"], "jid": row["job_id"]}
     try:
         db.execute(sa_text(f"SET LOCAL statement_timeout = '{_STATEMENT_TIMEOUT_MS}'"))
+        king_filings.lock_for_late_delivery(db, row["user_id"])
         run = db.execute(sa_text(_LOCK_JOB_SQL), params).first()
         if run is None:
             db.rollback()
@@ -697,8 +778,12 @@ def _deliver_one(db, row, privacy, switches) -> str:
         holder = db.execute(sa_text(_lock_claim_sql()),
                             {"uid": row["user_id"], "hash": locked.dedup_hash,
                              "rtype": run.record_type}).scalar()
-        if holder != row["id"]:
+        new_filing = locked.filing_rule == NEW_FILING and settings.KING_FILING_ID_DEDUP
+        if holder != row["id"] and not (new_filing and holder):
             db.rollback()                        # a later run took the claim and delivered it
+            return "stale"
+        if king_filings.hide_if_charged(db, row["job_id"], row["user_id"], row["id"]):
+            db.commit()
             return "stale"
         if enforce_rows(db, privacy, [row["id"]]).flagged:
             db.commit()                          # flagged: never charged, never delivered
@@ -739,6 +824,12 @@ def _deliver_one(db, row, privacy, switches) -> str:
         if written != 1:
             db.rollback()
             return "stale"
+        if fresh_tax is not None:
+            db.execute(sa_text(_KING_TAX_BALANCE_SQL), {
+                "rid": row["id"], "uid": row["user_id"], "amount": fresh_tax["delinquent_amount"],
+                "year": fresh_tax["bill_year"],
+                "fresh": json.dumps({**fresh_tax, "payment_checked_at": at.isoformat()})})
+        king_filings.record_charged(db, row["job_id"], row["user_id"], result_id=row["id"])
         db.commit()
         return "delivered"
     except (SoftTimeLimitExceeded, TimeLimitExceeded):

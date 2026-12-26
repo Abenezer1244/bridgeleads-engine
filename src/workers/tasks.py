@@ -1959,6 +1959,10 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                                       commit=False)):
             return
         _publish_log(r, job_id, "info", "Checking for duplicate leads...", db=db)
+        from src.workers.tasks_helpers import king_filings
+        _king_filings = king_filings.applies_to(config.county, config.state, config.record_type)
+        if king_filings.is_filing_run(config.county, config.state, config.record_type):
+            king_filings.reset_marks(db, job_id, job.user_id)
         _logger.info("Job %s: dedup step 1 — SELECT fresh rows", job_id)
 
         # Step 1: pull the freshly-inserted results back so we have their
@@ -2488,6 +2492,11 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "Job %s: claim transfer failed: %s", job_id, type(exc).__name__
             )
             record_degraded(db, r, job_id, "claim_transfer", exc)
+
+        if _king_filings:
+            # Not caught: a charge decided without it could be a second one for the same
+            # filing. The attempt fails unbilled and is retried.
+            king_filings.settle_filings(db, job_id, job.user_id, config.record_type)
 
         # ── Phase 6 P5f: privacy gate over everything this job wrote (design section 6) ──
         # Every in-job writer that can add a subject or contact to a saved row has run by

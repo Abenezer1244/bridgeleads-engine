@@ -438,6 +438,16 @@ class Settings(BaseSettings):
     # event; the rest are held. OFF until the readers (2c) and late release (2d) exist.
     # Turning it off later keeps rows already stamped under the policy.
     SNOHOMISH_STRICT_QUALIFICATION: bool = False
+    # King filing rules (src/workers/tasks_helpers/king_filings.py), both billing changes that
+    # wait for the owner. ONE_CLAIM: a recorder filing charged as probate is never charged
+    # again as a death certificate, nor the other way round. FILING_ID: a later filing on a
+    # property already delivered is a new lead, told apart by its filing number.
+    KING_DEATH_FILING_ONE_CLAIM: bool = False
+    KING_FILING_ID_DEDUP: bool = False
+    # Reads King's Certificate of Delinquency (kingcounty.gov) to label a tax lead as in
+    # foreclosure. OFF until the county permits it: its website terms bar commercial use
+    # without written permission.
+    KING_TAX_FORECLOSURE_LIST_ENABLED: bool = False
     # Comma-separated STATE:county:record_type whose daily scrape may be reused by another
     # run asking the same question (src/workers/shared_scrape.py). Empty = off.
     SHARED_SCRAPE_TYPES: str = ""
