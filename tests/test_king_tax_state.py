@@ -156,7 +156,7 @@ def test_the_columns_are_last_in_every_layout_that_has_tax():
     for cols in (LEAD_CSV_COLUMNS, OVERLAP_LEAD_COLUMNS, BATCH_LEAD_COLUMNS,
                  resolve_lead_export_columns("tax_delinquent"), resolve_crm_export_columns("tax_delinquent"),
                  resolve_crm_export_columns(None)):
-        assert cols[-5:] == tail
+        assert cols[-6:-1] == tail
     assert not set(tail) & set(resolve_lead_export_columns("probate"))
     assert CRM_V1_LABELS["tax_balance_as_of"] == "Tax Balance As Of"
 

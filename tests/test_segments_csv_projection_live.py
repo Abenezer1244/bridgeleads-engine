@@ -210,6 +210,7 @@ async def test_no_promised_column_is_silently_blank(
         "foreclosure_minimum_bid",
         # A King tax balance's facts; this lead is not one.
         "tax_balance_as_of", "tax_balance_status", "tax_payment_status", "tax_state", "tax_sale_date",
+        "owner_name_basis",   # King names only (2026-12-26)
     }
     blank = {c for c in OVERLAP_LEAD_COLUMNS if not (row.get(c) or "").strip()}
     unexpected = blank - allowed_blank

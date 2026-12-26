@@ -107,6 +107,9 @@ class Lead(BaseModel):
                     "In tax foreclosure; Tax auction scheduled; Past tax sale date; or Paid.")
     tax_sale_date: date | None = Field(
         description="King tax only: the county's sale date, when the parcel is in its foreclosure filing.")
+    owner_name_basis: str | None = Field(
+        description="King only: whether party_name is the taxpayer on the county tax account or a name "
+                    "in the recorded filing. Never a confirmed legal owner.")
     auction_date: date | None
     default_amount: float | None
     contacts: Contacts | None = Field(
@@ -168,7 +171,7 @@ def _lead(row, with_contacts: bool) -> Lead:
         delinquent_amount=row.delinquent_amount, delinquent_bill_year=row.delinquent_bill_year,
         tax_balance_as_of=shown.tax_balance_as_of, tax_balance_status=shown.tax_balance_status,
         tax_payment_status=shown.tax_payment_status, tax_state=shown.tax_state,
-        tax_sale_date=shown.tax_sale_date,
+        tax_sale_date=shown.tax_sale_date, owner_name_basis=shown.owner_name_basis,
         auction_date=row.auction_date, default_amount=row.default_amount,
         contacts=_contacts(row) if with_contacts else None,
     )

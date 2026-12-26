@@ -99,6 +99,7 @@ def test_the_mapping_covers_the_csv_contract():
         "auction_status",
         # Derived from the projected king_tax facts (2026-12-26).
         "tax_balance_as_of", "tax_balance_status", "tax_payment_status", "tax_state", "tax_sale_date",
+        "owner_name_basis",   # King names only (2026-12-26)
     }
     assert unclassified == known_non_row, (
         "OVERLAP_LEAD_COLUMNS changed. Classify the new column as row-backed "

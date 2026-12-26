@@ -1366,6 +1366,17 @@
             "title": "Overlap Count",
             "type": "integer"
           },
+          "owner_name_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Name Basis"
+          },
           "owner_name_pending": {
             "default": false,
             "title": "Owner Name Pending",
@@ -5300,6 +5311,17 @@
               }
             ],
             "title": "Out Of State Owner"
+          },
+          "owner_name_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Name Basis"
           },
           "owner_name_pending": {
             "default": false,

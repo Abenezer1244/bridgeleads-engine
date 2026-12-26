@@ -88,14 +88,15 @@ class TestHeaderOrder:
             "WA Foreclosure Eligible", "Tax Billed Amount", "Tax Paid Amount",
             "Tax Account Status",
         ] + REFERENCE_HEADER + ["Foreclosure Minimum Bid",
-            "Tax Balance As Of", "Tax Balance Status", "Tax Payment Status", "Tax Stage", "Tax Sale Date"]   # added later: after reference
+            "Tax Balance As Of", "Tax Balance Status", "Tax Payment Status", "Tax Stage", "Tax Sale Date",
+            "Owner Name Source"]   # added later: after reference
 
     def test_code_violation_header_exact(self):
         header, _, _ = _export([], "code_violation")
         assert header == CORE_HEADER + [
             "Case ID", "Violation Type", "Violation Status", "Violation Description",
             "Last Inspection", "Parcel Source",
-        ] + REFERENCE_HEADER
+        ] + REFERENCE_HEADER + ["Owner Name Source"]
 
     def test_probate_and_death_certificate_headers(self):
         assert _export([], "probate")[0] == CORE_HEADER + [
