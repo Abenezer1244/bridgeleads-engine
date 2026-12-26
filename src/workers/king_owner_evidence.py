@@ -14,8 +14,8 @@ county anything. ``enrichment_data.owner_evidence`` (never returned by the API) 
     observed_at  when the county gave the answer, null while pending
 No owner name is stored or logged here.
 
-A foreclosure names its borrower, so an owner who is somebody else is ``different`` (the
-property was sold, or the parcel is wrong). A probate or death filing names the person who
+A foreclosure names its borrower and a tax lead its taxpayer, so an owner who is somebody
+else is ``different`` (the property was sold, or the parcel is wrong). A probate or death filing names the person who
 died: heirs and trusts holding the title are expected, so any owner on record verifies it.
 """
 from __future__ import annotations
@@ -120,7 +120,7 @@ def _evidence(row) -> dict:
         match = "pending"
     elif row.outcome != "found" or not (row.owner_name or "").strip():
         match = "absent"
-    elif (ed.get(POLICY_RECORD_TYPE_KEY) in KING_FORECLOSURE_TYPES
+    elif (ed.get(POLICY_RECORD_TYPE_KEY) in (*KING_FORECLOSURE_TYPES, "tax_delinquent")
           and not _same_owner(row.owner_name, row.party_name, owner_matches_party)):
         match = "different"
     else:
@@ -148,6 +148,17 @@ def _write(db, rows) -> dict[str, int]:
     if payload:
         db.execute(_WRITE_SQL, {"rows": json.dumps(payload)})
     return counts
+
+
+def judge_again(result_ids: list[str]) -> None:
+    """Judge these rows against the answers stored now, right before they are charged."""
+    from src.db.session import system_sync_session
+
+    with system_sync_session() as db:
+        _write(db, db.execute(text(
+            f"SELECT {_COLUMNS} FROM results r {_ANSWER} WHERE r.id = ANY(CAST(:ids AS uuid[]))"),  # noqa: S608
+            {"ids": result_ids}).all())
+        db.commit()
 
 
 def refresh_held(held_sql: str) -> int:

@@ -27,7 +27,9 @@ def owner_name_basis(party_name: Any, enrichment: Any) -> str | None:
         return None
     if enrichment.get("source") == KING_TAX_SOURCE or enrichment.get("owner_source") == KING_OWNER_SOURCE:
         return TAXPAYER
-    return FILING if enrichment.get("source") in _FILING_SOURCES else None
+    # A King trustee-sale notice: its source is the newspaper, which prints other counties too.
+    notice = enrichment.get("county") == "king" and isinstance(enrichment.get("nts_source"), dict)
+    return FILING if notice or enrichment.get("source") in _FILING_SOURCES else None
 
 
 def basis_sql(party: str, doc: str) -> str:
@@ -35,4 +37,5 @@ def basis_sql(party: str, doc: str) -> str:
     filings = ", ".join(f"'{s}'" for s in _FILING_SOURCES)
     return (f"CASE WHEN {party} IS NULL OR btrim({party}) = '' THEN NULL "
             f"WHEN {doc}->>'source' = '{KING_TAX_SOURCE}' OR {doc}->>'owner_source' = '{KING_OWNER_SOURCE}' "
-            f"THEN '{TAXPAYER}' WHEN {doc}->>'source' IN ({filings}) THEN '{FILING}' END")
+            f"THEN '{TAXPAYER}' WHEN {doc}->>'source' IN ({filings}) OR ({doc}->>'county' = 'king' "
+            f"AND json_typeof({doc}->'nts_source') = 'object') THEN '{FILING}' END")

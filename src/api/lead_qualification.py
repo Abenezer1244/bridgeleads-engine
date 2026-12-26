@@ -387,6 +387,8 @@ def hold_record(row: Any) -> dict:
 
 # mailing_recovery outcomes after which no sweep asks again.
 _MAILING_SETTLED = frozenset({"none", "parcel_not_found", "parcel_mismatch", "gave_up"})
+# property_recovery's (tasks_helpers/enrich.PROPERTY_SETTLED_OUTCOMES, and giving up).
+_PROPERTY_SETTLED = frozenset({"no_site_address", "parcel_mismatch", "parcel_not_found", "gave_up"})
 
 
 def _owner_name_pending(row: Any, ed: dict) -> bool:
@@ -395,6 +397,10 @@ def _owner_name_pending(row: Any, ed: dict) -> bool:
     from src.utils.owner_pending import owner_name_pending
 
     return owner_name_pending(_field(row, "party_name"), _field(row, "parcel_id"), ed)
+
+
+def expected_king_source(ed: dict) -> bool:
+    return OWNER_SOURCE_BY_SOURCE.get(_str(ed.get("source")) or "") == KING_OWNER_SOURCE
 
 
 def qualification_state(row: Any) -> str | None:
@@ -420,7 +426,9 @@ def qualification_state(row: Any) -> str | None:
         waiting = {OWNER_PENDING, MISSING_OWNER, MISSING_PROPERTY_ADDRESS, MAILING_UNRESOLVED}
         settled = (MISSING_OWNER in reasons and not _owner_name_pending(row, ed)) or (
             MAILING_UNRESOLVED in reasons and _str(ed.get("mailing_recovery_outcome")) in _MAILING_SETTLED
-        ) or (OWNER_PENDING in reasons and _str(ed.get("owner_recovery_outcome")) == "gave_up")
+        ) or (OWNER_PENDING in reasons and _str(ed.get("owner_recovery_outcome")) == "gave_up"
+        ) or (MISSING_PROPERTY_ADDRESS in reasons
+              and _str(ed.get("property_lookup_outcome")) in _PROPERTY_SETTLED)
         return ENRICHMENT_PENDING if set(reasons) <= waiting and not settled else NOT_QUALIFIED_STATE
     if policy == POLICY_SNOHOMISH:
         # Evidence still to come (or a mailing the recovery sweep can find): retryable.
@@ -428,7 +436,10 @@ def qualification_state(row: Any) -> str | None:
                 else NOT_QUALIFIED_STATE)
     retryable = {MISSING_OWNER, MAILING_UNRESOLVED}
     owner_settled = _str(ed.get("cv_owner_recovery_outcome")) in ("not_on_record", "gave_up")
-    if set(reasons) <= retryable and not owner_settled:
+    # Only the King lookup deadline settles a code violation's mailing this way.
+    mailing_ended = (MAILING_UNRESOLVED in reasons and expected_king_source(ed)
+                     and _str(ed.get("mailing_recovery_outcome")) == "gave_up")
+    if set(reasons) <= retryable and not owner_settled and not mailing_ended:
         return ENRICHMENT_PENDING
     return NOT_QUALIFIED_STATE
 

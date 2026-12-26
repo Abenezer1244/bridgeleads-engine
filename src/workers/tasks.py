@@ -3051,7 +3051,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             db, r, job=job, user=user, config=config, job_id=job_id,
             attempt_token=attempt_token, object_key=object_key,
             boot_user_id=_boot_user_id,
-            expected_rows=len(_saved_keys) if is_king_run(config.county, config.state) else None,
+            expected_keys=_saved_keys if is_king_run(config.county, config.state) else None,
         )
         if _outcome.kind is FinalizeKind.NOT_RECONCILED:
             try:

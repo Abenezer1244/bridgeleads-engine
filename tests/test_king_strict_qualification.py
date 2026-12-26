@@ -62,6 +62,8 @@ CASES = [
     (_row(party_name=None, ed={"owner_recovery_outcome": "gave_up"}), ["missing_owner"], "not_qualified"),
     (_row(property_address=None), ["missing_property_address"], "enrichment_pending"),
     (_row(property_address="UNKNOWN"), ["missing_property_address"], "enrichment_pending"),
+    (_row(property_address=None, ed={"property_lookup_outcome": "no_site_address"}), ["missing_property_address"],
+     "not_qualified"),
     (_row(mailing_address=""), ["mailing_unresolved"], "enrichment_pending"),
     (_row(mailing_address="", ed={"mailing_recovery_outcome": "none"}), ["mailing_unresolved"], "not_qualified"),
 ]
@@ -286,3 +288,89 @@ def test_a_run_stamped_before_the_switch_went_off_stays_under_it(county):
         user = s.execute(text("SELECT user_id::text FROM jobs WHERE id = :j"), {"j": job}).scalar()
         assert evidence.prepare_run(s, job, user, county="king", record_type="probate", enabled=False)
         s.rollback()
+
+
+# ── what Codex found (2026-12-26) ───────────────────────────────────────────────────────
+
+
+def _waiting_on(county, monkeypatch, record_type="pre_foreclosure"):
+    """A lead held only for its mailing address, whose owner the county already confirmed."""
+    monkeypatch.setattr(settings, "KING_STRICT_LATE_DELIVERY_ENABLED", True)
+    pin = _pin()
+    county.answer(pin, "DOE JANE")
+    job = county.run(record_type, [_filing(pin, "DOE JANE", mailing=None)])
+    assert tuple(_job(job)) == ("done", 0)
+    with SyncSessionLocal() as s:
+        s.execute(text("UPDATE results SET mailing_address = 'PO BOX 9, SEATTLE, WA 98101' WHERE job_id = :j"),
+                  {"j": job})
+        s.commit()
+    return pin, job
+
+
+def test_a_held_lead_whose_answer_expired_is_not_charged(county, monkeypatch):
+    pin, _ = _waiting_on(county, monkeypatch)
+    with SyncSessionLocal() as s:
+        s.execute(text("UPDATE king_parcel_owners SET observed_at = now() - interval '31 days' WHERE parcel_id = :p"),
+                  {"p": pin})
+        s.commit()
+    assert late.deliver_completed_held_rows()["delivered"] == 0
+    county.answer(pin, "DOE JANE")
+    assert late.deliver_completed_held_rows()["delivered"] == 1, "confirmed again, it is delivered"
+
+
+def test_a_newer_answer_naming_somebody_else_is_never_missed(county, monkeypatch):
+    pin, _ = _waiting_on(county, monkeypatch)
+    monkeypatch.setattr(evidence, "refresh_held", lambda _sql: 0)  # its turn in the batch has not come
+    county.answer(pin, "BUYER BRENDA")
+    assert late.deliver_completed_held_rows()["delivered"] == 0
+
+
+def test_when_the_answers_cannot_be_read_nothing_strict_is_charged(county, monkeypatch):
+    _waiting_on(county, monkeypatch)
+
+    def broken(_ids):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(evidence, "judge_again", broken)
+    assert late.deliver_completed_held_rows()["delivered"] == 0
+
+
+@pytest.mark.parametrize("strict_on, no_address_on, delivered", [(False, True, 0), (True, False, 1)])
+def test_a_no_address_mark_answers_to_the_strict_switch(county, monkeypatch, strict_on, no_address_on, delivered):
+    monkeypatch.setattr(settings, "KING_STRICT_LATE_DELIVERY_ENABLED", strict_on)
+    monkeypatch.setattr(settings, "NO_ADDRESS_LATE_DELIVERY_ENABLED", no_address_on)
+    pin = _pin()
+    county.answer(pin, "DOE JANE")
+    record = _filing(pin, "DOE JANE", mailing=None)
+    situs, record.property_address = record.property_address, None
+    job = county.run("probate", [record])
+    assert _rows(job)[pin]["delivery_excluded_reason"] == "no_address"
+    with SyncSessionLocal() as s:
+        s.execute(text("UPDATE results SET property_address = :a, mailing_address = 'PO BOX 9, SEATTLE, WA' "
+                       "WHERE job_id = :j"), {"a": situs, "j": job})
+        s.commit()
+    assert late.deliver_completed_held_rows()["delivered"] == delivered
+
+
+def test_a_tax_lead_naming_a_former_taxpayer_is_held(county):
+    pin = _pin()
+    county.answer(pin, "BUYER BRENDA")
+    record = _filing(pin, "DOE JANE", source="king_county_delinquent_taxes", delinquent_amount=4210.55,
+                     bill_year=date.today().year)
+    job = county.run("tax_delinquent", [record])
+    assert tuple(_job(job)) == ("done", 0)
+    assert _rows(job)[pin]["qualification_hold"]["reasons"] == ["owner_conflict"]
+
+
+def test_a_lead_held_for_its_property_address_is_still_looked_up(county):
+    from src.workers import property_recovery
+
+    pin = _pin()
+    county.answer(pin, "DOE JANE")
+    record = _filing(pin, "DOE JANE", property_lookup_deferred=True)
+    record.property_address = None
+    job = county.run("probate", [record])
+    with SyncSessionLocal() as s:
+        pins = [r.pin for r in s.execute(text(property_recovery._CANDIDATE_PARCELS_SQL),
+                                         {"max_attempts": 5, "batch": 10_000})]
+    assert _rows(job)[pin]["delivery_excluded_reason"] == "not_qualified" and pin in pins

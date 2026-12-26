@@ -729,7 +729,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     # the batch says which city is not (207).
     incomplete = [
         {"job_id": row.job_id, "county": row.county, "record_type": row.record_type,
-         "reason": f"{row.missing_sources} not collected"}
+         "code": "sources_missing", "reason": f"{row.missing_sources} not collected"}
         for row in child_rows if row.status == "done" and row.missing_sources
     ]
 

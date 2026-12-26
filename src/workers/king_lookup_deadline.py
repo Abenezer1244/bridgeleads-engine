@@ -1,4 +1,4 @@
-"""Ends King owner and mailing lookups that were never answered.
+"""Ends King owner, property and mailing lookups that were never answered.
 
 The recovery sweeps give a lookup up after five ANSWERS, and charge nothing for a parcel
 they never reached: a source outage, a full queue or a parcel no sweep can ask about left a
@@ -33,6 +33,10 @@ _KINDS: dict[str, tuple[str, str]] = {
     "mailing": (
         f"r.mailing_address IS NULL AND {_E}->>'mailing_lookup_deferred' = 'true'",
         '{"mailing_lookup_deferred": false, "mailing_recovery_outcome": "gave_up"}'),
+    "property": (
+        f"coalesce(btrim(r.property_address), '') IN ('', '(enrichment unavailable)') "
+        f"AND {_E}->>'property_lookup_deferred' = 'true'",
+        '{"property_lookup_deferred": false, "property_lookup_outcome": "gave_up"}'),
     "tax_owner": (
         f"sc.record_type = 'tax_delinquent' AND {_NO_NAME} "
         f"AND coalesce({_E}->>'owner_lookup_outcome', '') <> 'not_on_record' "

@@ -132,11 +132,11 @@ _STATEMENT_TIMEOUT_MS = 10000
 #     weak claim released by dedup) are never delivered late: there is no property to bill once.
 _HELD_CV = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
             f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
-# Never a snohomish_v1 row: its policy's own late release decides those (phase 2d), and
-# a stale legacy mark on one must not deliver it under the no-address rule (Codex 2b-ii).
+# Never a snohomish_v1 or king_strict_v1 row: its policy's own late release decides those
+# (phase 2d), and a no-address mark on one must not deliver it under this rule (Codex 2b-ii).
 _HELD_NO_ADDRESS = (f"r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}' "
                     f"AND COALESCE(r.enrichment_data->>'{POLICY_KEY}', '') "
-                    f"<> '{POLICY_SNOHOMISH}'")
+                    f"NOT IN ('{POLICY_SNOHOMISH}', '{POLICY_KING_STRICT}')")
 # A Snohomish row snohomish_v1 held (any of its record types): qualified_sql decides it.
 _HELD_SNOHOMISH = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
                    f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
@@ -144,10 +144,11 @@ _HELD_SNOHOMISH = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
 #     sweep names it (KING_TAX_LATE_DELIVERY_ENABLED).
 _HELD_KING_TAX = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_TAX_OWNER}' "
                   f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
-#   * a King row king_strict_v1 held (any of its record types), once its owner is verified
-#     and both addresses are known (KING_STRICT_LATE_DELIVERY_ENABLED).
+#   * a King row king_strict_v1 held (any of its record types, whichever mark it carries),
+#     once its owner is verified and both addresses are known (KING_STRICT_LATE_DELIVERY_ENABLED).
 _HELD_KING_STRICT = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_STRICT}' "
-                     f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
+                     f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' "
+                     f"IN ('{NOT_QUALIFIED}', '{NO_ADDRESS}')")
 _NOT_LATE = f"(r.enrichment_data -> '{LATE_KEY}') IS NULL"
 _HELD = (f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH} OR {_HELD_KING_TAX} "
          f"OR {_HELD_KING_STRICT}) "
@@ -180,9 +181,7 @@ def _guarded(predicate: str, needs: str, column: str = "r.enrichment_data") -> s
 
 # Every king_strict_v1 row still held, whichever hold it carries.
 _KING_STRICT_WAITING = _guarded(
-    f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_STRICT}' AND r.is_duplicate = false "
-    f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' IN ('{NOT_QUALIFIED}', '{NO_ADDRESS}') "
-    f"AND {_NOT_LATE}", _HOLD_MARK)
+    f"{_HELD_KING_STRICT} AND r.is_duplicate = false AND {_NOT_LATE}", _HOLD_MARK)
 
 
 def _eligible(record_type: str) -> str:
@@ -217,8 +216,9 @@ _NEW_KING_FILING = _guarded(f"r.enrichment_data->>'{RULE_KEY}' = '{NEW_FILING}'"
 # accounts, oldest first within each. Every condition is decided again under the locks,
 # in the account's own RLS session, so a row that changes after this read is skipped.
 _CANDIDATES_SQL = f"""
-    SELECT id, user_id, job_id FROM (
+    SELECT id, user_id, job_id, policy FROM (
       SELECT r.id::text AS id, r.user_id::text AS user_id, r.job_id::text AS job_id,
+             r.enrichment_data->>'{POLICY_KEY}' AS policy,
              r.created_at,
              row_number() OVER (PARTITION BY r.user_id ORDER BY r.created_at, r.id) AS rn
       FROM results r
@@ -361,7 +361,7 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
         raise
     except Exception as exc:  # noqa: BLE001 -- those rows stay hidden and are asked again next tick
         _logger.warning("King filings waiting on another run not settled: %s", type(exc).__name__)
-    if switches["ks_on"] or switches["na_on"]:
+    if switches["ks_on"]:
         try:
             king_owner_evidence.refresh_held(_KING_STRICT_WAITING)
         except (SoftTimeLimitExceeded, TimeLimitExceeded):
@@ -384,6 +384,17 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
                           {"batch": batch, "per_account": _PER_ACCOUNT_ROWS, **switches}).mappings().all()
         db.rollback()
     stats["candidates"] = len(rows)
+    strict = [r["id"] for r in rows if r["policy"] == POLICY_KING_STRICT]
+    if strict:
+        # The county's answer as it stands now, for exactly these rows: an answer that has
+        # since expired or names somebody else is written back, and the lock refuses the row.
+        try:
+            king_owner_evidence.judge_again(strict)
+        except (SoftTimeLimitExceeded, TimeLimitExceeded):
+            raise
+        except Exception as exc:  # noqa: BLE001 -- unconfirmed is not delivered; asked again next tick
+            _logger.warning("King owner evidence not confirmed: %s", type(exc).__name__)
+            rows = [r for r in rows if r["policy"] != POLICY_KING_STRICT]
     rows, fresh_tax = _recheck_king_tax(rows)
     by_account: dict[str, list] = {}
     for row in rows:
@@ -826,7 +837,7 @@ def _deliver_one(db, row, privacy, switches, fresh_tax=None) -> str:
                            # hold, or the qualification policy that held it (code
                            # violations, snohomish_v1 or king_tax_owner_v1), read from
                            # the locked row.
-                           "policy": (NO_ADDRESS if locked.held == NO_ADDRESS
+                           "policy": (NO_ADDRESS if locked.held == NO_ADDRESS and locked.policy != POLICY_KING_STRICT
                                       else locked.policy
                                       if locked.policy in (POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER,
                                                        POLICY_KING_STRICT)

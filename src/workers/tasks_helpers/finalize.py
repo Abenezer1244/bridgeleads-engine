@@ -152,12 +152,12 @@ def _release_claims_of_cancelled_job(db, job_id: str, user_id) -> None:
 
 def finalize_billing_and_done(
     db, r, *, job, user, config, job_id: str, attempt_token, object_key,
-    boot_user_id, expected_rows: int | None = None,
+    boot_user_id, expected_keys: set[str] | None = None,
 ) -> FinalizeOutcome:
     """Bill the run and mark it done in ONE transaction, or say why not.
 
     ``boot_user_id`` is the plain user id cached before any rollback (see
-    _alert_dedup_release_failed). ``expected_rows``: the distinct records this attempt saved,
+    _alert_dedup_release_failed). ``expected_keys``: the fingerprints this attempt saved,
     checked against the stored rows before anything is billed (King runs; None: not
     checked). Returns DONE with the count the customer was
     charged for; any other kind means run_scrape_job must stop."""
@@ -226,14 +226,17 @@ def finalize_billing_and_done(
     # is_duplicate = false AND actionable.
     _partition = read_partition(db, job_id, job.user_id)
     billable_count = _partition.new
-    if expected_rows is not None:
+    if expected_keys is not None:
         _row = db.execute(sa_text(
-            "SELECT records_found, retry_count, billing_applied_at IS NOT NULL AS billed FROM jobs "
+            "SELECT records_found, retry_count, billing_applied_at IS NOT NULL AS billed, "
+            "(SELECT count(*) FROM results r WHERE r.job_id = jobs.id AND r.user_id = jobs.user_id "
+            " AND r.source_fingerprint = ANY(:keys)) AS present FROM jobs "
             "WHERE id = :jid AND user_id = CAST(:uid AS uuid)"),
-            {"jid": job_id, "uid": str(job.user_id)}).one()
+            {"jid": job_id, "uid": str(job.user_id), "keys": sorted(expected_keys)}).one()
         # A run an earlier attempt already billed is only being closed: it stays payable.
         _gap = None if _row.billed else not_reconciled(
-            _partition, expected_rows=expected_rows, records_found=_row.records_found,
+            _partition, expected_rows=len(expected_keys), present=_row.present,
+            records_found=_row.records_found,
             retried=bool(_row.retry_count))
         if _gap is not None:
             db.rollback()

@@ -49,8 +49,14 @@ def _partition(**over) -> RowPartition:
     ({"new": 2, "unclassified": 1}, 3, 3, False, False),
 ])
 def test_what_counts_as_reconciled(over, expected, found, retried, ok):
-    why = not_reconciled(_partition(**over), expected_rows=expected, records_found=found, retried=retried)
+    part = _partition(**over)
+    why = not_reconciled(part, expected_rows=expected, present=min(expected, part.persisted),
+                         records_found=found, retried=retried)
     assert (why is None) is ok, why
+
+
+def test_a_row_of_an_earlier_attempt_never_stands_in_for_a_lost_one():
+    assert not_reconciled(_partition(), expected_rows=3, present=2, records_found=3, retried=True)
 
 
 def _lose_a_row(monkeypatch):
@@ -101,7 +107,8 @@ def test_a_failed_city_makes_the_batch_partial_and_names_it():
     _sweep()
     status, jobs, failed = _state(run_id, [whole, short])
     assert (status, jobs) == ("partial", ["done", "done"])
-    assert [(f["job_id"], f["reason"]) for f in failed] == [(short, "Bellevue, Burien not collected")]
+    assert [(f["job_id"], f["code"], f["reason"]) for f in failed] == [
+        (short, "sources_missing", "Bellevue, Burien not collected")]
 
 
 def test_a_retry_that_collects_every_city_clears_the_gap():
@@ -138,6 +145,7 @@ def test_the_city_a_run_could_not_collect_is_kept_with_the_job(county):  # noqa:
 # ── 15: every lookup ends ───────────────────────────────────────────────────────────────
 
 WAITING = {
+    "property": ("probate", {"property_lookup_deferred": True}, "property_lookup_outcome"),
     "mailing": ("probate", {"mailing_lookup_deferred": True}, "mailing_recovery_outcome"),
     "tax_owner": ("tax_delinquent", {"owner_lookup_deferred": True}, "owner_recovery_outcome"),
     "case_owner": ("code_violation", {"source": "bellevue_code_enforcement"}, "cv_owner_recovery_outcome"),
@@ -152,10 +160,11 @@ def _waiting(kind: str, *, county_name="king") -> str:
     _sql("UPDATE scraper_configs SET county = :c, state = 'WA', record_type = :rt WHERE id = "
          "(SELECT scraper_config_id FROM jobs WHERE id = :j)", c=county_name, rt=record_type, j=job)
     rid = str(uuid.uuid4())
-    named = "DOE JANE" if kind in ("mailing", "owner_check") else None
+    named = "DOE JANE" if kind in ("mailing", "owner_check", "property") else None
     _sql("INSERT INTO results (id, job_id, user_id, parcel_id, property_address, mailing_address, party_name, "
-         "is_duplicate, enrichment_data) SELECT :r, id, user_id, :p, '1 WAIT ST, SEATTLE, WA', :m, :n, false, "
+         "is_duplicate, enrichment_data) SELECT :r, id, user_id, :p, :a, :m, :n, false, "
          "CAST(:e AS json) FROM jobs WHERE id = :j", r=rid, j=job, p=_pin(),
+         a=None if kind == "property" else "1 WAIT ST, SEATTLE, WA",
          m=None if kind == "mailing" else "PO BOX 1", n=named, e=json.dumps(ed))
     return rid
 
