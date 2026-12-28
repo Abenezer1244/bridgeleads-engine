@@ -542,9 +542,14 @@ def _alert_done_without_count(now: datetime) -> list[str]:
 # Probes per canary tick. A unit is one (connector, record type): probing only a
 # connector's first record type left every other type uncertified (P0-08, Codex).
 CANARY_UNITS_PER_TICK = 5
-# Slots per tick kept for the random rotation, whatever the priority backlog (Codex P1:
+# Slots per tick kept for the routine rotation, whatever the priority backlog (Codex P1:
 # a connector whose probe never records a verdict must not crowd out every other probe).
 CANARY_ROUTINE_SLOTS = 2
+# The routine slots are drawn at random from this many longest-unchecked pairs. Not strictly
+# the oldest: a probe whose worker is killed records nothing, stays oldest, and would be
+# picked every tick. (One that runs out of time is recorded, see _record_out_of_time.)
+# shortcut: this many such pairs at once would still hold up the rest; stamp attempts then.
+CANARY_OLDEST_POOL = 8
 # Its "history" windows are forward auction horizons and zero upcoming auctions is
 # legitimate, so an empty probe never downgrades it; it has its own stale-source path.
 _NO_ZERO_OUTPUT_DOWNGRADE = frozenset({"trustee_sale"})
@@ -555,8 +560,8 @@ def _canary_units(connectors, k: int = CANARY_UNITS_PER_TICK) -> list:
 
     A connector never certified (no last_checked, or status 'unknown') is hidden from
     customers until a probe decides it, so one type of each such connector goes first:
-    a random sample of them, capped so CANARY_ROUTINE_SLOTS stay for the random rotation
-    through every other pair. A connector switched on used to wait for the rotation,
+    a random sample of them, capped so CANARY_ROUTINE_SLOTS stay for the rotation
+    through every other pair, longest unchecked first. A connector switched on used to wait for the rotation,
     a day or more (Benton tax_delinquent, 2026-11-14).
 
     A 'down' connector is hidden too, so it shares those priority slots: a random sample,
@@ -586,11 +591,25 @@ def _canary_units(connectors, k: int = CANARY_UNITS_PER_TICK) -> list:
     # Recovery probes run last: one that times out every tick then costs only itself, never
     # the routine probes, and a sibling type probed in the same tick cannot write the one
     # shared status over the still-broken type's verdict (Codex P2s).
-    units = first + random.sample(rest, min(k - len(first) - len(last), len(rest)))
+    n_rest = min(k - len(first) - len(last), len(rest))
+    random.shuffle(rest)  # ties (never checked) in no fixed order; the sort is stable
+    rest.sort(key=lambda u: ((u[0].type_health or {}).get(u[1]) or {}).get("checked_at") or "")
+    units = first + random.sample(rest[:max(n_rest, CANARY_OLDEST_POOL)], n_rest)
     # Slots the rotation cannot fill go to the rest of the pending pairs.
     chosen = {(c.id, rt) for c, rt in units}
     spare = [(c, rt) for c in pending for rt in c.record_types if (c.id, rt) not in chosen]
     return units + random.sample(spare, min(k - len(units) - len(last), len(spare))) + last
+
+
+def _record_out_of_time(connector, record_type: str) -> None:
+    """The run ended inside this probe. That proves nothing about the source, so the
+    connector's status stays; the type is stored as unknown, checked now, so it goes to the
+    back of the rotation instead of ending the next runs too (Codex High)."""
+    try:
+        _record_unit(connector, record_type, {
+            "state": th.UNKNOWN, "detail": "the last check ran out of time", "records": None})
+    except Exception as exc:  # noqa: BLE001 -- the time limit is what the caller must see
+        _logger.warning("Canary: out-of-time probe not recorded (%s)", type(exc).__name__)
 
 
 def _down_marked_types(connectors) -> dict:
@@ -640,6 +659,7 @@ def _canary_check_impl() -> None:
     from src.api.middleware.security import register_connector_domains_from_db
     from src.db.models import CountyConnector
     from src.db.session import SyncSessionLocal
+    from src.utils.celery_limits import CELERY_TIME_LIMITS
 
     # Refresh the in-process SSRF allowlist so connectors added via
     # POST /scrapers/connectors after this worker booted are not falsely
@@ -683,7 +703,12 @@ def _canary_check_impl() -> None:
         for i, (connector, record_type) in enumerate(units):
             unit_alerts: list[tuple[str, str, str, str]] = []
             verdict: dict = {}
-            mark = _probe_unit(connector, record_type, unit_alerts, verdict)
+            try:
+                mark = _probe_unit(connector, record_type, unit_alerts, verdict)
+            except Exception as exc:
+                if type(exc).__name__ in CELERY_TIME_LIMITS:
+                    _record_out_of_time(connector, record_type)
+                raise
             if connector.health_status == "down":
                 failed.add(connector.id)
             elif connector.id in failed or (connector.id in was_down and i < last_unit[connector.id]):
@@ -724,7 +749,7 @@ def _record_unit(connector, record_type: str, verdict: dict) -> bool:
         values = {"health_status": connector.health_status, "last_checked": connector.last_checked}
         if verdict:
             values["type_health"] = {**stored, record_type: th.next_entry(
-                stored.get(record_type), now=connector.last_checked, **verdict)}
+                stored.get(record_type), now=datetime.now(UTC), **verdict)}
         db.execute(update(CountyConnector).where(CountyConnector.id == connector.id).values(**values))
         db.commit()
     return True
