@@ -25,8 +25,8 @@ STATED_DETAIL = {
 }
 
 GOOD = frozenset({HEALTHY, VERIFIED_ZERO})
-# About 70 pairs at 5 an hour, part of them at random: a pair normally comes round within a
-# day. After three, the last verdict says nothing about today.
+# About 70 pairs, at least 2 of the longest unchecked an hour: a pair normally comes round
+# within two days. After three, the last verdict says nothing about today.
 STALE_AFTER = timedelta(hours=72)
 
 

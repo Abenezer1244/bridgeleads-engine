@@ -19,6 +19,24 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-28 — The health check tests the longest-unchecked record types first
+
+**Built:** branch `fix/canary-oldest-first`, no migration. The two routine slots of each hourly canary run are drawn from the eight (connector, type) pairs checked longest ago; they were drawn at random from all of them. A probe that runs out of time is stored as `unknown` with its check time and leaves the connector's status alone.
+
+**Why:** twelve hours after #747 was deployed, 38 of 70 pairs had no result. The connectors that stay down fill three of the five slots every hour, which left two random picks among about 65 pairs.
+
+**Tried / Decided:** strictly oldest first was rejected: a probe whose worker is killed records nothing and would be picked every hour. Simulated with production's shape (2,000 runs), a full round takes 38 hours at the median and 53 at the 99th percentile, inside the 72 after which a verdict counts as stale.
+
+**Caught in review (Codex):** a probe that timed out kept its place at the front and would have ended about one run in four; hence the stored timeout.
+
+**Known limit:** a connector never certified still goes first by design, so one whose probe always times out keeps drawing a priority slot, as before.
+
+**Facts learned:** test runs in parallel need a Redis instance each, not only a database each: the suite clears its Redis before every test, and sharing one gave 30 or so false failures.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
+
+---
+
 ## 2026-12-26 — Ten counties' failing health checks, and Douglas's missing amounts
 
 **Built:** branch `fix/county-health-and-douglas-auction-owed` (migration 208), website branch `fix/amount-not-published`. Cause table and design: `tasks/county-health-plan.md`.
