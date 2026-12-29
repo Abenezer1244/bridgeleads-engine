@@ -28,6 +28,7 @@ from src.api.errors import (
     run_refused_handler,
 )
 from src.api.middleware import DatabaseUnavailableMiddleware, SecurityHeadersMiddleware
+from src.api.middleware.edge_only import EdgeOnlyMiddleware
 from src.api.middleware.rate_limit import require_valid_bff_assertion
 from src.api.readiness import database_ready
 from src.api.routes.api_keys import router as api_keys_router
@@ -113,6 +114,9 @@ app.add_middleware(PublicApiDispatch, public_api=public_api)
 # Added next, so it sits just outside it: its 503 then gets the security and CORS
 # headers below, which the catch-all Exception handler's responses never do.
 app.add_middleware(DatabaseUnavailableMiddleware)
+# Outside everything that does work, inside the headers, CORS and counts below, so its
+# refusal carries them.
+app.add_middleware(EdgeOnlyMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 
 # CORS for the dashboard only: /api/v1 is server to server (src/api/v1/errors.py).

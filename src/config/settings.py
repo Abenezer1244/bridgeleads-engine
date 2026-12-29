@@ -336,6 +336,10 @@ class Settings(BaseSettings):
     # the client IP. Server-only; >= 32 chars; "new,old" during a rotation;
     # independent of BFF_SHARED_SECRET. Empty = Cloudflare's header never trusted.
     EDGE_SHARED_SECRET: str = ""
+    # What the API does with a request that lacks that secret
+    # (src/api/middleware/edge_only.py). off: nothing. report: answers it and logs it, at
+    # most once a minute. enforce: 403. /health and /ready always answer.
+    EDGE_ONLY_MODE: Literal["off", "report", "enforce"] = "off"
 
     # ─── Analytics (Phase 3) ──────────────────────────────────────────────────
     # Day-grouping timezone for the dashboard charts. Postgres groups
@@ -573,6 +577,15 @@ class Settings(BaseSettings):
                                  "while PUBLIC_API_ENABLED is true") from None
             # As users.id reads, however it was typed: the check compares text.
             object.__setattr__(self, "PUBLIC_API_ALLOWED_ACCOUNTS", ",".join(listed))
+        return self
+
+    @model_validator(mode="after")
+    def _edge_enforcement_needs_a_secret(self) -> "Settings":
+        # Without one, every request would be refused: fail the deploy, not the customers.
+        if self.EDGE_ONLY_MODE == "enforce" and not any(
+            len(s.strip()) >= 32 for s in self.EDGE_SHARED_SECRET.split(",")
+        ):
+            raise ValueError("EDGE_ONLY_MODE=enforce needs EDGE_SHARED_SECRET (32+ characters)")
         return self
 
     @model_validator(mode="after")
