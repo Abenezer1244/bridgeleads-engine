@@ -744,6 +744,18 @@ class Settings(BaseSettings):
     # theirs until the PII retention window itself expires.
     SKIP_TRACE_LINK_RETENTION_DAYS: int = 30
     RETENTION_PURGE_BATCH: int = 1000
+    # Days the security log (audit_events: sign-ins, key and webhook changes, ops alerts) is
+    # kept; the daily purge_security_log deletes what is older, for good. 0 = off, nothing is
+    # ever deleted: the period is the owner's to choose. At least 90, here and in the database (209).
+    SECURITY_LOG_RETENTION_DAYS: int = 0
+
+    @field_validator("SECURITY_LOG_RETENTION_DAYS")
+    @classmethod
+    def security_log_retention_is_off_or_long(cls, v: int) -> int:
+        """A typo must not wipe the evidence of last week's break-in."""
+        if v != 0 and not 90 <= v <= 3650:
+            raise ValueError("SECURITY_LOG_RETENTION_DAYS must be 0 (off) or 90 to 3650.")
+        return v
 
     # ─── Logging ──────────────────────────────────────────────────────────────
     LOG_LEVEL: str = "INFO"

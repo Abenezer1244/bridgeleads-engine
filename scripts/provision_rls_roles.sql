@@ -383,6 +383,10 @@ GRANT SELECT ON webhook_requests TO bridgeleads_system;
 GRANT DELETE ON webhook_requests TO bridgeleads_system;  -- 200: 30-day expiry
 GRANT INSERT, UPDATE (status, attempts, next_attempt_at, claimed_at, claim_token,
       last_status_code, last_error, delivered_at) ON webhook_deliveries TO bridgeleads_system;
+-- audit_events (209): the workers delete old rows through this function only; they hold no
+-- DELETE on the table, and the function never touches the last 90 days.
+REVOKE ALL ON FUNCTION public.purge_audit_events(integer, integer) FROM PUBLIC, bridgeleads_app;
+GRANT EXECUTE ON FUNCTION public.purge_audit_events(integer, integer) TO bridgeleads_system;
 -- pending_email_changes (111): the beat drainer SELECTs + UPDATEs the confirmed
 -- rows' outbox state. Explicit because the ALL TABLES grant above does not cover
 -- a table created after it ran. Nothing on user_avatars / user_sessions.

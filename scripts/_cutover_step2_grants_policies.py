@@ -179,6 +179,9 @@ _GRANTS = [
     "GRANT DELETE ON webhook_requests TO bridgeleads_system",
     "GRANT INSERT, UPDATE (status, attempts, next_attempt_at, claimed_at, claim_token, "
     "last_status_code, last_error, delivered_at) ON webhook_deliveries TO bridgeleads_system",
+    # audit_events (209): old rows go through this function only, never a DELETE grant.
+    "REVOKE ALL ON FUNCTION public.purge_audit_events(integer, integer) FROM PUBLIC, bridgeleads_app",
+    "GRANT EXECUTE ON FUNCTION public.purge_audit_events(integer, integer) TO bridgeleads_system",
     # skip_trace_cache: the §7 retention sweep deletes aged rows. NULLing the PII
     # on `results` needs no new grant (the ALL TABLES UPDATE above covers it);
     # this is the only new privilege the retention task requires.
