@@ -19,6 +19,29 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-29 — Six counties that said "0 leads" while leads existed
+
+**Built:** branch `fix/silent-zero-counties`, no migration. Cause table, plan and before/after counts: `tasks/silent-zero-counties.md`.
+- **Whatcom:** reads both parcel layouts and the new trustee-sale labels. If cards print parcel numbers and none can be read, the run fails instead of returning 0. A search window that errors now fails the run too; it was skipped with only a log line, so a timeout looked like 0 leads.
+- **Skagit:** a search with exactly one result is read; it used to fail the run. Three more document types are searched.
+- **Grant, Island, Jefferson, Whitman:** each county's own labels live in one table that the scraper and the customer's type selector both read. Grant and Island parcels are read, for pre-foreclosure and probate.
+- **Releases:** abbreviated releases and discontinuances are dropped everywhere.
+- **Billing:** a filing delivered earlier without a parcel keeps its old claim when it comes back with one, matched on the county's recording number.
+
+**Tried / Decided:** a short Grant parcel is completed only when the statewide layer has exactly one parcel under it, never padded. An Island notice takes its parcel from the recorded document only when that names exactly one. Both cases are reported on the run.
+
+**Caught in review (Codex):** the first billing guard matched on name and date and would have hidden a second filing by the same person that day.
+
+**Caught in live runs:** Island's detail link sits in the second column, so the first version still found no parcel. A weekend with no filings prints "No results found", which was taken for a page that never loaded and failed the whole run in four counties.
+
+**Failed / Blocked:** Grant's mailing-address portal did not answer from the development machine, so mailing addresses there are unproven.
+
+**Facts learned:** the statewide layer and Island's PACS both need Island's dashes. A test database left on an old migration shows up as dozens of "relation does not exist" failures: rebuild it with `alembic upgrade head`.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written. The health check still calls a type healthy when records come back with no parcel or address at all, which is how the Grant and Island gap stayed hidden.
+
+---
+
 ## 2026-12-28 — The health check tests the longest-unchecked record types first
 
 **Built:** branch `fix/canary-oldest-first`, no migration. The two routine slots of each hourly canary run are drawn from the eight (connector, type) pairs checked longest ago; they were drawn at random from all of them. A probe that runs out of time is stored as `unknown` with its check time and leaves the connector's status alone.

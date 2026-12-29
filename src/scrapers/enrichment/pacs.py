@@ -77,9 +77,14 @@ def normalize_pacs_parcel(value: object) -> str | None:
 
     A trailing "-OUT" is Columbia's "outside city limits" mark ("1080090180000-OUT" on
     the portal is "1080090180000" on the statewide list; checked live 2026-11-16).
+
+    Island's ids are a letter and 12 digits ("R19999-123-4560"); the letter is part of the
+    parcel's identity, so it stays in the key and no zero is dropped.
     """
     raw = re.sub(r"-OUT$", "", str(value or "").strip(), flags=re.I)
     raw = re.sub(r"[\s.\-]", "", raw)
+    if re.fullmatch(r"[RS][0-9]{12}", raw):
+        return raw
     if not raw.isdigit():
         return None
     return raw.lstrip("0") or None

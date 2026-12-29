@@ -27,6 +27,7 @@ from src.scrapers.base_scraper import (
     normalize_party_text,
 )
 from src.scrapers.divorce import is_divorce_doc, orient_divorce_party
+from src.scrapers.doc_types import eagleweb_county_keywords
 from src.scrapers.preforeclosure import (
     is_cancellation_or_admin,
     orient_pre_foreclosure_party,
@@ -120,6 +121,31 @@ _COVER_SHEET_PARCEL_TYPES = frozenset({"probate", "death_certificate"})
 # Wall-clock budget for one run's cover-sheet reads (the job's own limit is 30 minutes).
 _COVER_SHEET_BUDGET_S = 15 * 60
 
+# Grant's index prints the parcel as "09-9325-947", "11-9671-00" or "12-9796" (live
+# 2026-12-29). A truncated one ("09-13...") is never read.
+_GRANT_PARCEL_RE = re.compile(r"[Pp]arcel[:\s]+(\d{2}-\d{4}(?:-\d{2,3})?)(?![\d-]|\.\.\.)")
+_GRANT_PARCEL_LEN = 9
+# Island's two spellings: "R19999-123-4560" and "S9999-00-00001-0".
+_ISLAND_PARCEL = r"[RS](?:\d{5}-\d{3}-\d{4}|\d{4}-\d{2}-\d{5}-\d)(?![\d-])"
+_ISLAND_PARCEL_RE = re.compile(rf"(?<![A-Z\d-]){_ISLAND_PARCEL}")
+# Island's index never prints the parcel: only the detail page does, or, for a trustee
+# sale notice, the recorded document (free on the portal, text PDF; live 2026-12-29).
+# Grant's index leaves it out of some filings whose detail page prints it.
+_DETAIL_PAGE_PARCEL_RE = {
+    "island": re.compile(rf"[Pp]arcel[:\s]*({_ISLAND_PARCEL})"),
+    "grant": _GRANT_PARCEL_RE,
+}
+
+
+def _set_grant_parcel(record: ScrapedRecord, printed: str) -> None:
+    """A full number becomes the parcel. A short one waits on a plain attribute (like
+    _document_href) until _complete_short_grant_parcels settles it."""
+    digits = printed.replace("-", "")
+    if len(digits) == _GRANT_PARCEL_LEN:
+        record.parcel_id = digits
+    else:
+        record._short_parcel = digits
+
 
 def _recorded_document_url(portal_host: str | None, attach_href: str | None) -> str | None:
     """The download URL of a recording's image, from its index attachment link, or None.
@@ -169,6 +195,10 @@ _CEILING_RE = re.compile(r"Date cannot end after\s+(\d{1,2}/\d{1,2}/\d{4})", re.
 
 # "0 items found", never the tail of "100 items found".
 _ZERO_ITEMS_RE = re.compile(r"(?<![\d,])0 items found", re.I)
+# A window with no filing at all (a weekend): the portal echoes the search it ran and prints
+# "No results found" (Whitman, Grant, Island, Jefferson, live 2026-12-29). The echo is
+# required, so the words alone on some other page never count as an answer.
+_NO_RESULTS_RE = re.compile(r"You searched for:.{0,600}?\bNo results found\b", re.I | re.S)
 
 
 def _search_ceiling(page_text: str) -> datetime | None:
@@ -265,6 +295,9 @@ class EagleWebScraper(BridgeScraper):
             self._doc_type_keyword_override = canonical_tokens_or_raise(
                 county, state, list(dict.fromkeys(doc_types))
             )
+        # The full keyword set: the template's, plus the spellings only this county uses.
+        self._county_keywords = (
+            eagleweb_county_keywords(county) if self.active_record_type == "pre_foreclosure" else [])
         # Parcel-ID requirement policy:
         #   - Probate records are estate/name filings (Cert of Death, Letters
         #     Testamentary, Personal Rep Deed, Transfer-on-Death, etc.) that
@@ -392,7 +425,10 @@ class EagleWebScraper(BridgeScraper):
                 f"{self.covered_to} so far. Later filings will come in a later run."
             )
 
-        if self.county.lower() in _RECORDED_DOCUMENT_PARCEL_COUNTIES and self.active_record_type == "pre_foreclosure":
+        if self.county.lower() == "grant":
+            await self._complete_short_grant_parcels(all_records)
+        if (self.active_record_type == "pre_foreclosure"
+                and self.county.lower() in _RECORDED_DOCUMENT_PARCEL_COUNTIES | {"island"}):
             await self._fill_parcels_from_recorded_documents(all_records)
         elif (self.county.lower() in _RECORDED_DOCUMENT_PARCEL_COUNTIES
               and self.active_record_type in _COVER_SHEET_PARCEL_TYPES):
@@ -422,6 +458,32 @@ class EagleWebScraper(BridgeScraper):
         _logger.info("EagleWeb complete — %d records (enrichment runs after save)", len(all_records))
         return all_records
 
+    async def _complete_short_grant_parcels(self, records: list[ScrapedRecord]) -> None:
+        """Complete a parcel Grant printed short ("12-9796") from the statewide layer,
+        only when that base names exactly ONE parcel: 97 of 105 did, live 2026-12-29.
+
+        An unreachable layer fails the run (retried later) instead of leaving the parcel
+        out: a lead whose parcel came and went between runs would be billed twice."""
+        from src.scrapers.enrichment.county_gis import unique_grant_parcels
+
+        todo = [r for r in records if getattr(r, "_short_parcel", None)]
+        if not todo:
+            return
+        try:
+            full = await asyncio.to_thread(unique_grant_parcels, sorted({r._short_parcel for r in todo}))
+        except Exception as exc:
+            raise TransientScrapeError(
+                self.county, "EagleWeb", f"parcel completion failed ({type(exc).__name__})",
+                record_type=self.active_record_type) from exc
+        for record in todo:
+            record.parcel_id = full.get(record._short_parcel)
+        unmatched = sum(1 for r in todo if not r.parcel_id)
+        if unmatched:
+            self.scrape_warnings.append(
+                f"{unmatched} Grant County filing(s) print a short parcel number that does not "
+                "point to exactly one property, so no property was matched to them."
+            )
+
     async def _fill_parcels_from_recorded_documents(self, records: list[ScrapedRecord]) -> None:
         """Read the parcel (and street address) of parcel-less rows off the recorded
         document itself.
@@ -431,6 +493,7 @@ class EagleWebScraper(BridgeScraper):
         recorded image as a PDF on its public site; it is fetched in the page (same
         session, same origin as the portal) and read with the recorded-NTS parser.
         A document naming several properties is quarantined, never pinned to one.
+        Island's notices name the county's own parcel number; same rule.
         """
         from urllib.parse import urlparse
 
@@ -444,13 +507,13 @@ class EagleWebScraper(BridgeScraper):
                 f"{self.county}: {len(todo)} parcel-less filings exceed the {_RECORDED_DOCUMENT_CAP}"
                 " recorded-document reads per run; narrow the date window"
             )
+        island = self.county.lower() == "island"
         counts = {"filled": 0, "multi_property": 0, "too_long": 0, "no_parcel": 0, "failed": 0}
         for i, record in enumerate(todo):
             url = _recorded_document_url(portal_host, record._document_href)
             if url is None:
                 counts["failed"] += 1
                 continue
-            name = url.rsplit("/", 1)[-1].split(".pdf")[0]
             if i:
                 await self.polite_delay()
             try:
@@ -461,10 +524,18 @@ class EagleWebScraper(BridgeScraper):
                     continue
                 text = extract_pdf_text(data, max_pages=_RECORDED_DOCUMENT_MAX_PAGES)
                 if len(text.strip()) < _RECORDED_DOCUMENT_MIN_TEXT:
+                    if island:  # a scan was fetched and holds no parcel to read; not an outage
+                        counts["no_parcel"] += 1
+                        continue
                     raise ValueError("no text layer")  # an image-only scan is a failed read
-                parsed = parse_recorded_nts(text)
+                if island:
+                    named = sorted(set(_ISLAND_PARCEL_RE.findall(text)))
+                    parsed = {"parcels": named, "multi_property": len(named) > 1, "property_address": None}
+                else:
+                    parsed = parse_recorded_nts(text)
             except Exception as exc:  # a failed read is counted, and an all-failed pass raises
-                _logger.warning("%s: recorded document %s unreadable (%s)", self.county, name, type(exc).__name__)
+                _logger.warning("%s: recorded document %d of %d unreadable (%s)",
+                                self.county, i + 1, len(todo), type(exc).__name__)
                 counts["failed"] += 1
                 continue
             if parsed["multi_property"]:
@@ -479,6 +550,11 @@ class EagleWebScraper(BridgeScraper):
             else:
                 counts["no_parcel"] += 1
         _logger.info("%s: parcels from recorded documents %s", self.county, counts)
+        if island and len(todo) > counts["filled"]:
+            self.scrape_warnings.append(
+                f"{len(todo) - counts['filled']} Island County foreclosure filing(s) were left out: "
+                "the recorded document does not name exactly one parcel, or could not be read."
+            )
         if todo and counts["failed"] == len(todo):
             raise RuntimeError(f"{self.county}: no recorded document could be read; results incomplete")
 
@@ -1108,7 +1184,8 @@ class EagleWebScraper(BridgeScraper):
 
             # Fetch parcel IDs from detail pages via HTTP (fast, concurrent)
             missing_parcel_total = sum(1 for r in new_records if not r.parcel_id)
-            needs_parcel = [r for r in new_records if not r.parcel_id and r.enrichment_data.get("detail_href")]
+            needs_parcel = [r for r in new_records if not r.parcel_id and r.enrichment_data.get("detail_href")
+                            and not getattr(r, "_short_parcel", None)]
             no_href_count = missing_parcel_total - len(needs_parcel)
             if no_href_count:
                 _logger.info("  %d records missing parcel but no detail_href (cannot HTTP fetch)", no_href_count)
@@ -1241,6 +1318,9 @@ class EagleWebScraper(BridgeScraper):
                         // Capture detail link from first cell (instrument number is a link)
                         const link = cells[0].querySelector('a[href*="docDetail"], a[href*="Detail"], a[href*="viewDoc"]');
                         const detailHref = link ? link.href : '';
+                        // Island links its detail page from the summary cell instead.
+                        const rowLink = cells[1].querySelector('a[href*="viewDoc"]');
+                        const summaryDetailHref = rowLink ? rowLink.href : '';
                         // The recorded document's image link (Benton prints it in a
                         // later cell); used to read a parcel the index truncates.
                         const att = rows[i].querySelector('a[href*="viewAttachment"]');
@@ -1250,7 +1330,7 @@ class EagleWebScraper(BridgeScraper):
                         if (headerMap.parcel !== undefined && cells[headerMap.parcel]) {
                             parcel = cells[headerMap.parcel].textContent.trim();
                         }
-                        results.push({desc, summary, summaryHtml, detailHref, parcel, attachHref});
+                        results.push({desc, summary, summaryHtml, detailHref, summaryDetailHref, parcel, attachHref});
                     }
                     return {results, shown: shownRows.length,
                             signature: shownRows.length ? shownRows[0].textContent.trim() : ''};
@@ -1265,7 +1345,8 @@ class EagleWebScraper(BridgeScraper):
                 return []
             if not raw:
                 page_text = await self.page.inner_text("body")
-                if "No documents found" in page_text or _ZERO_ITEMS_RE.search(page_text):
+                if ("No documents found" in page_text or _ZERO_ITEMS_RE.search(page_text)
+                        or _NO_RESULTS_RE.search(page_text)):
                     _logger.info("No results found on this page")
                     self._page_rows_seen = 0
                     return []
@@ -1300,6 +1381,8 @@ class EagleWebScraper(BridgeScraper):
                 # was captured. Date / parcel / legal parsing still uses `summary`.
                 party_summary = normalize_party_text(item.get("summaryHtml", "")) or summary
                 detail_href = item.get("detailHref", "")
+                if not detail_href and self.county.lower() in _DETAIL_PAGE_PARCEL_RE:
+                    detail_href = item.get("summaryDetailHref", "")
                 table_parcel = item.get("parcel", "").strip()
 
                 record = ScrapedRecord()
@@ -1378,7 +1461,11 @@ class EagleWebScraper(BridgeScraper):
 
                 # Parcel ID — check both summary and description (if not already from table)
                 combined = f"{summary} {desc}"
-                if not record.parcel_id:
+                grant = _GRANT_PARCEL_RE.search(combined) if self.county.lower() == "grant" else None
+                if grant:
+                    _set_grant_parcel(record, grant.group(1))
+                    parcel_source_counts["summary_labeled"] += 1
+                elif not record.parcel_id:
                     # Try "Parcel: XXXXX" or "Parcel:XXXXX" pattern first
                     parcel_labeled = re.search(r"[Pp]arcel[:\s]+(\d{4,}\.\d{3,}|\d{5,})", combined)
                     if parcel_labeled:
@@ -1472,7 +1559,7 @@ class EagleWebScraper(BridgeScraper):
                             if self._doc_type_keyword_override is not None:
                                 kws = self._doc_type_keyword_override
                             else:
-                                kws = _DOC_TYPE_MAP.get(active_rt, [])
+                                kws = _DOC_TYPE_MAP.get(active_rt, []) + self._county_keywords
                             if not _doc_type_matches(doc_upper, kws):
                                 continue  # Skip non-matching doc types
                             if active_rt == "death_certificate" and _doc_label(desc) not in _DEATH_CERT_LABELS:
@@ -1553,12 +1640,32 @@ class EagleWebScraper(BridgeScraper):
             _re.compile(r'[Tt]ax\s*(?:[#:]|ID[:\s]|Number[:\s])\s*(\d{4,}\.\d{3,}|\d{5,})'),
             _re.compile(r'APN[:\s]+(\d{4,}\.\d{3,}|\d{5,})'),
         ]
+        county_re = _DETAIL_PAGE_PARCEL_RE.get(self.county.lower())
+        unread: list[str] = []  # detail pages of such a county that never answered
         _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0"}
 
         # Get browser cookies for authenticated session
         cookies = await self.page.context.cookies()
         cookie_dict = {c["name"]: c["value"] for c in cookies}
         base = self.base_url  # pin detail fetches to the portal origin
+
+        def _fetch_county_detail(href: str) -> str | None:
+            """The parcel in this county's own format. A page that never answers, or is not
+            a filing's page (a login or error page), is reported, not read as "no parcel"."""
+            for _attempt in range(settings.MAX_RETRIES):
+                try:
+                    resp = safe_get(href, same_origin_as=base, require_allowlisted=True,
+                                    headers=_HEADERS, cookies=cookie_dict, timeout=20)
+                    if resp.status_code == 200:
+                        m = county_re.search(resp.text)
+                        if m:
+                            return m.group(1)
+                        if "Recording Date" in resp.text:  # on every filing's page (live 2026-12-29)
+                            return None
+                except Exception as exc:  # noqa: BLE001 -- retried, then reported below
+                    _logger.info("  detail page attempt failed: %s", type(exc).__name__)
+            unread.append(href)
+            return None
 
         def _fetch_one(href: str) -> str | None:
             """Fetch a detail page via HTTP and extract parcel ID."""
@@ -1611,15 +1718,25 @@ class EagleWebScraper(BridgeScraper):
             # Batch in groups of 50 to avoid overwhelming the server
             for batch_start in range(0, len(items), 50):
                 batch = items[batch_start:batch_start + 50]
-                tasks = [loop.run_in_executor(executor, _fetch_one, href) for _, href in batch]
+                fetch = _fetch_county_detail if county_re else _fetch_one
+                tasks = [loop.run_in_executor(executor, fetch, href) for _, href in batch]
                 results_list = await _asyncio.gather(*tasks, return_exceptions=True)
 
                 for (record, _), parcel in zip(batch, results_list, strict=False):
                     if isinstance(parcel, str) and parcel:
-                        record.parcel_id = parcel
+                        if self.county.lower() == "grant":
+                            _set_grant_parcel(record, parcel)
+                        else:
+                            record.parcel_id = parcel
                         found += 1
 
         _logger.info("  Detail pages (HTTP): found %d parcel IDs from %d lookups", found, len(items))
+        if unread:
+            # Without its page a lead has no parcel, and the run would report fewer leads
+            # (or none) as if that were the county's answer.
+            raise TransientScrapeError(
+                self.county, "EagleWeb", f"{len(unread)} of {len(items)} detail pages could not be read",
+                record_type=self.active_record_type)
 
     async def _next_page_link(self):
         """The enabled Next page link, or None."""

@@ -1865,6 +1865,14 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # as a tax lead (the Clark 2026-04 incident). No-op for non-tax types.
         validate_tax_delinquent_records(records, config.record_type)
 
+        # A filing already delivered without a parcel keeps that claim's key (billed once).
+        from src.workers.tasks_helpers.claim_scope import parcelless_claims_by_filing
+        _parcelless = parcelless_claims_by_filing(
+            db, user_id=str(job.user_id), county=config.county, state=config.state,
+            record_type=config.record_type,
+            instruments=[(rec.enrichment_data or {}).get("instrument_number") for rec in records if rec.parcel_id],
+        )
+
         batch_size = 1000
         _saved_keys: set[str] = set()
         for i in range(0, len(records), batch_size):
@@ -1938,7 +1946,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     "source_fingerprint": _fingerprint,
                     # Sprint 6.4: dedup hash computed now, duplicate flag
                     # resolved in the post-insert dedup scan below
-                    "dedup_hash": _compute_dedup_hash(rec.parcel_id, rec.property_address, rec.party_name, rec.date_recorded),
+                    "dedup_hash": _parcelless.get(str(_enrichment.get("instrument_number") or ""))
+                    or _compute_dedup_hash(rec.parcel_id, rec.property_address, rec.party_name, rec.date_recorded),
                     "is_duplicate": False,
                     # Phase 4: NULL for everything except King structured tax rows.
                     "delinquent_amount": _tax_amount,

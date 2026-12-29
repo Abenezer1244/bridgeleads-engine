@@ -9,8 +9,9 @@ Flow:
 3. Fill RecordingDateStart / RecordingDateEnd
 4. Click Search
 5. Parse .search-result div cards directly — APN is embedded in the
-   card text as "APN# 4003175334900000" (16 plain digits, matches WA
-   statewide ORIG_PARCEL_ID directly, no formatter needed)
+   card text as "APN# Assessor Parcel # 4001234567890000" (just "APN# 4001..."
+   before December 2026; 16 plain digits, matches WA statewide ORIG_PARCEL_ID
+   directly, no formatter needed)
 6. Filter by doc-type keyword client-side (same approach as Clark)
 7. Paginate via "Next 50" link
 
@@ -29,7 +30,8 @@ from src.scrapers.preforeclosure import (
     orient_pre_foreclosure_party,
 )
 from src.scrapers.probate import orient_probate_party
-from src.scrapers.reliability import detect_block
+from src.scrapers.reliability import TransientScrapeError, detect_block
+from src.utils.celery_limits import reraise_time_limit
 from src.utils.logger import setup_logger
 
 _logger = setup_logger("scraper.whatcom_wa")
@@ -45,7 +47,7 @@ _DOC_TYPE_KEYWORDS = {
         "PERSONAL REPRESENTATIVE", "AFFIDAVIT OF HEIRSHIP",
     ],
     "pre_foreclosure": [
-        "NOTICE OF TRUSTEE SALE", "LIS PENDENS", "NOTICE OF DEFAULT",
+        "NOTICE OF TRUSTEE SALE", "TRUSTEE SALE", "LIS PENDENS", "NOTICE OF DEFAULT",
         "NOTICE OF FORECLOSURE", "FORECLOSURE",
     ],
     "tax_delinquent": [
@@ -61,6 +63,12 @@ _DOC_TYPE_KEYWORDS = {
 
 add_scrape_domain("recording.whatcomcounty.us")
 
+_APN_RE = re.compile(r"APN#\s*(?:Assessor Parcel\s*#\s*)?(\d{10,})", re.IGNORECASE)
+# A parcel number printed under the APN# label in ANY layout: proof the card carries one.
+_APN_PRINTED_RE = re.compile(r"APN#\D{0,60}\d{10,}", re.IGNORECASE)
+_UNREAD_PARCEL_WARNING = ("Some Whatcom County filings were left out: they print a parcel number in a layout "
+                          "we could not read.")
+
 
 class WhatcomWAScraper(BridgeScraper):
     """Whatcom County Helion recording portal scraper."""
@@ -74,6 +82,7 @@ class WhatcomWAScraper(BridgeScraper):
 
     def __init__(self, record_type: str = "probate", doc_types: list[str] | None = None):
         super().__init__()
+        self.scrape_warnings: list[str] = []
         self._record_type = record_type
         self._keywords = [
             k.upper() for k in _DOC_TYPE_KEYWORDS.get(record_type, _DOC_TYPE_KEYWORDS["probate"])
@@ -111,9 +120,7 @@ class WhatcomWAScraper(BridgeScraper):
         seen: set[str] = set()
         # Announce the size of the job before the long silent part, and count only
         # chunks that actually COMPLETED. The denominator is the ceiling of the
-        # span because the loop steps by chunk_days until it reaches `end`; a
-        # chunk that throws is skipped below, and counting it as done would let
-        # the bar finish while a whole date window of leads had been dropped.
+        # span because the loop steps by chunk_days until it reaches `end`.
         _windows = chunk_windows(start, end, chunk_days)
         _total_chunks = len(_windows)
         _chunks_done = 0
@@ -141,8 +148,11 @@ class WhatcomWAScraper(BridgeScraper):
             except RuntimeError:
                 raise  # block/error signal — fail the job, don't skip to a false-0
             except Exception as exc:
-                _logger.warning("Chunk failed: %s — skipping", str(exc)[:80])
-                continue
+                reraise_time_limit(exc)
+                # Skipping the window would report "0 leads" for days never searched.
+                raise TransientScrapeError(
+                    "whatcom", "Helion", f"search {cf} to {ct} failed ({type(exc).__name__})",
+                    record_type=self._record_type) from exc
 
             new_count = 0
             for rec in chunk_records:
@@ -303,6 +313,12 @@ class WhatcomWAScraper(BridgeScraper):
 
         _logger.info("Raw cards on page: %d", len(raw))
 
+        # Cards print parcel numbers and we can read none of them: the layout changed. Every
+        # record would be dropped and the run would report a clean zero (live 2026-12-29).
+        printed = sum(bool(_APN_PRINTED_RE.search(text)) for text in raw)
+        if printed and not any(_APN_RE.search(text) for text in raw):
+            raise RuntimeError(f"Whatcom: {printed} card(s) print a parcel number this scraper cannot read")
+
         records: list[ScrapedRecord] = []
         dropped_wrong_doctype = 0
         dropped_no_apn = 0
@@ -310,7 +326,7 @@ class WhatcomWAScraper(BridgeScraper):
 
         for text in raw:
             # Doc type
-            dt_match = re.search(r"Doc Type:\s*([^\n]+?)(?:\s+GRANTOR|\s+APN|$)", text, re.IGNORECASE)
+            dt_match = re.search(r"Doc Type:\s*([^\n]+?)(?:\s+GRANTOR|\s+APN|\s+References:|$)", text, re.IGNORECASE)
             doc_type = dt_match.group(1).strip() if dt_match else ""
             doc_type_upper = doc_type.upper()
             doc_type_counter[doc_type] = doc_type_counter.get(doc_type, 0) + 1
@@ -351,8 +367,10 @@ class WhatcomWAScraper(BridgeScraper):
                     continue
 
             # APN# — 16 digits is the Whatcom canonical format
-            apn_match = re.search(r"APN#\s*(\d{10,})", text)
+            apn_match = _APN_RE.search(text)
             if not apn_match:
+                if _APN_PRINTED_RE.search(text) and _UNREAD_PARCEL_WARNING not in self.scrape_warnings:
+                    self.scrape_warnings.append(_UNREAD_PARCEL_WARNING)
                 dropped_no_apn += 1
                 continue
             parcel_id = apn_match.group(1)
