@@ -166,7 +166,7 @@ def deliver_job_email(
     """Send the lead-delivery email via Resend, with retries.
 
     Enqueued (``.delay()``) by run_scrape_job and the batch finalizer AFTER the
-    export is durably in R2. Email is a purchased delivery channel, so transient
+    run is done. Email is a purchased delivery channel, so transient
     Resend/network failures are retried (status-aware) instead of being swallowed
     on the first blip like the old inline best-effort send. Enqueue is at-most-once
     (the per-job done-CAS and per-batch delivery_started_at CAS each enqueue this
@@ -247,7 +247,7 @@ def _give_up(job_id: str, scraper_name: str | None, attempt: int, summary: str) 
     """Permanent failure, or retries exhausted: give up WITHOUT raising so a
     delivery failure never marks the (already-done) scrape job as errored, and
     surface it to ops so a silently-undelivered purchased email is visible (the
-    export IS in storage; the user can still download in-app)."""
+    leads ARE saved; the user can still download in-app)."""
     _logger.error(
         "Delivery email for job %s GAVE UP after %d attempt(s): %s",
         job_id, attempt, summary,
@@ -257,7 +257,7 @@ def _give_up(job_id: str, scraper_name: str | None, attempt: int, summary: str) 
         "email_delivery", job_id,
         "Lead delivery email failed",
         f"Delivery email for job {job_id} ({scraper_name}) gave up after "
-        f"{attempt} attempt(s): {summary}. The export is in storage; the "
+        f"{attempt} attempt(s): {summary}. The leads are saved; the "
         f"user can still download it in-app.",
     )
 
