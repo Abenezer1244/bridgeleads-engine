@@ -111,11 +111,16 @@ async def test_rows_the_extractor_skips_still_count_as_read():
         await scraper._extract_all_pages()  # raised "read 236 rows ... reported 241" before
 
 
-async def test_switches_to_the_largest_results_per_page_the_portal_offers():
-    """Clallam defaults to 5 rows a page (215 rows = 43 page loads a week)."""
+@pytest.mark.parametrize("select", [None, '<select id="page_size" name="pageSize">'])
+async def test_switches_to_the_largest_results_per_page_the_portal_offers(select):
+    """Clallam defaults to 5 rows a page (215 rows = 43 page loads a week). ``select``: the
+    tag its page has carried since late 2026, with no onchange (330 rows hit the page cap)."""
     page1 = gzip.decompress(
         (Path(__file__).parent / "fixtures" / "eagleweb_clallam_page" / "page1.html.gz").read_bytes()
     ).decode("utf-8")
+    if select:
+        page1, swapped = re.subn(r"<select[^>]*pageSize[^>]*>", select, page1)
+        assert swapped
     host = "erecording.clallamcountywa.gov"
     requested: list[str] = []
 
@@ -136,6 +141,30 @@ async def test_switches_to_the_largest_results_per_page_the_portal_offers():
         assert scraper._page_rows_seen == 5
     query = parse_qs(urlparse(searches[-1]).query)
     assert query["pageSize"] == ["100"] and query["page"] == ["1"] and query["searchId"] == ["0"]
+
+
+async def test_a_detail_link_in_the_summary_cell_is_found():
+    """Clallam's results have linked the detail page from the second cell only since late
+    2026; without the link the parcel is never read and the lead is dropped."""
+    page1 = gzip.decompress(
+        (Path(__file__).parent / "fixtures" / "eagleweb_clallam_page" / "page1.html.gz").read_bytes()
+    ).decode("utf-8")
+    url = "https://erecording.clallamcountywa.gov/recorder/eagleweb/docSearchResults.jsp?searchId=0"
+    scraper = EagleWebScraper(url.split("eagleweb/")[0] + "web/", "clallam", "wa", ["pre_foreclosure"],
+                              record_type="pre_foreclosure")
+    async with scraper:
+        async def serve(route):
+            await route.fulfill(status=200, content_type="text/html", body=page1)
+
+        await scraper.page.route("**/*", serve)
+        await scraper.page.goto(url)
+        await scraper.page.evaluate("""() => {
+            for (const a of document.querySelectorAll('tr > td:first-child a[href*="viewDoc"]')) {
+                if (a.closest('tr').cells[1]?.querySelector('a[href*="viewDoc"]')) a.replaceWith(...a.childNodes);
+            }
+        }""")
+        (record,) = await scraper._extract_page(1)
+    assert "viewDoc.jsp?node=" in record.enrichment_data["detail_href"]
 
 
 async def test_hitting_the_page_cap_with_more_pages_fails_loud():
