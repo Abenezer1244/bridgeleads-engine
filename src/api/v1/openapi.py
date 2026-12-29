@@ -56,6 +56,8 @@ ERRORS: dict[str, tuple[int | None, str]] = {
                                       "deleted."),
     "webhook_endpoint_disabled": (409, "The endpoint is switched off."),
     "webhook_endpoint_limit": (409, "The account already has its maximum number of endpoints."),
+    "webhook_endpoint_unverified": (409, "The endpoint has to be verified before it can be "
+                                         "switched on."),
     "webhook_test_in_progress": (409, "A test is already on its way to this endpoint."),
     "api_run_unsupported": (422, "The scraper has delivery, contact lookups, a schedule or a "
                                  "batch. Run it from the dashboard."),
@@ -67,6 +69,7 @@ ERRORS: dict[str, tuple[int | None, str]] = {
                                      "to 2099."),
     "invalid_doc_types": (422, "These document types are not available for this scraper."),
     "invalid_record_type": (422, "The record_type is not one GET /record-types lists."),
+    "invalid_verification_code": (422, "Not the verification_code this endpoint was sent."),
     "invalid_request": (422, "Something in the request is missing or not valid. "
                              "error.details names the field when one is at fault."),
     "invalid_tod_toggle": (422, "include_living_owner_tod is for probate only."),
@@ -129,7 +132,8 @@ OPERATIONS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "list_webhook_endpoints": ("List webhook endpoints", "Every endpoint the account has. The "
                                "list is not paged.", ("query_timeout",)),
     "create_webhook_endpoint": (
-        "Add a webhook endpoint", "201 with the signing secret, which is shown only in this "
+        "Add a webhook endpoint", "The endpoint starts switched off: send it a test, then verify it "
+        "with the verification_code it receives. 201 with the signing secret, which is shown only in this "
         "answer. 200 with no secret when the Idempotency-Key was used in the last 30 days: if "
         "the first answer was lost, replace the secret with a new Idempotency-Key.",
         ("invalid_request", "invalid_webhook_url", "idempotency_key_reused",
@@ -138,8 +142,9 @@ OPERATIONS: dict[str, tuple[str, str, tuple[str, ...]]] = {
                              "without the path, which can hold a credential.", _ENDPOINT),
     "update_webhook_endpoint": (
         "Change a webhook endpoint", "Changes the description or events, or switches it on or "
-        "off. Switching it off cancels the deliveries it is still owed. The URL cannot change: "
-        "add a new endpoint instead.", _ENDPOINT),
+        "off. Switching it off cancels the deliveries it is still owed. A new endpoint is switched "
+        "on by verifying it. The URL cannot change: add a new endpoint instead.",
+        (*_ENDPOINT, "webhook_endpoint_unverified")),
     "delete_webhook_endpoint": ("Delete a webhook endpoint", "Removes the endpoint and its "
                                 "delivery history. A request already on its way still arrives.",
                                 _ENDPOINT),
@@ -149,11 +154,17 @@ OPERATIONS: dict[str, tuple[str, str, tuple[str, ...]]] = {
         "200 with no secret for a repeated Idempotency-Key.",
         (*_ENDPOINT, "idempotency_key_reused", "webhook_endpoint_deleted")),
     "send_webhook_test": ("Send a test", "Queues one webhook.test event for this endpoint. It "
-                          "gets one attempt and never counts against the endpoint.",
+                          "gets one attempt and never counts against the endpoint. Until the "
+                          "endpoint is verified, its body carries a verification_code.",
                           (*_ENDPOINT, "webhook_endpoint_disabled", "webhook_test_in_progress")),
+    "verify_webhook_endpoint": (
+        "Verify a webhook endpoint", "Proves you receive at this address, and switches the "
+        "endpoint on. Send a test, then give back the verification_code from the body your "
+        "server received. The code does not change. An endpoint that is already verified is "
+        "returned as it is.", (*_ENDPOINT, "invalid_verification_code")),
     "list_webhook_deliveries": ("List deliveries", "The endpoint's deliveries, newest first, "
                                 "whether or not they were sent. Kept for about 30 days.", (*_LIST, "not_found")),
-    "get_webhook_delivery": ("Get a delivery", "One delivery, with the exact body it carries.",
+    "get_webhook_delivery": ("Get a delivery", "One delivery, with the body it carries.",
                              _ENDPOINT),
     "retry_webhook_delivery": (
         "Retry a delivery", "Sends an exhausted or cancelled delivery again with the same "
@@ -175,8 +186,9 @@ _FIELDS = {
     "MeRateLimits": "Requests a minute. The caller's IP address has a limit of its own.",
     "WebhookEndpointFields.url": "A public https address on port 443, without credentials.",
     "WebhookEndpointItem.url_origin": "Scheme and host only. Null if it cannot be read.",
-    "WebhookEndpointItem.disabled_reason": "user (switched off), gone (the server answered 410) "
+    "WebhookEndpointItem.disabled_reason": "unverified (new), user (switched off), gone (the server answered 410) "
                                            "or failing (3 days of failures).",
+    "WebhookEndpointItem.verified_at": "Null until it is verified: only tests are sent to it.",
     "WebhookEndpointItem.previous_secret_expires_at": "Until then both secrets sign.",
     "WebhookDeliveryItem.event_id": "The webhook-id header, the same on every attempt.",
     "WebhookDeliveryItem.status": "exhausted: no automatic attempt is left, or the server "
@@ -185,8 +197,9 @@ _FIELDS = {
     "WebhookDeliveryItem.last_error": "A short code, never the receiver's own text.",
     "WebhookDeliveryItem.next_attempt_at": "Set while the status is pending.",
     "WebhookDeliveryItem.retried_at": "When it was retried by hand.",
-    "WebhookDeliveryDetail.body": "Exactly what its requests carry. A cancelled delivery may "
-                                  "have sent none.",
+    "WebhookDeliveryDetail.body": "What its requests carry, except a test's verification_code, "
+                                  "which is never shown here. A cancelled delivery may have "
+                                  "sent none.",
 }
 _FIELDS |= {k.replace("DeliveryItem", "DeliveryDetail"): v for k, v in _FIELDS.items()
             if k.startswith("WebhookDeliveryItem.")}
@@ -226,6 +239,8 @@ class BatchEventData(_Event):
 
 class TestEventData(_Event):
     endpoint_id: str
+    verification_code: str | None = Field(
+        default=None, description="Sent until the endpoint is verified: give it back to verify it.")
 
 
 class RunEvent(_Event):

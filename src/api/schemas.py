@@ -703,6 +703,12 @@ class WebhookEndpointUpdateRequest(BaseModel):
         return self
 
 
+class WebhookEndpointVerifyRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    code: str = Field(min_length=1, max_length=64)
+
+
 class WebhookEndpointItem(BaseModel):
     id: str
     # Scheme and host only: the path can hold a credential. Null if it cannot be read.
@@ -710,7 +716,8 @@ class WebhookEndpointItem(BaseModel):
     description: str | None
     event_types: list[str]
     enabled: bool
-    disabled_reason: str | None  # user | gone (answered 410) | failing (3 days of failures)
+    disabled_reason: str | None  # unverified | user | gone (answered 410) | failing (3 days of failures)
+    verified_at: datetime | None  # null: only tests are sent, and it cannot be switched on
     failing_since: datetime | None
     previous_secret_expires_at: datetime | None  # until then both secrets sign
     created_at: datetime
@@ -753,7 +760,9 @@ class WebhookDeliveryListResponse(BaseModel):
 
 
 class WebhookDeliveryDetail(WebhookDeliveryItem):
-    body: str  # exactly what its requests carry; a cancelled delivery may have sent none
+    # What its requests carry, except a test's verification_code, which is never shown. A
+    # cancelled delivery may have sent none.
+    body: str
 
 
 # ─── Scraper Configs ──────────────────────────────────────────────────────────

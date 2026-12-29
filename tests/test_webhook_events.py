@@ -15,7 +15,7 @@ import pytest
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from scripts._cutover_step2_grants_policies import _GRANTS as _cutover_grants
-from sqlalchemy import func, text
+from sqlalchemy import func, null, text
 from sqlalchemy.exc import DBAPIError
 
 from src.api import webhook_endpoints as we
@@ -46,7 +46,8 @@ def _config(conn, uid: str) -> str:
 
 def _endpoint(conn, uid: str, types=None, enabled=True) -> str:
     row = WebhookEndpoint(id=str(uuid.uuid4()), user_id=uid, url="https://hooks.example.com/t0ken",
-                          event_types=types or _ALL, secret="whsec_test", enabled=enabled)
+                          event_types=types or _ALL, secret="whsec_test", enabled=enabled,
+                          disabled_reason=null(), verified_at=func.now())
     with SyncSessionLocal(bind=conn, join_transaction_mode="create_savepoint") as s:
         s.add(row)
         s.commit()
@@ -273,7 +274,7 @@ def test_a_short_wait_for_the_account_still_records(committed):
 
 async def test_the_cancel_route_records(client, db, starter_user, starter_token, pending_job):
     db.add(WebhookEndpoint(user_id=starter_user.id, url="https://hooks.example.com/x",
-                           event_types=_ALL, secret="whsec_test"))
+                           event_types=_ALL, secret="whsec_test", enabled=True, verified_at=func.now()))
     await db.commit()
     r = await client.delete(f"/jobs/{pending_job.id}",
                             headers={"Authorization": f"Bearer {starter_token}"})
@@ -342,7 +343,7 @@ def _app_manages_its_own_endpoints(conn, uid: str, theirs: str, denied) -> None:
     assert conn.execute(text("DELETE FROM webhook_endpoints WHERE id = :e"), {"e": theirs}).rowcount == 0
     assert denied("SELECT public.cancel_webhook_deliveries()")
     # Back to one enabled endpoint for the system role's turn.
-    conn.execute(text("UPDATE webhook_endpoints SET enabled = true, disabled_reason = NULL"))
+    conn.execute(text("UPDATE webhook_endpoints SET enabled = true, disabled_reason = NULL, verified_at = now()"))
     conn.execute(text("DELETE FROM webhook_endpoints WHERE url = 'u'"))
 
 
@@ -467,7 +468,8 @@ def test_runtime_roles_can_end_runs_but_never_write_events(conn, order):
             "196_webhook_tables", "197_webhook_event_triggers",
             "198_webhook_delivery_owner_due_index", "199_webhook_endpoint_management",
             "200_webhook_requests", "201_webhook_test_and_retry", "202_webhook_slow_endpoints",
-            "204_webhook_event_recipients", "205_public_api_review_fixes")]
+            "204_webhook_event_recipients", "205_public_api_review_fixes",
+            "210_webhook_address_proof")]
         with Operations.context(MigrationContext.configure(conn)):
             for m in reversed(chain):
                 m.downgrade()
@@ -682,8 +684,8 @@ def test_migration_204_goes_down_and_up(conn):
     with Operations.context(MigrationContext.configure(conn)):
         mig.downgrade()
         uid = _user(conn)
-        conn.execute(text("INSERT INTO webhook_endpoints (id, user_id, url, event_types, secret) VALUES "
-                          "(gen_random_uuid(), :u, 'x', '[\"run.completed\"]', 'x')"), {"u": uid})
+        conn.execute(text("INSERT INTO webhook_endpoints (id, user_id, url, event_types, secret, enabled, verified_at) "
+                          "VALUES (gen_random_uuid(), :u, 'x', '[\"run.completed\"]', 'x', true, now())"), {"u": uid})
         _set(conn, "jobs", _job(conn, uid, _config(conn, uid)), status="done")
         assert len(_events(conn, uid)) == 1
         mig.upgrade()

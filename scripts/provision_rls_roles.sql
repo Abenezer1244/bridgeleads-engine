@@ -222,7 +222,7 @@ REVOKE DELETE ON api_keys FROM bridgeleads_app;
 REVOKE ALL ON webhook_endpoints, webhook_events, webhook_deliveries, webhook_requests FROM bridgeleads_app;
 GRANT SELECT, DELETE ON webhook_endpoints TO bridgeleads_app;
 GRANT INSERT (id, user_id, url, description, event_types, secret) ON webhook_endpoints TO bridgeleads_app;
-GRANT UPDATE (description, event_types, enabled, disabled_reason, failing_since, secret, prev_secret, prev_secret_expires_at) ON webhook_endpoints TO bridgeleads_app;
+GRANT UPDATE (description, event_types, enabled, disabled_reason, failing_since, secret, prev_secret, prev_secret_expires_at, verified_at) ON webhook_endpoints TO bridgeleads_app;
 GRANT SELECT (id, user_id, type, data, created_at) ON webhook_events TO bridgeleads_app;
 GRANT SELECT (id, user_id, event_id, endpoint_id, status, attempts, next_attempt_at, last_status_code, last_error, created_at, delivered_at, retried_at) ON webhook_deliveries TO bridgeleads_app;
 GRANT SELECT, INSERT ON webhook_requests TO bridgeleads_app;

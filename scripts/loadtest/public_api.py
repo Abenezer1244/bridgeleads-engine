@@ -446,7 +446,8 @@ def _hook_accounts(n: int, events: int, mode: str) -> list[dict]:
                         last_name="Test", password_hash="x", records_used=0, records_limit=5000))  # noqa: S106
             db.flush()
             db.add(WebhookEndpoint(id=str(uuid.uuid4()), user_id=uid, url=f"http://receiver:9000/{mode}/{uid}",
-                                   event_types=["run.completed"], secret=wh.new_secret()))
+                                   event_types=["run.completed"], secret=wh.new_secret(),
+                                   enabled=True, verified_at=datetime.now(UTC)))
             configs = [str(uuid.uuid4()) for _ in range(events)]
             db.add_all(ScraperConfig(id=c, user_id=uid, name=f"LT {i}", county="king", state="WA", record_type="probate",
                                      fields=[], enrichment=[], schedule={"frequency": "manual"}, deliver={})

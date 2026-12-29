@@ -7817,6 +7817,18 @@
               }
             ],
             "title": "Url Origin"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified At"
           }
         },
         "required": [
@@ -7826,6 +7838,7 @@
           "event_types",
           "enabled",
           "disabled_reason",
+          "verified_at",
           "failing_since",
           "previous_secret_expires_at",
           "created_at"
@@ -7911,6 +7924,22 @@
           }
         },
         "title": "WebhookEndpointUpdateRequest",
+        "type": "object"
+      },
+      "WebhookEndpointVerifyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Code",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "WebhookEndpointVerifyRequest",
         "type": "object"
       }
     },
@@ -10188,6 +10217,65 @@
           }
         ],
         "summary": "Send Webhook Test",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      }
+    },
+    "/auth/webhook-endpoints/{endpoint_id}/verify": {
+      "post": {
+        "description": "Switch a new endpoint on with the verification_code from a test it received.",
+        "operationId": "verify_webhook_endpoint_auth_webhook_endpoints__endpoint_id__verify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookEndpointVerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpointItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Verify Webhook Endpoint",
         "tags": [
           "webhook-endpoints"
         ]

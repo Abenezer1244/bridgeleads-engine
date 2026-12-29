@@ -417,7 +417,7 @@ async def test_the_dashboard_schema_has_no_public_routes():
         "/runs/{run_id}", "/webhook-endpoints", "/webhook-endpoints/{endpoint_id}",
         "/webhook-endpoints/{endpoint_id}/rotate-secret", "/webhook-endpoints/{endpoint_id}/deliveries",
         "/webhook-endpoints/{endpoint_id}/deliveries/{delivery_id}",
-        "/webhook-endpoints/{endpoint_id}/test",
+        "/webhook-endpoints/{endpoint_id}/test", "/webhook-endpoints/{endpoint_id}/verify",
         "/webhook-endpoints/{endpoint_id}/deliveries/{delivery_id}/retry"}
 
 

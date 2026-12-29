@@ -389,7 +389,8 @@ class _Attempt:
 def _refusal(event: WebhookEvent, endpoint, user: User | None) -> str | None:
     if not _owner_ok(user):
         return "account_not_eligible"
-    if not endpoint.enabled:
+    # An address nobody has proved is theirs gets the test that proves it, and nothing else.
+    if not endpoint.enabled and not (event.type == TEST_EVENT and endpoint.verified_at is None):
         return "endpoint_disabled"
     # A test event is addressed to one endpoint, never subscribed to.
     if event.type != TEST_EVENT and event.type not in endpoint.event_types:
@@ -417,7 +418,8 @@ def _begin(db, delivery_id: str, token: str) -> _Attempt | None:
         return None
     # Ciphertext, in one read: the URL sent to and the URL compared at the end are the same.
     endpoint = db.execute(select(
-        WebhookEndpoint.enabled, WebhookEndpoint.event_types, WebhookEndpoint.prev_secret_expires_at,
+        WebhookEndpoint.enabled, WebhookEndpoint.verified_at, WebhookEndpoint.event_types,
+        WebhookEndpoint.prev_secret_expires_at,
         *(type_coerce(getattr(WebhookEndpoint, c), Text).label(c) for c in ("url", "secret", "prev_secret")),
     ).where(WebhookEndpoint.id == row.endpoint_id)).one()
     event = db.get(WebhookEvent, row.event_id)
@@ -442,7 +444,9 @@ def _begin(db, delivery_id: str, token: str) -> _Attempt | None:
     attempt.first = row.attempts == 1 and row.retried_at is None
     attempt.event_at = event.created_at
     attempt.message_id = wh.event_public_id(event.id)
-    attempt.body = wh.event_body(event.type, event.created_at, event.data)
+    # The code goes to the address and nowhere else: the delivery history leaves it out.
+    proof = {"verification_code": wh.verification_code(row.endpoint_id)} if endpoint.verified_at is None else {}
+    attempt.body = wh.event_body(event.type, event.created_at, event.data | proof)
     db.commit()
     return attempt
 
@@ -503,7 +507,8 @@ def _post(attempt: _Attempt) -> tuple[int | None, str | None]:
 def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str | None:
     """Store the outcome, if the lease is still ours. Endpoint first, then delivery."""
     endpoint = db.execute(
-        select(WebhookEndpoint.enabled, WebhookEndpoint.failing_since, WebhookEndpoint.slow_until,
+        select(WebhookEndpoint.enabled, WebhookEndpoint.verified_at, WebhookEndpoint.failing_since,
+               WebhookEndpoint.slow_until,
                type_coerce(WebhookEndpoint.url, Text).label("url"))
         .where(WebhookEndpoint.id == attempt.endpoint_id).with_for_update(key_share=True)
     ).one_or_none()
@@ -516,7 +521,7 @@ def _settle(db, attempt: _Attempt, status: int | None, code: str | None) -> str 
     # An answer from the old address says nothing about a new one, and nothing here ever
     # turns a disabled endpoint back on. Neither does a test's answer: passing tests must not
     # keep an endpoint alive that fails every real event.
-    unchanged = endpoint.enabled and endpoint.url == attempt.url_ciphertext
+    unchanged = (endpoint.enabled or endpoint.verified_at is None) and endpoint.url == attempt.url_ciphertext
     current = unchanged and not attempt.test
     since = endpoint.failing_since or now
     disable = None

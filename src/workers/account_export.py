@@ -161,11 +161,12 @@ def _build_zip(user_id: str, zip_path: Path) -> None:
         zf.writestr("batches.json", _json([_batch(b) for b in batches]))
         zf.writestr("webhooks.json", _json([
             {"id": w.id, "url_origin": url_origin(w.url), "event_types": w.event_types,
-             "enabled": w.enabled, "disabled_reason": w.disabled_reason, "created_at": w.created_at}
+             "enabled": w.enabled, "disabled_reason": w.disabled_reason,
+             "verified_at": w.verified_at, "created_at": w.created_at}
             for w in db.execute(select(
                 WebhookEndpoint.id, type_coerce(WebhookEndpoint.url, Text).label("url"),
                 WebhookEndpoint.event_types, WebhookEndpoint.enabled, WebhookEndpoint.disabled_reason,
-                WebhookEndpoint.created_at).where(WebhookEndpoint.user_id == user_id)
+                WebhookEndpoint.verified_at, WebhookEndpoint.created_at).where(WebhookEndpoint.user_id == user_id)
                 .order_by(WebhookEndpoint.created_at))]))
         acceptances = db.scalars(select(LegalAcceptance)
                                  .where(LegalAcceptance.user_id == user_id)

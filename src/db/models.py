@@ -583,8 +583,10 @@ class WebhookEndpoint(Base):
     prev_secret = Column(EncryptedString, nullable=True)
     prev_secret_expires_at = Column(DateTime(timezone=True), nullable=True)
     # No Python default: it would join every INSERT, and the app role may not set it (199).
-    enabled = Column(Boolean, nullable=False, server_default=text("true"))
-    disabled_reason = Column(String(32), nullable=True)
+    enabled = Column(Boolean, nullable=False, server_default=text("false"))
+    disabled_reason = Column(String(32), nullable=True, server_default=text("'unverified'"))
+    # 210: null until its owner returned the code a test carried. Never enabled without it.
+    verified_at = Column(DateTime(timezone=True), nullable=True)
     failing_since = Column(DateTime(timezone=True), nullable=True)  # cleared by a success
     slow_until = Column(DateTime(timezone=True), nullable=True)  # 202: cleared by a quick answer
     last_failed_at = Column(DateTime(timezone=True), nullable=True)  # 205: a real event's, for the hourly alert
