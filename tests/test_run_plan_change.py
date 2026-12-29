@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import threading
 import time
-from pathlib import Path
 
 import pytest
 from sqlalchemy import text
@@ -233,22 +232,21 @@ def test_a_replaced_attempt_changes_no_quota_mark(make_job, redis_client, monkey
 @pytest.mark.parametrize(("taken", "used"), [
     (_REPLACED, _RECORDS), ("status = 'cancelled', finished_at = now()", 0)],
                          ids=["replaced", "cancelled"])
-def test_an_attempt_that_lost_the_job_uploads_nothing_more(
+def test_an_attempt_that_lost_the_job_writes_nothing_after_its_export(
         make_job, redis_client, monkeypatch, taken, used):  # noqa: F811
     job_id = make_job()
-    uploads: list[str] = []
-    lost: list[int] = []
-    monkeypatch.setattr(DataExporter, "upload_to_r2",
-                        lambda self, path, key: uploads.append(Path(path).name) or key)
+    lost: list[bool] = []
+    after: list[str] = []
+    monkeypatch.setattr(tasks, "_write_result_property_keys",
+                        lambda *a, **k: after.append("property keys") or (0, 0))
 
     def taken_over(*_a, **_k):
         _sql(f"UPDATE jobs SET {taken} WHERE id = :j", j=job_id)  # noqa: S608 -- constants
-        lost.append(len(uploads))
+        lost.append(True)
 
     monkeypatch.setattr(tasks, "_enqueue_skip_trace_rows", taken_over)
     _apply(job_id)
-    assert lost == [1]  # taken over after the first export
-    assert len(uploads) == 1  # never the re-export over the winner's file
+    assert (lost, after) == ([True], [])  # the check after the re-export stopped it
     assert _result(job_id)[0] != "failed" and _result(job_id)[1:] == (0, used)
 
 
