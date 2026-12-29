@@ -254,6 +254,7 @@ jobs:
       # CVE-2026-137940 (added 2026-12-22, owner-approved): pillow 13.0.0, ImageMath divide or
       # modulo by -1 crashes the process. No fixed release exists and nothing here uses
       # ImageMath. Remove this line and bump pillow as soon as a fixed release ships.
+      # Checked 2026-12-29: 13.0.0 is still the newest. Next check 2027-01-12.
       - name: Audit dependencies (fail on known vulns)
         run: pip-audit -r requirements.txt --desc --ignore-vuln CVE-2026-137940
 
