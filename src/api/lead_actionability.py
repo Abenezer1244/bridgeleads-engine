@@ -66,6 +66,11 @@ NOT_QUALIFIED = "not_qualified"
 # 2026-11-15: Clark probate billed 643 but listed 655 once recovered addresses landed).
 NO_ADDRESS = "no_address"
 EXCLUSION_REASONS = (OVER_QUOTA, NOT_QUALIFIED, NO_ADDRESS)
+# A King tax re-run looks up no address for a lead an earlier run already delivered
+# (enrich.py). This marks the ones left without one, so they read "already delivered",
+# never "no address" (job 26eb8b51: 11,767 of 11,845). Display only: actionable_* ignores it.
+ADDRESS_LOOKUP_KEY = "address_lookup"
+LOOKUP_SKIPPED_DELIVERED = "skipped_already_delivered"
 
 
 # Phase 6 privacy (migration 126): a row withheld because a person asked not to be in
@@ -107,6 +112,20 @@ def already_delivered_sql(alias: str) -> str:
     ``alias`` is always a code literal, never input."""
     return (f"({alias}.is_duplicate IS TRUE "
             f"AND COALESCE({alias}.duplicate_reason, 'prior_run') = 'prior_run')")
+
+
+def delivered_unlooked_sql(alias: str) -> str:
+    """An already-delivered row whose address this run chose not to look up."""
+    return (f"({already_delivered_sql(alias)} AND "
+            f"COALESCE({alias}.enrichment_data->>'{ADDRESS_LOOKUP_KEY}', '') = '{LOOKUP_SKIPPED_DELIVERED}')")
+
+
+def delivered_unlooked_condition():
+    """ORM twin of delivered_unlooked_sql."""
+    return and_(
+        already_delivered_condition(),
+        func.coalesce(Result.enrichment_data.op("->>")(ADDRESS_LOOKUP_KEY), "") == LOOKUP_SKIPPED_DELIVERED,
+    )
 
 
 def quota_excluded_sql(alias: str) -> str:
@@ -235,14 +254,17 @@ def shown_condition():
 
     A snohomish_v1 copy gets the exception NOT: the run writes owner evidence on every
     row, copies included, so a copy is judged like any row and an unqualified one is
-    never listed or downloaded (Codex 2b-ii)."""
+    never listed or downloaded (Codex 2b-ii).
+
+    A copy whose address this run did not look up (delivered_unlooked_condition) needs
+    none: it is listed, and in the already-delivered file, with the address blank."""
     not_excluded = func.coalesce(
         Result.enrichment_data.op("->>")(DELIVERY_EXCLUDED_KEY), ""
     ).notin_(EXCLUSION_REASONS)
     not_snohomish = func.coalesce(
         Result.enrichment_data.op("->>")(POLICY_KEY), ""
     ) != POLICY_SNOHOMISH
-    return and_(has_address_condition(), not_excluded,
+    return and_(or_(has_address_condition(), delivered_unlooked_condition()), not_excluded,
                 or_(qualified_condition(),
                     and_(already_delivered_condition(), not_snohomish)),
                 not_privacy_suppressed_condition())

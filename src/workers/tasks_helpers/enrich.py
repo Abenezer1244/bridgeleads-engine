@@ -285,6 +285,37 @@ def _hidden_duplicate_ids(db, rows, user_id, job_id: str) -> set:
     return {res.id for res in prior if res.dedup_hash in settled}
 
 
+def _mark_unlooked_duplicates(db, rows, job_id: str, user_id) -> set:
+    """Mark the rows whose address this run will not look up because an earlier run
+    delivered them, so no count calls them "no address". Returns their ids; commits.
+
+    One statement (a King re-run has ~12,000 of them). The loaded objects are given the
+    stored value too, or a later pass writing enrichment_data would drop the mark."""
+    import json
+
+    from sqlalchemy import text as sa_text
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    from src.api.lead_actionability import ADDRESS_LOOKUP_KEY, LOOKUP_SKIPPED_DELIVERED, has_address
+
+    bare = [res for res in rows if not has_address(res)]
+    if not bare:
+        return set()
+    mark = {ADDRESS_LOOKUP_KEY: LOOKUP_SKIPPED_DELIVERED}
+    db.execute(
+        sa_text("UPDATE results SET enrichment_data = ((CASE WHEN jsonb_typeof(enrichment_data::jsonb) = 'object' "
+                "THEN enrichment_data::jsonb ELSE '{}'::jsonb END) || CAST(:mark AS jsonb))::json "
+                "WHERE job_id = CAST(:jid AS uuid) AND user_id = CAST(:uid AS uuid) "
+                "AND id = ANY(CAST(:ids AS uuid[]))"),
+        {"mark": json.dumps(mark), "jid": job_id, "uid": str(user_id), "ids": [str(res.id) for res in bare]},
+    )
+    db.commit()
+    for res in bare:
+        ed = res.enrichment_data
+        set_committed_value(res, "enrichment_data", {**(ed if isinstance(ed, dict) else {}), **mark})
+    return {res.id for res in bare}
+
+
 def _reuse_enrichment_for_duplicates(db, job, job_id: str) -> int:
     """Copy enrichment + settled skip-trace from the originally-delivered Result
     onto THIS job's is_duplicate rows, so a re-scrape of already-seen leads does
@@ -1272,9 +1303,12 @@ def _run_inline_enrichment(
     # this once up front cannot hide a row this run later delivers. On failure: the
     # empty set, i.e. every row is looked up as before.
     hidden_ids: set = set()
+    unlooked_ids: set = set()   # the hidden rows left without an address, marked as such
     if is_king and config.record_type == "tax_delinquent":
         try:
             hidden_ids = _hidden_duplicate_ids(db, all_results, job.user_id, job_id)
+            unlooked_ids = _mark_unlooked_duplicates(
+                db, [res for res in all_results if res.id in hidden_ids], job_id, job.user_id)
         except Exception as exc:  # noqa: BLE001 -- fall back to looking up every row
             if type(exc).__name__ in ("SoftTimeLimitExceeded", "TimeLimitExceeded"):
                 raise
@@ -2647,6 +2681,7 @@ def _run_inline_enrichment(
         res for res in fresh
         if not (res.property_address and res.property_address != "(enrichment unavailable)")
         and not res.mailing_address
+        and res.id not in unlooked_ids  # already delivered: not looked up, not a gap
         # The job log is customer-visible: a privacy-withheld row is not described there.
         and res.privacy_suppressed_at is None
     ]
@@ -2708,7 +2743,8 @@ def _run_inline_enrichment(
         # earlier attempt's over-quota marker, which is not a missing address (Codex).
         try:
             from src.api.lead_actionability import has_address
-            summary["no_address"] = sum(1 for res in all_results if not has_address(res))
+            summary["no_address"] = sum(
+                1 for res in all_results if res.id not in unlooked_ids and not has_address(res))
         except Exception as exc:  # noqa: BLE001 -- a report must never fail the job
             _logger.warning("no_address count skipped: %s", type(exc).__name__)
 
