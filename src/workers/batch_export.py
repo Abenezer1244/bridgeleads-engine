@@ -3,8 +3,8 @@
 When all of a batch's child jobs are terminal (done/failed/cancelled), the
 completion barrier (scheduler.batch_completion_sweep) claims the run and calls
 finalize_batch_run: build ONE combined, deduped, overlap-flagged CSV over the
-batch's job_ids (reusing Piece 1's write_lead_csv_with_overlap), upload to R2,
-mark the run done/partial, then send one delivery email (best-effort).
+batch's job_ids (reusing Piece 1's write_lead_csv_with_overlap) to prove it can be
+written (downloads are rebuilt from the database), mark the run done/partial, then send one delivery email (best-effort).
 
 Does NOT wait for async skip-trace — contacts (phone/email) fill in later; the
 CSV is re-downloadable once they land. The CSV is built on property identity,
@@ -636,11 +636,11 @@ def render_combined_csv(
     delivery_mode: str = "everything",
 ) -> int:
     """Build the combined, deduped, overlap-flagged CSV ON DEMAND from the DB
-    (NOT the stored R2 snapshot), handing it to `write` row by row so the file is never
+    (nothing is stored), handing it to `write` row by row so the file is never
     whole in memory. Returns how many leads it carries. Used by the download endpoint so:
       - a re-download reflects later async skip-trace fills (fresh contacts), and
       - the API never needs R2 access (R2_ACCOUNT_ID/keys live on the worker, not
-        the api — the stored object is only a 'barrier finished' marker).
+        the api — combined_export_key is only a 'barrier finished' marker).
     Opens its own SYNC psycopg2 session like the worker. Tenant isolation is the
     explicit user_id filter baked into _COMBINED_SQL — callers MUST pass the
     verified owner's id + that batch_run's own child_job_ids.
@@ -673,8 +673,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     the lease TTL, another sweep can re-claim the run and run a concurrent
     finalize. Guarding the terminal write on claim_token ensures only the CURRENT
     lease owner commits the status + triggers delivery — a stale worker's write
-    no-ops (Codex P2). The R2 overwrite is idempotent (same key, deterministic
-    content), so a double upload is harmless."""
+    no-ops (Codex P2)."""
     timed_out: set[str] = set()
     if forced:
         # Terminalize still-active children (Codex P2): force-finalize only RECORDS
@@ -755,8 +754,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
         # UNIQUE local temp name per finalize (Codex P2): if a finalize outruns its
         # lease and another reclaims, two finalizers can run at once. A shared name
         # would let one overwrite/unlink the other's file mid-upload. A per-call
-        # suffix (claim_token if present, else a uuid) isolates them; the R2 object
-        # key stays stable (idempotent overwrite of equivalent content).
+        # suffix (claim_token if present, else a uuid) isolates them.
         suffix = (claim_token or uuid.uuid4().hex)[:8]
         local_path = exporter.export_dir / f"batch_{run.id[:8]}_{suffix}.csv"
         exporter.export_dir.mkdir(parents=True, exist_ok=True)
@@ -764,9 +762,9 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
             with open(local_path, "w", newline="", encoding="utf-8") as fh:
                 write_lead_csv_with_overlap(
                     pairs, fh, hidden_fields=hidden_fields, columns=BATCH_LEAD_COLUMNS)
-            object_key = exporter.upload_to_r2(
-                local_path, f"exports/{run.user_id}/batch/{run.id}/combined.csv"
-            )
+            # Built to prove the leads can be written, then dropped: downloads are rebuilt
+            # from the database. The key only records that the run has leads to deliver.
+            object_key = f"exports/{run.user_id}/batch/{run.id}/combined.csv"
         finally:
             local_path.unlink(missing_ok=True)
 
@@ -915,7 +913,7 @@ def _deliver(
             "summary_message": summary,
             "link_expires": False,  # in-app batch page — not a presigned URL (Codex P2)
         }))
-    except Exception as exc:  # enqueue is best-effort — the CSV is in R2 either way
+    except Exception as exc:  # enqueue is best-effort — the CSV is built on request either way
         # The delivery_started_at CAS above is already consumed, so no future
         # finalizer will retry this batch email — surface the miss to ops (the
         # per-job path alerts on the same failure mode).

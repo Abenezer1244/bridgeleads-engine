@@ -106,6 +106,9 @@ _INSTRUMENT_RE = re.compile(r"\b(\d{4}-\d{5,})\b")
 _NTS_LABELS = ["TRUSTEE SALE", "TRUSTEE'S SALE"]
 _DISCONTINUANCE_LOOKUP_COUNTIES = frozenset({"clallam"})
 
+# Counties whose results link the detail page (and so its parcel) from the summary cell.
+_SUMMARY_DETAIL_LINK_COUNTIES = frozenset({"clallam", "grant", "island"})
+
 
 # Counties whose recorded-document images carry the parcel the index truncates
 # (live 2026-11-12: 25 of 29 Benton foreclosure filings in 90 days had none).
@@ -1227,7 +1230,9 @@ class EagleWebScraper(BridgeScraper):
         sizes = await self.page.evaluate(r"""
             (() => {
                 for (const sel of document.querySelectorAll('select')) {
-                    if (!(sel.getAttribute('onchange') || '').includes('pageSize')) continue;
+                    // Named since late 2026 on Clallam, with no onchange (live 2026-12-29).
+                    if (sel.name !== 'pageSize'
+                        && !(sel.getAttribute('onchange') || '').includes('pageSize')) continue;
                     const vals = Array.from(sel.options).map(o => parseInt(o.value, 10)).filter(n => n > 0);
                     return {max: Math.max(...vals), current: parseInt(sel.value, 10)};
                 }
@@ -1318,7 +1323,7 @@ class EagleWebScraper(BridgeScraper):
                         // Capture detail link from first cell (instrument number is a link)
                         const link = cells[0].querySelector('a[href*="docDetail"], a[href*="Detail"], a[href*="viewDoc"]');
                         const detailHref = link ? link.href : '';
-                        // Island links its detail page from the summary cell instead.
+                        // Clallam and Island link it from the summary cell (live 2026-12-29).
                         const rowLink = cells[1].querySelector('a[href*="viewDoc"]');
                         const summaryDetailHref = rowLink ? rowLink.href : '';
                         // The recorded document's image link (Benton prints it in a
@@ -1381,7 +1386,8 @@ class EagleWebScraper(BridgeScraper):
                 # was captured. Date / parcel / legal parsing still uses `summary`.
                 party_summary = normalize_party_text(item.get("summaryHtml", "")) or summary
                 detail_href = item.get("detailHref", "")
-                if not detail_href and self.county.lower() in _DETAIL_PAGE_PARCEL_RE:
+                # Only where checked: a parcel the index never gave changes a lead's identity.
+                if not detail_href and self.county.lower() in _SUMMARY_DETAIL_LINK_COUNTIES:
                     detail_href = item.get("summaryDetailHref", "")
                 table_parcel = item.get("parcel", "").strip()
 

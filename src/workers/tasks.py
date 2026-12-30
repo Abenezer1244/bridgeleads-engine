@@ -120,12 +120,6 @@ from src.workers.tasks_helpers.status import (
 
 _logger = setup_logger("worker.task")
 
-# R2 export-upload retry policy. A failed upload means no deliverable (the local
-# file is deleted and both delivery paths need the object key), so we retry a few
-# times before failing the job rather than stranding a paying user.
-_R2_UPLOAD_ATTEMPTS = 3
-_R2_UPLOAD_BACKOFF = 2  # seconds, multiplied by attempt number (2s, 4s)
-
 
 def _log_after_done(db, r, job_id: str, level: str, message: str) -> None:
     """A job-log line for a run that is already done and billed. Never raises: the email
@@ -367,41 +361,6 @@ def queue_missed_deliveries() -> int:
     if queued:
         _logger.warning("Went over the email/webhook still owed by %d finished run(s)", queued)
     return queued
-
-
-def _upload_export_with_retry(exporter, local_file, object_key, owned=None) -> tuple[bool, Exception | None]:
-    """Upload an export to R2 with bounded retries. Raises only a Celery time limit,
-    which belongs to the watchdog's retry path, not to an upload failure.
-
-    Returns ``(ok, last_exception)``: ``(True, None)`` on the first successful
-    upload, else ``(False, <last error>)`` after exhausting the attempts. R2
-    blips are usually transient, so a few spaced retries recover most of them
-    before the caller has to fail the job. Pure (no DB / no file deletion) so it
-    can be unit-tested without live R2 or Postgres.
-
-    ``owned()`` is asked before EVERY try: attempts of one job share the object key, so
-    one that lost the job must not write over the winner's file.
-    """
-    # shortcut: a process frozen between this check and the end of its PUT can still write
-    # late. Nothing reads the stored file (downloads are built from the database); fence it
-    # in storage, or stop storing it, before anything does.
-    last_exc: Exception | None = None
-    for attempt in range(1, _R2_UPLOAD_ATTEMPTS + 1):
-        try:
-            if owned is not None and not owned():
-                return False, RuntimeError("the attempt no longer owns the job")
-            exporter.upload_to_r2(local_file, object_key)
-            return True, None
-        except Exception as exc:
-            reraise_time_limit(exc)
-            last_exc = exc
-            _logger.warning(
-                "R2 upload attempt %d/%d failed: %s",
-                attempt, _R2_UPLOAD_ATTEMPTS, str(exc)[:200],
-            )
-            if attempt < _R2_UPLOAD_ATTEMPTS:
-                time.sleep(_R2_UPLOAD_BACKOFF * attempt)
-    return False, last_exc
 
 
 # Columns pulled off a persisted Result row to build a deliverable export dict. The
@@ -1165,7 +1124,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             return False
 
         def _owns_job() -> bool:
-            """Asked right before an upload; commits, so no lock spans it."""
+            """Asked after each export; commits, so no lock spans what follows."""
             owned = attempt_state(db, job_id, _boot_user_id, attempt_token).owned
             db.commit()
             return owned
@@ -2106,7 +2065,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # enrichment re-export so the delivered CSV carries auction data. FAIL-CLOSED
         # (Codex): never deliver an Auction Lead with blank auction/default/trustee
         # data. On failure, release this job's dedup claims (committed at the dedup
-        # step above) and fail loudly — mirrors the R2-upload-failure handler below.
+        # step above) and fail loudly — mirrors the re-export-failure handler below.
         if config.record_type == "trustee_sale":
             from src.workers.trustee_sale_finalize import finalize_trustee_sale_job
             try:
@@ -2236,7 +2195,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # Lean per-record-type columns: a single scrape job is ONE record type, so
         # the emitted file drops columns that type can never populate (probate ships
         # no tax/code-violation/auction columns). Same subset for the enriched
-        # re-export below, keeping the R2 file and the in-app download identical. The
+        # re-export below, keeping the checked file and the in-app download identical. The
         # batch COMBINED export is a separate superset path (batch_export.py).
         # Same layout + source context as the in-app download (jobs.py), so the
         # delivered file and the downloaded file have identical headers and values.
@@ -2254,58 +2213,12 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             labels=export_labels, context=export_context,
         )
 
+        # The file proves these leads can be written before anyone is billed, and is then
+        # dropped: every download is built from the database. The key only records that the
+        # run has a deliverable, and which format.
+        local_file.unlink(missing_ok=True)
         object_key = f"exports/{job.user_id}/{job_id}/leads.{local_file.suffix.lstrip('.')}"
-        # Upload the deliverable to R2 with a few retries (transient R2 blips are
-        # common). A FAILED upload is NOT non-fatal: the local file is deleted in
-        # `finally`, and BOTH delivery paths (email + in-app download) require
-        # object_key — so a swallowed failure marked the job done+billed with no
-        # deliverable anywhere, stranding a paying user (Codex High). Treat "no
-        # deliverable" as a job FAILURE instead (see the not-upload_ok branch).
-        try:
-            upload_ok, upload_exc = _upload_export_with_retry(
-                exporter, local_file, object_key, owned=_owns_job
-            )
-        finally:
-            local_file.unlink(missing_ok=True)
-
-        if upload_ok:
-            _publish_log(r, job_id, "success", "Export uploaded to cloud storage", db=db)
-        else:
-            # No deliverable produced. Release this job's cross-job dedup claims
-            # (committed at the dedup step BEFORE export) so the never-delivered,
-            # unbilled leads are not treated as duplicates on a future re-scrape
-            # (Codex). Then fail loudly: billing has NOT run yet (it's below), so
-            # the user is not charged, and a FAILED job is visible + retryable.
-            _logger.error(
-                "Job %s: R2 upload failed after %d attempts — failing job (no deliverable): %s",
-                job_id, _R2_UPLOAD_ATTEMPTS, str(upload_exc)[:200],
-            )
-            try:
-                db.rollback()
-                # Tenant-scoped DELETE (user_id alongside first_job_id) per the
-                # repo's mandatory user_id-filter rule. NOTE: this needs DELETE on
-                # delivered_records for the worker role; granted to
-                # bridgeleads_system in provision_rls_roles.sql. Works today (prod
-                # role still BYPASSRLS); the grant covers the RLS cutover.
-                release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
-                db.commit()
-            except Exception as cleanup_exc:
-                db.rollback()
-                _logger.error(
-                    "Job %s: failed to release dedup claims after upload failure: %s",
-                    job_id, str(cleanup_exc)[:200],
-                )
-                _alert_dedup_release_failed(job_id, _boot_user_id, "upload_failure", cleanup_exc)
-            # Honest message: a FAILED job is terminal — the watchdog does NOT
-            # re-queue it (it only requeues stuck active/pending jobs). A
-            # scheduled scraper makes a fresh job on its next occurrence; a manual
-            # run must be re-triggered by the user. Don't promise auto-retry.
-            reason = (
-                "Export upload to cloud storage failed after multiple attempts. "
-                "No file was produced and you were not charged. Please run the "
-                "scraper again; contact support if it keeps failing."
-            )
-            _fail_attempt(reason)
+        if not (_owns_job() or _after_missed_write()):
             return
 
         # ── INLINE ENRICHMENT (BEFORE marking done) ──────────────────────────
@@ -2592,7 +2505,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
 
         # Fetch post-enrichment rows ONCE; reused by re-export AND membership.
         # Same deterministic order as the in-app download (jobs.py) so the emailed/
-        # R2 CSV and the download are byte-identical, not just same-columns (Codex).
+        # checked CSV and the download are byte-identical, not just same-columns (Codex).
         # Earlier raw-SQL writes (duplicate reuse, claim transfer, the owner flags
         # below) do not update objects this session already holds, so every read
         # overwrites them from the DB: the plan cap and the re-export must read what
@@ -2934,7 +2847,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             ).scalars().all()
 
         # Re-export CSV with enriched data. A refetch that FAILED is a re-export
-        # failure too, for every plan: the R2 object is still the pre-enrichment
+        # failure too, for every plan: the file checked so far is the pre-enrichment
         # file, while billing below counts the rows as they are now, including any
         # that enrichment made actionable or the claim transfer promoted. Finite
         # plans already failed on this before the cap; unlimited plans used to skip
@@ -2959,26 +2872,21 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     columns=export_columns,
                     labels=export_labels, context=export_context,
                 )
-                if object_key:
-                    upload_ok, upload_exc = _upload_export_with_retry(
-                        exporter, enriched_file, object_key, owned=_owns_job
-                    )
-                    if upload_ok:
-                        _logger.info("Re-exported CSV with enriched data")
-                    else:
-                        reexport_error = upload_exc
+                _logger.info("Rebuilt the export with enriched data")
             except Exception as exc:
                 reraise_time_limit(exc)
                 reexport_error = exc
             finally:
                 if enriched_file:
                     enriched_file.unlink(missing_ok=True)
+        if reexport_error is None and not (_owns_job() or _after_missed_write()):
+            return
         if reexport_error is not None:
-            # The R2 object is the PRE-enrichment deliverable, which (by the
+            # The file checked so far is the PRE-enrichment one, which (by the
             # actionability rule) omits rows that enrichment has since made
             # actionable — and those rows are about to be billed. A bill that
             # does not match the delivered file is never acceptable, so this is
-            # fatal exactly like the first upload: release the dedup claims,
+            # fatal: release the dedup claims,
             # fail before billing, and let the user re-run (Codex).
             _logger.error(
                 "Job %s: enriched re-export failed — failing job before billing: %s",

@@ -1,8 +1,8 @@
 """P0-07 6a-2: run_scrape_job marks a run whose phase failed, before DONE.
 
 The whole production task runs against the real test DB and the real test Redis.
-Only the county portal (`_run_scraper`) and R2 (`upload_to_r2`) are replaced,
-because they are external, plus, per test, the one callee inside the `try` under
+Only the county portal (`_run_scraper`) is replaced, because it is external, and any
+upload fails the test (a run stores no file), plus, per test, the one callee inside the `try` under
 test, made to raise. Dedup, export, billing, the DONE CAS, the marker, the job
 log and the ops-alert audit row are all production code. A marker that cannot be
 written is forced with a real trigger on job_degradations, not by stubbing it.
@@ -111,7 +111,11 @@ def make_job(monkeypatch):
         ]
 
     monkeypatch.setattr(tasks, "_run_scraper", _portal)
-    monkeypatch.setattr(DataExporter, "upload_to_r2", lambda self, path, key: key)
+
+    def _stored(self, path, key):
+        raise AssertionError(f"a run stored a file: {key}")
+
+    monkeypatch.setattr(DataExporter, "upload_to_r2", _stored)
     yield make
     with SyncSessionLocal() as s:
         s.execute(text("DELETE FROM county_connectors WHERE id = ANY(CAST(:c AS uuid[]))"),
@@ -289,18 +293,18 @@ def _out_of_time(*_a, **_k):
     raise SoftTimeLimitExceeded()
 
 
-def _out_of_time_on_upload(nth: int):
-    """R2 runs out of time on upload number ``nth`` (1 = first export, 2 = re-export)."""
+def _out_of_time_on_export(nth: int):
+    """Time runs out while writing file number ``nth`` (1 = first export, 2 = re-export)."""
     def factory():
-        calls = {"n": 0}
+        calls, real = {"n": 0}, DataExporter.export
 
-        def upload(self, path, key):
+        def export(self, *args, **kwargs):
             calls["n"] += 1
             if calls["n"] == nth:
                 _out_of_time()
-            return key
+            return real(self, *args, **kwargs)
 
-        return upload
+        return export
 
     return factory
 
@@ -324,11 +328,11 @@ def _out_of_time_on_reexport():
     (dedup, "transfer_undelivered_claims", lambda: _out_of_time),
     (tasks, "reserve_job_quota", lambda: _out_of_time),  # the plan cap
     (tasks, "_result_rows_to_export_dicts", _out_of_time_on_reexport),
-    (DataExporter, "upload_to_r2", _out_of_time_on_upload(1)),
-    (DataExporter, "upload_to_r2", _out_of_time_on_upload(2)),
+    (DataExporter, "export", _out_of_time_on_export(1)),
+    (DataExporter, "export", _out_of_time_on_export(2)),
     (tasks, "_upsert_property_membership", lambda: _out_of_time),
-], ids=["enrichment", "claim_transfer", "plan_cap", "reexport", "first_upload",
-        "reexport_upload", "membership"])
+], ids=["enrichment", "claim_transfer", "plan_cap", "reexport", "first_export",
+        "second_export", "membership"])
 def test_a_time_limit_in_a_phase_escapes_unmarked(make_job, redis_client, monkeypatch,
                                                    module, attr, factory):
     """Out of time goes to the watchdog's retry path, never to a marker or DONE."""
