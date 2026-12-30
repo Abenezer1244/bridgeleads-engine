@@ -538,6 +538,11 @@ async def test_a_wait_that_times_out_on_a_wall_raises_the_wall_not_a_retryable_t
     login = _LandedPage("https://aca-prod.accela.com/KINGCO/Login.aspx", LOGIN)
     with pytest.raises(ka.AccelaAccessWallError, match="login page"):
         await ka.wait_or_wall(lambda: login, _timed_out())
+    # A case page answered with Cloudflare's check (live 2026-12-29): never retried.
+    check = _LandedPage("https://aca-prod.accela.com/KINGCO/Cap/CapDetail.aspx",
+                        "<html><head><title>Just a moment...</title></head><body></body></html>")
+    with pytest.raises(ka.AccelaAccessWallError, match="Cloudflare check"):
+        await ka.wait_or_wall(lambda: check, _timed_out())
     # A slow normal page keeps its timeout, which the source retries.
     with pytest.raises(TimeoutError):
         await ka.wait_or_wall(lambda: _LandedPage(_SEARCH, NO_RESULTS), _timed_out())

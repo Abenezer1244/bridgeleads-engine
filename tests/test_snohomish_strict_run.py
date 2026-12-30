@@ -1,7 +1,7 @@
 """Snohomish strict qualification through the real run_scrape_job (phase 2b-ii).
 
 The whole production task runs against the real test DB and Redis. Only the county
-portal (`_run_scraper`) and R2 (`upload_to_r2`) are replaced, as in
+portal (`_run_scraper`) is replaced, as in
 tests/test_job_degradations_wiring.py. The owner index is a real one, built from a
 real-format roll export into a temp cache and published, so the run path's inline
 evidence reads it exactly as production does.
@@ -87,17 +87,20 @@ def _new_user(s, prefix: str, start: datetime) -> User:
 
 @pytest.fixture
 def snoho(monkeypatch, tmp_path):
-    """snoho(strict) -> (job_id, parcels, uploads): a Snohomish tax run for a fresh
-    account; ``uploads`` collects the bytes of every file the run uploaded."""
+    """snoho(strict) -> (job_id, parcels, files): a Snohomish tax run for a fresh
+    account; ``files`` collects the bytes of every file the run built."""
     monkeypatch.setattr(roll, "_CACHE_DIR", tmp_path)
     monkeypatch.setattr(owner_roll, "_MIN_TAXPAYER_PARCELS", 3)
-    uploads: list[bytes] = []
+    files: list[bytes] = []
 
-    def _upload(self, path, key):
-        uploads.append(Path(path).read_bytes())
-        return key
+    build = DataExporter.export
 
-    monkeypatch.setattr(DataExporter, "upload_to_r2", _upload)
+    def _export(self, *args, **kwargs):
+        path = build(self, *args, **kwargs)
+        files.append(Path(path).read_bytes())
+        return path
+
+    monkeypatch.setattr(DataExporter, "export", _export)
 
     def make(strict: bool):
         monkeypatch.setattr(settings, "SNOHOMISH_STRICT_QUALIFICATION", strict)
@@ -148,7 +151,7 @@ def snoho(monkeypatch, tmp_path):
                       status="pending", trigger="manual")
             s.add(job)
             s.commit()
-            return job.id, parcels, uploads
+            return job.id, parcels, files
 
     return make
 
@@ -167,7 +170,7 @@ def _job(job_id):
 
 
 def test_switch_on_delivers_only_the_verified_owner_and_holds_the_rest(snoho):
-    job_id, (verified, mismatch, absent), uploads = snoho(strict=True)
+    job_id, (verified, mismatch, absent), files = snoho(strict=True)
     tasks.run_scrape_job.apply(args=[job_id])
     status, billed = _job(job_id)
     assert status == "done"
@@ -183,15 +186,15 @@ def test_switch_on_delivers_only_the_verified_owner_and_holds_the_rest(snoho):
                                                     "policy": "snohomish_v1"}
     assert rows[absent]["delivery_excluded_reason"] == "not_qualified"
     assert rows[absent]["qualification_hold"]["reasons"] == ["owner_not_on_record"]
-    # The delivered file (the last upload is the post-enrichment re-export) names only
+    # The delivered file (the last file is the post-enrichment re-export) names only
     # the verified owner's lead.
-    final = uploads[-1].decode("utf-8")
+    final = files[-1].decode("utf-8")
     assert "JANE DOE" in final
     assert "MARY ROE" not in final and "ANN POE" not in final
 
 
 def test_switch_off_changes_nothing(snoho):
-    job_id, parcels, uploads = snoho(strict=False)
+    job_id, parcels, files = snoho(strict=False)
     tasks.run_scrape_job.apply(args=[job_id])
     status, billed = _job(job_id)
     assert status == "done"
@@ -200,12 +203,12 @@ def test_switch_off_changes_nothing(snoho):
         ed = json.loads(r.ed)
         assert "qualification_policy" not in ed
         assert "delivery_excluded_reason" not in ed
-    final = uploads[-1].decode("utf-8")
+    final = files[-1].decode("utf-8")
     assert all(name in final for name in ("JANE DOE", "MARY ROE", "ANN POE"))
 
 
 def test_owner_index_failure_fails_the_strict_run_unbilled(snoho, monkeypatch):
-    job_id, _parcels_, _uploads = snoho(strict=True)
+    job_id, _parcels_, _files = snoho(strict=True)
 
     def _broken(_pins):
         raise OSError("owner index unreadable")

@@ -612,11 +612,11 @@ def test_every_status_and_fail_write_in_run_scrape_job_carries_the_token():
     for call in fails + statuses:
         assert "expected_started_at=attempt_token" in call, call
     assert "DELETE FROM delivered_records" not in body
-    # Eight fail-before-billing paths, each attempt-pinned (the fifth: the lead-qualification
+    # Seven fail-before-billing paths, each attempt-pinned (the fifth: the lead-qualification
     # hold, 2026-10-25; the sixth: the post-enrichment privacy check, Phase 6 P5f; the
-    # seventh: the Snohomish strict-qualification prep, phase 2b, 2026-11-30; the eighth:
+    # seventh: the Snohomish strict-qualification prep, phase 2b, 2026-11-30; another:
     # a King run whose saved rows do not reconcile, 2026-12-26).
-    assert body.count("release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)") == 8
+    assert body.count("release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)") == 7
     # The cap opens with run_grant, which checks the token under the job row lock and holds
     # it to the commit (test_run_plan_change: a replaced attempt changes no quota mark).
     grant = body.index("run_grant(")

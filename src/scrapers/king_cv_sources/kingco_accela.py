@@ -194,6 +194,9 @@ def detect_wall(snapshot: PageSnapshot) -> str | None:
     if path.endswith("/login.aspx"):
         return "login page"
     soup = BeautifulSoup(snapshot.html, "lxml")
+    # The title only: a case page's text is free text and could mention anything.
+    if (_text(soup.title) or "").lower().startswith("just a moment"):
+        return "Cloudflare check"
     if soup.select_one(".g-recaptcha, .h-captcha, iframe[src*='recaptcha'], "
                        "iframe[src*='hcaptcha'], script[src*='recaptcha'], script[src*='hcaptcha']"):
         return "captcha"

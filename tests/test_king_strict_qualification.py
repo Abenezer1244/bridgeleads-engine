@@ -116,14 +116,20 @@ def county(monkeypatch):
     monkeypatch.setattr(settings, "KING_STRICT_QUALIFICATION", True)
     for off in ("CV_LATE_DELIVERY_ENABLED", "NO_ADDRESS_LATE_DELIVERY_ENABLED", "KING_TAX_LATE_DELIVERY_ENABLED"):
         monkeypatch.setattr(settings, off, False)
-    uploads: list[str] = []
-    monkeypatch.setattr(DataExporter, "upload_to_r2",
-                        lambda self, path, key: uploads.append(Path(path).read_text("utf-8")) or key)
+    built: list[str] = []
+    build = DataExporter.export
+
+    def _export(self, *args, **kwargs):
+        path = build(self, *args, **kwargs)
+        built.append(Path(path).read_text("utf-8"))
+        return path
+
+    monkeypatch.setattr(DataExporter, "export", _export)
     pins: list[str] = []
     notices: list[str] = []
 
     class County:
-        files = uploads
+        files = built
 
         def answer(self, pin, name, *, days=0):
             pins.append(pin)
