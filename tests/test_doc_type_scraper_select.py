@@ -110,15 +110,16 @@ def test_skagit_none_is_legacy_both_stages():
 def test_skagit_selection_narrows_both_stages():
     s = _skagit(record_type="pre_foreclosure", doc_types=["notice_of_default", "lis_pendens"])
     # Stage 1: exact dropdown labels
-    assert s._server_label_override == ["Notice Of Default", "Lis Pendens"]
+    assert s._server_label_override == ["Notice Of Default", "Lis Pendens", "Amend Lis Pendens"]
     # Stage 2: matching client-refine keywords
     assert s._refine_keyword_override == ["NOTICE OF DEFAULT", "LIS PENDENS"]
 
 
 def test_skagit_trustee_sale_expands_refine_keywords():
     s = _skagit(record_type="pre_foreclosure", doc_types=["notice_of_trustee_sale"])
-    assert s._server_label_override == ["Notice Of Trustees Sale"]
-    assert s._refine_keyword_override == ["NOTICE OF TRUSTEE", "TRUSTEE SALE", "TRUSTEE'S SALE"]
+    assert s._server_label_override == ["Notice Of Trustees Sale", "Amended Notice Trustees Sale"]
+    assert s._refine_keyword_override == [
+        "NOTICE OF TRUSTEE", "TRUSTEE SALE", "TRUSTEE'S SALE", "TRUSTEES SALE"]
 
 
 def test_skagit_unmappable_selection_raises():

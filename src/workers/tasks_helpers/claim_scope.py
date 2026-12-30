@@ -90,6 +90,43 @@ def insert_claims(db, *, job_id: str, user_id: str, record_type: str, rows) -> s
     return claimed
 
 
+# Counties whose scraper read no parcel before 2026-12-29 and now does.
+PARCEL_GAINED_COUNTIES = frozenset({"grant", "island"})
+
+
+def parcelless_claims_by_filing(db, *, user_id: str, county: str, state: str, record_type: str,
+                                instruments) -> dict[str, str]:
+    """{recording number: dedup_hash} of filings already DELIVERED to this user without a parcel.
+
+    Such a claim is keyed on name and date. The same filing scraped again with its parcel
+    hashes to a different key, so it would be delivered and billed a second time; the caller
+    gives the new row the claim's own key instead. Only the county's recording number proves
+    it is the same filing: a name and a date do not (Codex). A claim that was released (a
+    lead held back for having no address) is gone, so that lead is still new.
+    """
+    from sqlalchemy import text
+
+    wanted = sorted({i for i in instruments if i})
+    if (county or "").lower() not in PARCEL_GAINED_COUNTIES or not wanted:
+        return {}
+    ins = ("CASE WHEN COALESCE(pg_input_is_valid(r.enrichment_data::text, 'jsonb'), true) "
+           "THEN r.enrichment_data::jsonb ->> 'instrument_number' END")
+    rows = db.execute(
+        text(f"SELECT {ins} AS instrument, d.dedup_hash "  # noqa: S608 - this module's constants; values are bound
+             "FROM delivered_records d "
+             "JOIN results r ON r.id = d.first_result_id AND r.user_id = d.user_id "
+             "JOIN jobs j ON j.id = r.job_id AND j.user_id = d.user_id "
+             "JOIN scraper_configs c ON c.id = j.scraper_config_id AND c.user_id = d.user_id "
+             "WHERE d.user_id = CAST(:uid AS uuid) "
+             f"  AND {applies_sql('d')} AND c.record_type = :rt "
+             "  AND lower(c.county) = lower(:county) AND upper(c.state) = upper(:state) "
+             "  AND COALESCE(d.parcel_id, '') = '' AND NOT r.is_duplicate "
+             f"  AND {ins} = ANY(CAST(:wanted AS text[]))"),
+        {"uid": user_id, "rt": record_type, "county": county, "state": state, "wanted": wanted},
+    ).fetchall()
+    return {r.instrument: r.dedup_hash for r in rows}
+
+
 def resolved_type_sql(alias: str) -> str:
     """The record type claim ``alias`` was made for, read from its provenance: its first
     job's config, else its first result's job's config, each on the claim's OWN user

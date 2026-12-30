@@ -31,7 +31,65 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 **Facts learned:** a column with a `server_default` ignores an ORM value of `None`; pass `null()`. Running four suite shards, a type-check and `next dev` together ran this machine out of memory and crashed the dev server. `test_redis_safety` can fail when another process deletes a Playwright temp folder while pytest collects.
 
-**Pending / Handoff:** not pushed, merged or deployed when this was written. The backend goes before the website, and 210 before the new code on every service. The retention period is the owner's to choose.
+**Pending / Handoff:** not merged or deployed when this was written. The backend goes before the website, and 210 before the new code on every service. The retention period is the owner's to choose.
+
+---
+
+## 2026-12-29 — Six counties that said "0 leads" while leads existed
+
+**Built:** branch `fix/silent-zero-counties`, no migration. Cause table, plan and before/after counts: `tasks/silent-zero-counties.md`.
+- **Whatcom:** reads both parcel layouts and the new trustee-sale labels. If cards print parcel numbers and none can be read, the run fails instead of returning 0. A search window that errors now fails the run too; it was skipped with only a log line, so a timeout looked like 0 leads.
+- **Skagit:** a search with exactly one result is read; it used to fail the run. Three more document types are searched.
+- **Grant, Island, Jefferson, Whitman:** each county's own labels live in one table that the scraper and the customer's type selector both read. Grant and Island parcels are read, for pre-foreclosure and probate.
+- **Releases:** abbreviated releases and discontinuances are dropped everywhere.
+- **Billing:** a filing delivered earlier without a parcel keeps its old claim when it comes back with one, matched on the county's recording number.
+
+**Tried / Decided:** a short Grant parcel is completed only when the statewide layer has exactly one parcel under it, never padded. An Island notice takes its parcel from the recorded document only when that names exactly one. Both cases are reported on the run.
+
+**Caught in review (Codex):** the first billing guard matched on name and date and would have hidden a second filing by the same person that day.
+
+**Caught in live runs:** Island's detail link sits in the second column, so the first version still found no parcel. A weekend with no filings prints "No results found", which was taken for a page that never loaded and failed the whole run in four counties.
+
+**Failed / Blocked:** Grant's mailing-address portal did not answer from the development machine, so mailing addresses there are unproven.
+
+**Facts learned:** the statewide layer and Island's PACS both need Island's dashes. A test database left on an old migration shows up as dozens of "relation does not exist" failures: rebuild it with `alembic upgrade head`.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written. The health check still calls a type healthy when records come back with no parcel or address at all, which is how the Grant and Island gap stayed hidden.
+
+---
+
+## 2026-12-29 — King tax re-runs called already-delivered leads "no address"
+
+**Built:** branch `fix/king-tax-no-address-count`, no migration; website branch `fix/king-tax-skipped-address-label` for the wording. A King tax re-run looks up no address for leads an earlier run delivered. The ones left without an address are now marked (`enrichment_data.address_lookup`), and the breakdown, the tab counts, the lists and the already-delivered CSV all read that mark as already delivered.
+
+**Why:** a real run of 11,845 records reported 11,767 as "no address" and 48 as already delivered. All 11,815 were already delivered. Those leads normally copy their address from the first delivered row, and that row had been purged. Billing was right (30 new, 30 billed).
+
+**Tried / Decided:** copying the address from a newer run of the same account was rejected. A row with a property address can be sent to paid contact lookup, so a run with contact lookup on could have bought about 11,600 of them.
+
+**Caught in review (Codex):** a mark that failed to save left the wrong count. Marking now shares the skip's own fallback: every row is looked up.
+
+**Known limit:** finished runs keep the counts they were saved with. No backfill.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
+
+---
+
+## 2026-12-29 — Launch follow-ups: edge-only setting, unstored exports, killed-worker tests, two county fixes
+
+**Built:** branch `fix/launch-followups`, no migration.
+- `EDGE_ONLY_MODE` (`off`, `report`, `enforce`): what to do with a request that lacks the edge secret. `/health` and `/ready` always answer.
+- Runs and batches no longer store a copy of their export. Nothing read it: every download is built from the database. The file is still built before billing, as a check. Files already stored are left alone.
+- `tests/test_worker_killed.py`: a real worker process is killed at four points of a run, then the production recovery runs. Leads and bill come out once every time.
+- **Clallam:** the page-size menu is found again. The portal dropped its `onchange`, the scraper stayed at 5 rows a page, and a week over 250 documents ran into the 50-page cap and failed. It also links the detail page from another cell now; without that link the parcel was never read and the lead was dropped. The same live week went from 0 leads to 1, with its parcel.
+- **King, unincorporated:** a case page that answers with Cloudflare's check stops that source at once instead of being asked three times. The check is not bypassed.
+
+**Tried / Decided:** moving scheduled tasks to a worker of their own was rehearsed locally with real workers: no task lost, none run twice. The order of steps is in `infra/scaling-guide.md`.
+
+**Failed / Blocked:** Douglas auction amounts: the county's free page prints none and the notice image is sold. Pillow still has no release that fixes CVE-2026-137940; next check 2027-01-12.
+
+**Facts learned:** a worker killed between queueing the email and recording it sends that email twice; the leads and the bill are not touched. Clallam's `history unreadable` in `type_health` was this page cap. A dropped lead leaves only an INFO line.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
 
 ---
 

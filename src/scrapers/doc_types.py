@@ -34,6 +34,7 @@ _NORMALIZE = [
     ("notice of trustee", "notice_of_trustee_sale"),
     ("trustee's sale", "notice_of_trustee_sale"),
     ("trustee sale", "notice_of_trustee_sale"),
+    ("trustees sale", "notice_of_trustee_sale"),
     ("nts", "notice_of_trustee_sale"),
     ("notice of default", "notice_of_default"),
     ("nod", "notice_of_default"),
@@ -122,8 +123,8 @@ _AVAILABILITY: dict[tuple[str, str], dict] = {
         "supported_for_selection": True,
         "tokens": {
             "notice_of_default": "Notice Of Default",
-            "notice_of_trustee_sale": "Notice Of Trustees Sale",
-            "lis_pendens": "Lis Pendens",
+            "notice_of_trustee_sale": ["Notice Of Trustees Sale", "Amended Notice Trustees Sale"],
+            "lis_pendens": ["Lis Pendens", "Amend Lis Pendens"],
             "notice_of_foreclosure": "Notice Of Foreclosure",
         },
         "note": "Skagit recorder document-type dropdown (server-side), refined client-side by comment.",
@@ -208,7 +209,8 @@ _AVAILABILITY: dict[tuple[str, str], dict] = {
         "method": "keyword", "confidence": "keyword", "default": "notice_of_trustee_sale",
         "supported_for_selection": True,
         "tokens": {
-            "notice_of_trustee_sale": ["NOTICE OF TRUSTEE SALE"],
+            # "Trustee Sale - Residential", "Amended Trustee Sale" (live 2026-12-29).
+            "notice_of_trustee_sale": ["NOTICE OF TRUSTEE SALE", "TRUSTEE SALE"],
             "lis_pendens": ["LIS PENDENS"],
             "notice_of_default": ["NOTICE OF DEFAULT"],
             "notice_of_foreclosure": ["NOTICE OF FORECLOSURE"],
@@ -258,6 +260,30 @@ _EAGLEWEB_COUNTIES = {
     "lewis", "pacific", "spokane",
 }
 
+# Spellings only ONE county's recorder uses, on top of the template's (type lists read live
+# 2026-12-29). The scraper's own filter reads this same table (eagleweb_county_keywords),
+# so a selection stays a true subset of the full run.
+_EAGLEWEB_COUNTY_TOKENS: dict[str, dict[str, list[str]]] = {
+    "grant": {
+        "notice_of_trustee_sale": ["NOT/TRUSTEE SA"],
+        "lis_pendens": ["AMEND LIS PEND"],
+        "foreclosure": ["NOT/FORECLOS"],  # "Am/not/foreclos"
+    },
+    # "Notice Of Trustees Sale", its "- Commericial" form, "Notice Of Continuance Of ..."
+    "island": {"notice_of_trustee_sale": ["TRUSTEES SALE"]},
+    "jefferson": {"notice_of_trustee_sale": ["TRUSTEES SALE"]},
+    "whitman": {
+        "notice_of_trustee_sale": ["NOTICE TR. SALE"],
+        "notice_of_default": ["NOTICE/DEFAULT"],
+    },
+}
+
+
+def eagleweb_county_keywords(county: str) -> list[str]:
+    """The pre-foreclosure keywords only this EagleWeb county adds to the template's."""
+    extra = _EAGLEWEB_COUNTY_TOKENS.get(county.strip().lower(), {})
+    return [kw for kws in extra.values() for kw in kws]
+
 
 def availability_for(county: str, state: str) -> dict | None:
     """Return the availability dict for a county, or None (fail-closed) if the
@@ -266,7 +292,12 @@ def availability_for(county: str, state: str) -> dict | None:
     if key in _AVAILABILITY:
         return _AVAILABILITY[key]
     if key[0] in _EAGLEWEB_COUNTIES and key[1] == "wa":
-        return _EAGLEWEB_TEMPLATE
+        extra = _EAGLEWEB_COUNTY_TOKENS.get(key[0])
+        if not extra:
+            return _EAGLEWEB_TEMPLATE
+        return {**_EAGLEWEB_TEMPLATE, "tokens": {
+            canon: kws + extra.get(canon, []) for canon, kws in _EAGLEWEB_TEMPLATE["tokens"].items()
+        }}
     return None
 
 

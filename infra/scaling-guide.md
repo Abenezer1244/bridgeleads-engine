@@ -72,9 +72,14 @@ For national scale (3,000+ counties, 1000+ users):
 ```
 worker-scrape:     WORKER_QUEUES=scrape-priority,scrape  WORKER_CONCURRENCY=4  × 8 replicas = 32 scrapes
 worker-enrich:     WORKER_QUEUES=enrichment              WORKER_CONCURRENCY=2  × 4 replicas = 8 enrichments
-worker-scheduled:  WORKER_QUEUES=celery                  WORKER_CONCURRENCY=2  × 1 replica  (beat tasks)
+worker-scheduled:  WORKER_QUEUES=celery                  WORKER_CONCURRENCY=6  × 1 replica  (beat tasks)
 beat:              (1 replica, publishes only; no WORKER_QUEUES)
 ```
+
+`worker-scheduled` needs `SERVICE_ROLE=worker`, `WORKER_MAX_TASKS_PER_CHILD=25`, restart policy
+ALWAYS, and every other variable of the scrape worker. Its long tasks (the per-parcel tax crawl)
+each hold a slot, so leave room beside them. Add the service first and see it finish tasks, then
+take `celery` off the scrape workers. To undo: put `celery` back, then remove it.
 
 ### Auto-Scaling (Railway Pro)
 Railway Pro supports auto-scaling based on CPU/memory:

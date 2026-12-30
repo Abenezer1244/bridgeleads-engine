@@ -262,13 +262,60 @@ def _format_kitsap(plain: str) -> list[str]:
     return []
 
 
+def _format_island(plain: str) -> list[str]:
+    """Island's statewide ids keep their dashes, in two layouts of a letter and 12 digits:
+    ``R19999-123-4560`` and ``S9999-00-00001-0`` (live 2026-12-29)."""
+    if re.fullmatch(r"[A-Z]\d{12}", plain):
+        return [
+            f"{plain[:6]}-{plain[6:9]}-{plain[9:]}",
+            f"{plain[:5]}-{plain[5:7]}-{plain[7:12]}-{plain[12]}",
+        ]
+    return []
+
+
 # Per-county WA statewide parcel normalizers. Given the scraper's
 # plain-digit parcel_id, returns a list of candidate ORIG_PARCEL_ID
 # formats to try in the query. Empty list means fall back to plain
 # digits (default behavior).
 _WA_COUNTY_PARCEL_FORMATTERS: dict[str, callable] = {
     "kitsap": _format_kitsap,
+    "island": _format_island,
 }
+
+
+def unique_grant_parcels(bases: list[str]) -> dict[str, str]:
+    """{base digits: full 9-digit id} for each base the statewide layer lists exactly ONE
+    Grant parcel under. A base with several, or none, is left out. Raises when the layer
+    gives no complete answer, so "not listed" is never confused with "not reached"."""
+    if any(not re.fullmatch(r"\d{6,8}", b) for b in bases):
+        raise ValueError("a Grant parcel base is 6 to 8 digits")
+    out: dict[str, str] = {}
+    for i in range(0, len(bases), 10):
+        chunk = bases[i:i + 10]
+        likes = " OR ".join(f"ORIG_PARCEL_ID LIKE {_arcgis_literal(b + '%')}" for b in chunk)
+        data = None
+        for _attempt in range(settings.MAX_RETRIES):
+            try:
+                resp = safe_get(_WA_STATEWIDE_ENDPOINT, timeout=30, params={
+                    "where": f"({likes})" + _wa_fips_filter("grant"),
+                    "outFields": "ORIG_PARCEL_ID", "returnGeometry": "false", "f": "json",
+                    "resultRecordCount": 2000,
+                })
+                body = resp.json() if resp.status_code == 200 else {}
+            except (requests.RequestException, ValueError) as exc:
+                _logger.warning("Grant parcel lookup failed: %s", type(exc).__name__)
+                continue
+            if isinstance(body.get("features"), list) and not body.get("exceededTransferLimit"):
+                data = body
+                break
+        if data is None:
+            raise RuntimeError("statewide layer gave no complete answer for Grant parcels")
+        ids = {str(f["attributes"]["ORIG_PARCEL_ID"] or "") for f in data["features"]}
+        for b in chunk:
+            under = [p for p in ids if p.startswith(b)]
+            if len(under) == 1:
+                out[b] = under[0]
+    return out
 
 
 def enrich_parcel_gis(
