@@ -42,6 +42,22 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-29 — King tax re-runs called already-delivered leads "no address"
+
+**Built:** branch `fix/king-tax-no-address-count`, no migration; website branch `fix/king-tax-skipped-address-label` for the wording. A King tax re-run looks up no address for leads an earlier run delivered. The ones left without an address are now marked (`enrichment_data.address_lookup`), and the breakdown, the tab counts, the lists and the already-delivered CSV all read that mark as already delivered.
+
+**Why:** a real run of 11,845 records reported 11,767 as "no address" and 48 as already delivered. All 11,815 were already delivered. Those leads normally copy their address from the first delivered row, and that row had been purged. Billing was right (30 new, 30 billed).
+
+**Tried / Decided:** copying the address from a newer run of the same account was rejected. A row with a property address can be sent to paid contact lookup, so a run with contact lookup on could have bought about 11,600 of them.
+
+**Caught in review (Codex):** a mark that failed to save left the wrong count. Marking now shares the skip's own fallback: every row is looked up.
+
+**Known limit:** finished runs keep the counts they were saved with. No backfill.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
+
+---
+
 ## 2026-12-29 — Launch follow-ups: edge-only setting, unstored exports, killed-worker tests, two county fixes
 
 **Built:** branch `fix/launch-followups`, no migration.

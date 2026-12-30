@@ -31,6 +31,7 @@ from src.api.lead_actionability import (
     NOT_QUALIFIED,
     already_delivered_condition,
     already_delivered_sql,
+    delivered_unlooked_condition,
     has_address_condition,
     no_address_held_condition,
     not_privacy_suppressed_condition,
@@ -54,8 +55,10 @@ ResultsListCategory = Literal["new", "already_delivered", "no_address", "not_qua
 def no_address_condition():
     """Exactly the run breakdown's no_address branch: every row of the job with neither
     address, or held because it had none when the run delivered, whatever else is true
-    of it. No duplicate or superseded exclusion, because the breakdown applies none either."""
-    return or_(not_(has_address_condition()), no_address_held_condition())
+    of it. The one exception, as in the breakdown: an already-delivered row whose address
+    this run did not look up on purpose."""
+    return or_(not_(or_(has_address_condition(), delivered_unlooked_condition())),
+               no_address_held_condition())
 
 
 # already_delivered_condition / already_delivered_sql live in lead_actionability
