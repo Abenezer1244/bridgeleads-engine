@@ -8,10 +8,14 @@ The URL can hold a credential, so nothing here ever returns more than its origin
 never changes: a new address is a new endpoint. The signing secret is returned once, by
 create and rotate. After a downgrade an account can still see, narrow, switch off and
 delete its endpoints, but not add to what they receive.
+
+An endpoint is off, and gets tests only, until its owner gives back the code a test carried
+(210): it proves they receive at that address.
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import threading
 import time
@@ -68,6 +72,7 @@ class Endpoint:
     event_types: list[str]
     enabled: bool
     disabled_reason: str | None
+    verified_at: datetime | None
     failing_since: datetime | None
     previous_secret_expires_at: datetime | None
     created_at: datetime
@@ -88,7 +93,8 @@ def url_origin(ciphertext: str) -> str | None:
 _COLUMNS = (
     WebhookEndpoint.id, type_coerce(WebhookEndpoint.url, Text).label("url"), WebhookEndpoint.description,
     WebhookEndpoint.event_types, WebhookEndpoint.enabled, WebhookEndpoint.disabled_reason,
-    WebhookEndpoint.failing_since, WebhookEndpoint.prev_secret_expires_at, WebhookEndpoint.created_at,
+    WebhookEndpoint.verified_at, WebhookEndpoint.failing_since, WebhookEndpoint.prev_secret_expires_at,
+    WebhookEndpoint.created_at,
 )
 
 
@@ -97,7 +103,7 @@ def _view(row) -> Endpoint:
     return Endpoint(
         id=str(row.id), url_origin=url_origin(row.url), description=row.description,
         event_types=sorted(row.event_types), enabled=row.enabled,
-        disabled_reason=row.disabled_reason, failing_since=row.failing_since,
+        disabled_reason=row.disabled_reason, verified_at=row.verified_at, failing_since=row.failing_since,
         previous_secret_expires_at=overlap if overlap and overlap > datetime.now(UTC) else None,
         created_at=row.created_at)
 
@@ -240,6 +246,8 @@ async def update_endpoint(db: AsyncSession, user_id: str, endpoint_id: str, chan
     if enabling or not set(values.get("event_types", ())) <= set(row.event_types):
         require_entitled(user)
     if enabling:
+        if row.verified_at is None:
+            raise Refused("endpoint_unverified", "Verify this webhook endpoint before switching it on.")
         values |= {"disabled_reason": None, "failing_since": None}
     elif values.get("enabled") is False and row.enabled:
         values["disabled_reason"] = "user"  # 199's trigger cancels what it still owes
@@ -247,6 +255,23 @@ async def update_endpoint(db: AsyncSession, user_id: str, endpoint_id: str, chan
     await db.execute(update(WebhookEndpoint).where(
         WebhookEndpoint.id == endpoint_id, WebhookEndpoint.user_id == user_id)
         .values(**values).execution_options(synchronize_session=False))
+    return await get_endpoint(db, user_id, endpoint_id)
+
+
+async def verify_endpoint(db: AsyncSession, user_id: str, endpoint_id: str, code: str, *,
+                          by: By) -> Endpoint:
+    """Switch an endpoint on for the first time, for the code its test carried. One that is
+    verified already is left as it is."""
+    row = await _sendable(db, user_id, endpoint_id, by)
+    if row.verified_at is None:
+        if not hmac.compare_digest(code.strip().encode(), wh.verification_code(endpoint_id).encode()):
+            raise Refused("invalid_verification_code", "That is not the code this endpoint was sent. "
+                          "Send a test and use the verification_code in its body.")
+        await _commit_soon(db)
+        await db.execute(update(WebhookEndpoint).where(
+            WebhookEndpoint.id == endpoint_id, WebhookEndpoint.user_id == user_id)
+            .values(verified_at=func.now(), enabled=True, disabled_reason=None, failing_since=None)
+            .execution_options(synchronize_session=False))
     return await get_endpoint(db, user_id, endpoint_id)
 
 
@@ -342,7 +367,8 @@ async def list_deliveries(db: AsyncSession, user_id: str, endpoint_id: str, *, l
 
 async def read_delivery(db: AsyncSession, user_id: str, endpoint_id: str,
                         delivery_id: str) -> tuple[Delivery, str]:
-    """One delivery and the body its requests carry (a cancelled one may have sent none)."""
+    """One delivery and the body its requests carry (a cancelled one may have sent none),
+    without the verification code of a test."""
     row = (await db.execute(
         _history(user_id, endpoint_id, *_HISTORY, WebhookEvent.data,
                  WebhookEvent.created_at.label("event_at"))
@@ -366,8 +392,11 @@ def _require_on(endpoint) -> None:
 
 
 async def send_test(db: AsyncSession, user_id: str, endpoint_id: str, *, by: By) -> Delivery:
-    """Queue one webhook.test event for this endpoint: one attempt, whatever it answers."""
-    _require_on(await _sendable(db, user_id, endpoint_id, by))
+    """Queue one webhook.test event for this endpoint: one attempt, whatever it answers.
+    Until the endpoint is verified, it carries the code that verifies it."""
+    endpoint = await _sendable(db, user_id, endpoint_id, by)
+    if endpoint.verified_at is not None:
+        _require_on(endpoint)
     delivery_id = (await db.execute(select(func.public.create_webhook_test(
         literal(endpoint_id, WebhookEndpoint.id.type))))).scalar_one()
     if delivery_id is None:

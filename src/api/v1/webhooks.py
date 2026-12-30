@@ -31,6 +31,7 @@ from src.api.schemas import (
     WebhookEndpointFields,
     WebhookEndpointItem,
     WebhookEndpointUpdateRequest,
+    WebhookEndpointVerifyRequest,
 )
 from src.api.v1.auth import _LIMIT_BOUND_S, Db, require_api_key
 from src.api.v1.errors import V1Error, statement_deadline
@@ -50,8 +51,10 @@ _REFUSED = {  # webhook_endpoints.Refused code -> (status, v1 code)
     "endpoint_limit": (409, "webhook_endpoint_limit"),
     "endpoint_deleted": (409, "webhook_endpoint_deleted"),
     "endpoint_disabled": (409, "webhook_endpoint_disabled"),
+    "endpoint_unverified": (409, "webhook_endpoint_unverified"),
     "test_in_progress": (409, "webhook_test_in_progress"),
     "not_retryable": (409, "webhook_delivery_not_retryable"),
+    "invalid_verification_code": (422, "invalid_verification_code"),
     "invalid_webhook_url": (422, "invalid_webhook_url"),
     "idempotency_key_reused": (422, "idempotency_key_reused"),
     "busy": (503, "service_unavailable"),
@@ -104,7 +107,8 @@ async def create_webhook_endpoint(
     body: WebhookEndpointFields, request: Request, response: Response, auth: Writer, db: Db,
     idempotency_key: IdempotencyKey,
 ) -> IssuedWebhookEndpoint:
-    """Add an endpoint. 201 with its signing secret, 200 without it for a replay."""
+    """Add an endpoint, switched off until it is verified. 201 with its signing secret, 200
+    without it for a replay."""
     one_idempotency_key(request)
     user_id = auth.user.id  # a plain value: a rollback expires auth.user
     retry = we.Retry.of(idempotency_key, op="create", **body.model_dump())
@@ -198,6 +202,20 @@ async def send_webhook_test(endpoint_id: uuid.UUID, request: Request, auth: Writ
         await db.commit()
     _audit(request, "webhook_test_sent", user_id, f"{endpoint_id} delivery={sent.id}", auth)
     return WebhookDeliveryItem(**asdict(sent))
+
+
+@router.post("/{endpoint_id}/verify", response_model=WebhookEndpointItem)
+async def verify_webhook_endpoint(
+    endpoint_id: uuid.UUID, body: WebhookEndpointVerifyRequest, request: Request, auth: Writer, db: Db,
+) -> WebhookEndpointItem:
+    """Switch a new endpoint on with the verification_code from a test it received."""
+    user_id = auth.user.id
+    await spend_a_send(request, db, user_id)
+    async with _answering(db):
+        endpoint = await we.verify_endpoint(db, user_id, str(endpoint_id), body.code, by=auth.key_id)
+        await db.commit()
+    _audit(request, "webhook_endpoint_verified", user_id, endpoint_id, auth)
+    return _item(endpoint)
 
 
 @router.get("/{endpoint_id}/deliveries", response_model=WebhookDeliveryListResponse)

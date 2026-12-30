@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from sqlalchemy import event as sa_event
-from sqlalchemy import select, text
+from sqlalchemy import null, select, text
 from sqlalchemy.orm import Session
 
 from src.api.middleware.security import _ip_is_blocked
@@ -162,6 +162,9 @@ def _endpoint(uid, url="https://hooks.example.com/x", **kw) -> str:
     kw = {"event_types": ["run.completed"], "secret": wh.new_secret(),
           "created_at": datetime.now(UTC) - timedelta(days=60),
           "wanted_since": datetime.now(UTC) - timedelta(days=60), **kw}
+    kw.setdefault("enabled", True)
+    kw.setdefault("verified_at", datetime.now(UTC))
+    kw.setdefault("disabled_reason", null())
     kw["wanted_since"] = {t: kw["wanted_since"].isoformat() for t in kw["event_types"]}
     return _add(WebhookEndpoint(user_id=uid, url=url, **kw))
 
@@ -926,7 +929,8 @@ def test_the_system_role_can_do_all_of_it_under_forced_rls(receiver):
         conn.execute(text("INSERT INTO users (id, email, email_hmac, password_hash, plan) "
                           "VALUES (:u, :e, :u, 'x', 'business')"), {"u": uid, "e": _enc("a@b.test")})
         db = Session(bind=conn, join_transaction_mode="create_savepoint", expire_on_commit=False)
-        ep = WebhookEndpoint(user_id=uid, url=receiver.url, event_types=["run.completed"], secret=wh.new_secret())
+        ep = WebhookEndpoint(user_id=uid, url=receiver.url, event_types=["run.completed"], secret=wh.new_secret(),
+                             enabled=True, verified_at=datetime.now(UTC))
         db.add(ep)
         db.commit()
         db.add_all([WebhookEvent(user_id=uid, type="run.completed", source_id=str(uuid.uuid4()), data={},
@@ -1092,7 +1096,7 @@ def test_a_run_that_ended_without_an_event_gets_one(accounts, queued):
     late = _endpoint(uid, wanted_since=now - timedelta(minutes=2))  # after the run ended
     back, widened = _endpoint(uid), _endpoint(uid, event_types=["batch.failed"])
     fresh = _add(WebhookEndpoint(user_id=uid, url="https://hooks.example.com/x", event_types=["run.completed"],
-                                 secret=wh.new_secret()))
+                                 secret=wh.new_secret(), enabled=True, verified_at=datetime.now(UTC)))
     with sync_engine.begin() as c:  # both want it only now: 204 promises neither gets it
         for on in ("false", "true"):
             c.execute(text(f"UPDATE webhook_endpoints SET enabled = {on} WHERE id = :e"), {"e": back})

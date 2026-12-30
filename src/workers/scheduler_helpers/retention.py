@@ -417,3 +417,34 @@ def _purge_skip_trace_pii_impl() -> None:
             "it -- if it persists across runs, investigate lock contention.",
             remaining, oldest, rows_capped, cache_capped,
         )
+
+
+def _purge_security_log_impl() -> int:
+    """Delete audit_events rows past SECURITY_LOG_RETENTION_DAYS (0: off). Returns the count.
+
+    Through purge_audit_events() (209): the workers hold no DELETE on the table."""
+    days = settings.SECURITY_LOG_RETENTION_DAYS
+    if not days:
+        return 0
+    deleted = 0
+    with system_sync_session() as db:
+        for _ in range(_MAX_BATCHES):
+            _apply_timeouts(db)
+            count = db.execute(
+                text("SELECT public.purge_audit_events(:days, :batch)"),
+                {"days": days, "batch": settings.RETENTION_PURGE_BATCH},
+            ).scalar_one()
+            db.commit()
+            deleted += count
+            if count == 0:
+                break
+        _apply_timeouts(db)
+        left = db.execute(
+            text("SELECT count(*) FROM audit_events WHERE created_at < now() - make_interval(days => :days)"),
+            {"days": days},
+        ).scalar_one()
+        db.commit()
+    _logger.info("security log: deleted %d row(s) older than %d days", deleted, days)
+    if left:
+        _logger.warning("security log: %d row(s) past retention are left; the next run continues", left)
+    return deleted

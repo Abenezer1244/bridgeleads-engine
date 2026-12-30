@@ -19,6 +19,22 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-29 — Webhook addresses are verified; old security log rows can be deleted
+
+**Built:** two local branches, one on the other, plus a matching web branch.
+- `feat/security-log-retention` (migration 209): a daily job deletes `audit_events` rows older than `SECURITY_LOG_RETENTION_DAYS`. It is 0, so off, until a period is chosen. The delete runs through `purge_audit_events()`, which refuses anything under 90 days; the workers still hold no DELETE on the table.
+- `feat/webhook-address-proof` (migration 210): a new webhook endpoint starts switched off and can be sent tests only. The test carries a `verification_code`; giving it back switches the endpoint on. A CHECK in the database refuses an enabled endpoint that is not verified.
+
+**Tried / Decided:** the code is derived from the endpoint id with the server's key, not stored, and the delivery history leaves it out, so holding the account is not enough. Verification attempts share the 5-a-minute budget of tests and retries. The receiver's answer is still never read: a challenge the server must echo would have needed that.
+
+**Caught in review (Codex):** tests had to be allowed for an unverified endpoint at three separate gates (service, SQL function, sender); the log purge did not say how many rows were left; the browser test took the code from a helper instead of from the body that is sent.
+
+**Facts learned:** a column with a `server_default` ignores an ORM value of `None`; pass `null()`. Running four suite shards, a type-check and `next dev` together ran this machine out of memory and crashed the dev server. `test_redis_safety` can fail when another process deletes a Playwright temp folder while pytest collects.
+
+**Pending / Handoff:** not merged or deployed when this was written. The backend goes before the website, and 210 before the new code on every service. The retention period is the owner's to choose.
+
+---
+
 ## 2026-12-29 — Six counties that said "0 leads" while leads existed
 
 **Built:** branch `fix/silent-zero-counties`, no migration. Cause table, plan and before/after counts: `tasks/silent-zero-counties.md`.

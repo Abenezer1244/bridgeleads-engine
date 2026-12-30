@@ -110,8 +110,8 @@ def _account(made, *, party: str = "=HYPERLINK(\"http://evil\")") -> dict:
             "(gen_random_uuid(), :running, :user, 'Running Person', '3 Main St', 'P-3', false)"),
             a | {"p": party})
         c.execute(text(
-            "INSERT INTO webhook_endpoints (id, user_id, url, event_types, secret) VALUES "
-            "(gen_random_uuid(), :user, :w, '[\"run.failed\"]', :s)"),
+            "INSERT INTO webhook_endpoints (id, user_id, url, event_types, secret, enabled, verified_at) VALUES "
+            "(gen_random_uuid(), :user, :w, '[\"run.failed\"]', :s, true, now())"),
             a | {"w": encrypt_field(f"https://hooks.x.test/{_SECRETS[0]}"), "s": encrypt_field(_SECRETS[1])})
         c.execute(text("INSERT INTO account_exports (id, user_id) VALUES (:export, :user)"), a)
     return a

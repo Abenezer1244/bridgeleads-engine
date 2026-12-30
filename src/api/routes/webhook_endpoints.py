@@ -34,6 +34,7 @@ from src.api.schemas import (
     WebhookEndpointItem,
     WebhookEndpointListResponse,
     WebhookEndpointUpdateRequest,
+    WebhookEndpointVerifyRequest,
 )
 from src.config import settings
 from src.db import User
@@ -46,6 +47,8 @@ _STATUS = {
     "invalid_webhook_url": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "endpoint_limit": status.HTTP_409_CONFLICT,
     "endpoint_disabled": status.HTTP_409_CONFLICT,
+    "endpoint_unverified": status.HTTP_409_CONFLICT,
+    "invalid_verification_code": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "test_in_progress": status.HTTP_409_CONFLICT,
     "not_retryable": status.HTTP_409_CONFLICT,
     "busy": status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -163,7 +166,8 @@ async def rotate_webhook_secret(
 
 
 async def spend_a_send(request: Request, db: AsyncSession, user_id: str) -> None:
-    """One of the account's 5 test sends and retries a minute, whichever surface asks."""
+    """One of the account's 5 test sends, retries and verification attempts a minute,
+    whichever surface asks."""
     await db.commit()  # no transaction is held while waiting on Redis
     await rate_limit(request, zone="webhook_sends", identifier=user_id, bound=0.5)
 
@@ -184,6 +188,24 @@ async def send_webhook_test(
     await db.commit()
     audit_log(request, "webhook_test_sent", user_id, detail=f"id={endpoint_id} delivery={sent.id}")
     return WebhookDeliveryItem(**asdict(sent))
+
+
+@router.post("/{endpoint_id}/verify", response_model=WebhookEndpointItem)
+async def verify_webhook_endpoint(
+    endpoint_id: uuid.UUID, body: WebhookEndpointVerifyRequest, request: Request, current_user: Session,
+    db: AsyncSession = Depends(get_rls_db),
+) -> WebhookEndpointItem:
+    """Switch a new endpoint on with the verification_code from a test it received."""
+    user_id, generation = str(current_user.id), int(current_user.credential_generation or 0)
+    await spend_a_send(request, db, user_id)
+    try:
+        endpoint = await we.verify_endpoint(db, user_id, str(endpoint_id), body.code, by=generation)
+    except we.Refused as exc:
+        await db.rollback()
+        raise _refused(exc) from None
+    await db.commit()
+    audit_log(request, "webhook_endpoint_verified", user_id, detail=f"id={endpoint_id}")
+    return _item(endpoint)
 
 
 def delivery_page(rows: list[we.Delivery], has_more: bool) -> WebhookDeliveryListResponse:

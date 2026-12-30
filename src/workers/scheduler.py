@@ -57,7 +57,10 @@ from src.workers.scheduler_helpers.registration import (
     _purge_expired_mfa_challenge_claims_impl,
     _purge_expired_pending_registrations_impl,
 )
-from src.workers.scheduler_helpers.retention import _purge_skip_trace_pii_impl
+from src.workers.scheduler_helpers.retention import (
+    _purge_security_log_impl,
+    _purge_skip_trace_pii_impl,
+)
 
 _logger = setup_logger("worker.scheduler")
 
@@ -218,6 +221,11 @@ app.conf.beat_schedule = {
         # 372. Runs behind RETENTION_PURGE_ENABLED / _DRY_RUN.
         "task": "src.workers.scheduler.purge_skip_trace_pii",
         "schedule": crontab(hour=4, minute=10),  # daily, off-peak, after the 3am weekly
+    },
+    "purge-security-log": {
+        # audit_events past SECURITY_LOG_RETENTION_DAYS. Off while that is 0.
+        "task": "src.workers.scheduler.purge_security_log",
+        "schedule": crontab(hour=4, minute=25),  # daily, off-peak
     },
     "purge-expired-pending-registrations": {
         # Email-verification flow: delete pending_registrations rows whose verify
@@ -781,6 +789,12 @@ def purge_skip_trace_pii() -> None:
     RETENTION_PURGE_ENABLED; logs without writing while RETENTION_PURGE_DRY_RUN.
     """
     return _purge_skip_trace_pii_impl()
+
+
+@app.task(name="src.workers.scheduler.purge_security_log")
+def purge_security_log() -> int:
+    """Delete security log rows past SECURITY_LOG_RETENTION_DAYS. Daily; off while it is 0."""
+    return _purge_security_log_impl()
 
 
 @app.task(name="src.workers.scheduler.drain_email_change_outbox")

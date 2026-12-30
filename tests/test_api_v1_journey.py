@@ -41,6 +41,14 @@ async def test_from_a_new_key_to_the_leads_a_webhook_names(
 
     hook = await call("POST", "/webhook-endpoints",
                       {"url": receiver.url, "event_types": ["run.completed"]}, 201)
+    # Its owner proves they receive there: a test, the code it carried, given back.
+    one = f"/webhook-endpoints/{hook['endpoint']['id']}"
+    await call("POST", f"{one}/test", want=202)
+    await asyncio.to_thread(W.dispatch_webhooks)
+    await asyncio.to_thread(W.send_webhook, *queued.pop())
+    code = json.loads(receiver.requests.pop()[2])["data"]["verification_code"]
+    assert (await call("POST", f"{one}/verify", {"code": code}))["enabled"] is True
+
     scraper = await call("POST", "/scrapers", _body(county), 201)
     run = await call("POST", f"/scrapers/{scraper['id']}/runs", want=201)
     assert (run["status"], run["lead_count"]) == ("pending", None)
@@ -70,5 +78,5 @@ async def test_from_a_new_key_to_the_leads_a_webhook_names(
     assert told == run["id"]
     assert (await call("GET", f"/runs/{told}"))["lead_count"] == 1
     assert [x["id"] for x in (await call("GET", f"/leads?run_id={told}"))["data"]] == [lead]
-    [sent] = (await call("GET", f"/webhook-endpoints/{hook['endpoint']['id']}/deliveries"))["data"]
+    sent = (await call("GET", f"{one}/deliveries"))["data"][0]
     assert (sent["status"], sent["event_id"]) == ("delivered", headers["webhook-id"])

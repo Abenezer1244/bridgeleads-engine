@@ -20,7 +20,7 @@ from src.db.session import sync_engine
 from src.utils import webhooks as wh
 from tests.test_api_keys_routes import _audit_settled, _session
 from tests.test_api_v1_scraper_create import _idem, _key
-from tests.test_webhook_endpoints_routes import _HOOK, _owe, _row, _set_user
+from tests.test_webhook_endpoints_routes import _HOOK, _owe, _row, _set_user, _verified
 
 pytestmark = pytest.mark.asyncio
 
@@ -42,7 +42,7 @@ async def _create(client, auth, idem=None, **body):
 async def _new(client, auth, **body) -> dict:
     r = await _create(client, auth, **body)
     assert r.status_code == 201, r.text
-    return r.json()
+    return _verified(r.json())
 
 
 async def _rotate(client, auth, endpoint_id, idem=None):

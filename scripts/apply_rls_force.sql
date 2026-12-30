@@ -31,6 +31,7 @@ DECLARE
     cwd regprocedure := to_regprocedure('public.cancel_webhook_deliveries()');
     cwt regprocedure := to_regprocedure('public.create_webhook_test(uuid)');
     rwd regprocedure := to_regprocedure('public.retry_webhook_delivery(uuid, uuid)');
+    pae regprocedure := to_regprocedure('public.purge_audit_events(integer, integer)');
     owners_bypass boolean;
     t text;
     tbls text[] := ARRAY[
@@ -90,15 +91,20 @@ BEGIN
         RAISE EXCEPTION 'apply_rls_force: create_webhook_test / retry_webhook_delivery missing — apply migration 201 first';
     END IF;
 
+    IF pae IS NULL THEN
+        RAISE EXCEPTION 'apply_rls_force: purge_audit_events missing — apply migration 209 first';
+    END IF;
+
     SELECT bool_and(r.rolbypassrls) INTO owners_bypass
     FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner
-    WHERE p.oid IN (grc, af, af2, akfa, pwe, cwd, cwt, rwd);
+    WHERE p.oid IN (grc, af, af2, akfa, pwe, cwd, cwt, rwd, pae);
 
     IF owners_bypass IS NOT TRUE THEN
         RAISE EXCEPTION 'apply_rls_force: a SECURITY DEFINER function owner lacks '
             'BYPASSRLS — FORCE would break grant_referral_credit / activation_funnel '
             '(and _v2) / api_key_for_auth (192) / publish_webhook_event (197) / '
-            'cancel_webhook_deliveries (199) / create_webhook_test, retry_webhook_delivery (201). '
+            'cancel_webhook_deliveries (199) / create_webhook_test, retry_webhook_delivery (201) / '
+            'purge_audit_events (209). '
             'Make the function owner a BYPASSRLS role before forcing RLS.';
     END IF;
 

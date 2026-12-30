@@ -37,10 +37,21 @@ async def _create(client, auth, **body):
         "url": _HOOK, "event_types": ["run.completed"], "current_password": _PW, **body})
 
 
+def _verified(made: dict) -> dict:
+    """A created endpoint as it is once its owner verified it, without spending a send."""
+    with sync_engine.begin() as conn:
+        when = conn.execute(text("UPDATE webhook_endpoints SET verified_at = now(), enabled = true, "
+                                 "disabled_reason = NULL WHERE id = :e RETURNING verified_at"),
+                            {"e": made["endpoint"]["id"]}).scalar_one()
+    shown = {"enabled": True, "disabled_reason": None,
+             "verified_at": when.astimezone(UTC).isoformat().replace("+00:00", "Z")}
+    return {**made, "endpoint": made["endpoint"] | shown}
+
+
 async def _new(client, auth, **body) -> dict:
     r = await _create(client, auth, **body)
     assert r.status_code == 201, r.text
-    return r.json()
+    return _verified(r.json())
 
 
 async def _row(db, endpoint_id) -> WebhookEndpoint | None:
@@ -74,7 +85,7 @@ async def test_the_secret_is_shown_once_and_the_url_never(client, db, business_u
     auth = await _session(client, business_user)
     r = await _create(client, auth, description="  My   CRM ", event_types=["run.failed", "run.completed", "run.failed"])
     assert r.status_code == 201 and r.headers["cache-control"] == "no-store"
-    issued = r.json()
+    issued = _verified(r.json())
     item, secret = issued["endpoint"], issued["secret"]
     assert (item["url_origin"], item["description"], item["event_types"], item["enabled"]) == (
         "https://hooks.example.com", "My CRM", ["run.completed", "run.failed"], True)
@@ -227,7 +238,10 @@ async def test_every_write_touches_only_the_columns_the_app_role_may(client, bus
 
     event.listen(Engine, "before_cursor_execute", record)
     try:
-        one = f"{_URL}/{(await _new(client, auth))['endpoint']['id']}"
+        endpoint = (await _create(client, auth)).json()["endpoint"]["id"]
+        one = f"{_URL}/{endpoint}"
+        assert (await client.post(f"{one}/verify", headers=auth,
+                                  json={"code": wh.verification_code(endpoint)})).status_code == 200
         for body in ({"enabled": False}, {"enabled": True}, {"description": "x", "event_types": ["run.failed"]}):
             assert (await client.patch(one, headers=auth, json=body)).status_code == 200
         assert (await client.post(f"{one}/rotate-secret", headers=auth,
@@ -240,7 +254,7 @@ async def test_every_write_touches_only_the_columns_the_app_role_may(client, bus
     written = {c for q in seen if q.startswith("UPDATE")
                for c in re.findall(r"(\w+)=", q.split(" SET ", 1)[1].split(" WHERE ", 1)[0])}
     assert written == {"description", "event_types", "enabled", "disabled_reason", "failing_since",
-                       "secret", "prev_secret", "prev_secret_expires_at"}
+                       "secret", "prev_secret", "prev_secret_expires_at", "verified_at"}
 
 
 async def test_a_subscription_change_cannot_stay_uncommitted_for_a_minute(client, business_user, monkeypatch):

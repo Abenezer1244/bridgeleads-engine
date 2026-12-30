@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from src.api.middleware.security import validate_outbound_webhook
+from src.utils.crypto import blind_index
 
 SECRET_PREFIX = "whsec_"
 
@@ -50,6 +51,12 @@ def event_body(event_type: str, created_at: datetime, data: dict) -> bytes:
     return json.dumps(
         {"type": event_type, "timestamp": created_at.astimezone(UTC).isoformat(), "data": data},
         separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+
+
+def verification_code(endpoint_id: str) -> str:
+    """What a test sent to an unverified endpoint carries, and its owner gives back. Derived,
+    not stored: neither the database nor the delivery history has it to leak."""
+    return blind_index(f"webhook-endpoint-proof:{uuid.UUID(str(endpoint_id))}")[:32]
 
 
 def check_url(url: str) -> None:
