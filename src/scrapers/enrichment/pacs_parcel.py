@@ -97,6 +97,9 @@ class PacsSite:
     # short id plus this suffix. Empty for every county without that evidence.
     land_suffix: str = ""
     short_id_len: int = 0
+    # Parcel ids start with a letter and the portal finds only the dashed spelling (Island,
+    # live 2026-12-29). Every other county keeps deferring a lettered id.
+    lettered: bool = False
 
     @property
     def source_key(self) -> str:
@@ -128,7 +131,8 @@ PACS_SITES: dict[str, PacsSite] = {
     "jefferson": PacsSite("jefferson", "https://trueweb.jeffcowa.us/propertyaccess/PropertySearch.aspx?cid=0", False),
     "grant": PacsSite("grant", "https://propertysearch.grantcountywa.gov/propertyaccess/PropertySearch.aspx?cid=10", True),
     "whatcom": PacsSite("whatcom", "https://property.whatcomcounty.us/propertyaccess/PropertySearch.aspx?cid=0", True),
-    "island": PacsSite("island", "https://assessor.islandcountywa.gov/propertyaccess/PropertySearch.aspx?cid=0", True),
+    "island": PacsSite("island", "https://assessor.islandcountywa.gov/propertyaccess/PropertySearch.aspx?cid=0", True,
+                       lettered=True),
     "chelan": PacsSite("chelan", "https://pacs.co.chelan.wa.us/PropertyAccess/PropertySearch.aspx?cid=91", True),
     # Vendor-hosted (cid=10); Geo IDs are 17 digits. No RCW 42.56.070 clause on the page (2026-11-12).
     "asotin": PacsSite("asotin", "https://propertysearch.trueautomation.com/PropertyAccess/PropertySearch.aspx?cid=10", False),
@@ -492,17 +496,17 @@ def _run_pass(county: str, parcel_ids: list[str], time_budget_s: float, parse, m
     unsupported = 0
     for pid in parcel_ids:
         key = normalize_pacs_parcel(pid)
-        if key is None and re.search(r"[A-Za-z]", str(pid or "")):
-            # A real id in a format this module cannot key (Island prints
-            # `R03213-049-3470`) was never asked about. It used to be recorded
-            # PARCEL_NOT_FOUND - a settled answer - with no request at all. It stays
-            # source_unavailable: deferred, not charged.
+        lettered = key is not None and key[0].isalpha()
+        if (lettered and not site.lettered) or (key is None and re.search(r"[A-Za-z]", str(pid or ""))):
+            # A real id in a format this site's search cannot take was never asked
+            # about. It used to be recorded PARCEL_NOT_FOUND - a settled answer - with no
+            # request at all. It stays source_unavailable: deferred, not charged.
             unsupported += 1
         elif key is None:
             out[pid] = make(PARCEL_NOT_FOUND)   # empty or all zeros: no parcel
         else:
             by_key.setdefault(key, []).append(pid)
-            q = query_digits(pid)
+            q = str(pid).strip() if lettered else query_digits(pid)
             if len(q) > len(queries.get(key, "")):
                 queries[key] = q
             lid = site.land_id(q)

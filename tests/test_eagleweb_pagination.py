@@ -9,6 +9,7 @@ served for the real portal host with page.route, so nothing reaches the network.
 import gzip
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -91,7 +92,7 @@ async def test_a_page_that_never_renders_mid_result_fails_loud_instead_of_ending
         await _run(lambda n: _NO_TABLE if n == 5 else _page(n))
 
 
-async def test_rows_the_extractor_skips_still_count_as_read():
+async def test_rows_the_extractor_skips_still_count_as_read(monkeypatch):
     """Island, week of 11/01/2026: 241 rows, 5 of them marriage affidavits whose summary
     has no MM/DD/YYYY date. They are not leads, but they were on the page, so the
     portal's total must still reconcile."""
@@ -103,6 +104,9 @@ async def test_rows_the_extractor_skips_still_count_as_read():
         body = gzip.decompress((island / f"page{n}.html.gz").read_bytes()).decode("utf-8")
         await route.fulfill(status=200, content_type="text/html", body=body)
 
+    # Island's parcel is read off each filing's detail page, which the fixture does not hold.
+    monkeypatch.setattr("src.scrapers.templates.eagleweb.safe_get",
+                        lambda url, **kw: SimpleNamespace(status_code=200, text="<html>Recording Date Parcel: </html>"))
     scraper = EagleWebScraper(f"https://{host}/recorder/web/", "island", "wa",
                               ["probate", "pre_foreclosure"], record_type="pre_foreclosure")
     async with scraper:

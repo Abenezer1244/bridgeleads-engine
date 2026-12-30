@@ -276,6 +276,30 @@ class TestResolve:
         assert out["ABC"].outcome == out["R03213-049-3470"].outcome == SOURCE_UNAVAILABLE
         assert log == []
 
+    def test_island_is_asked_with_its_letter_and_dashes(self, monkeypatch):
+        """Island's portal finds "R19999-123-4560" and nothing without the dashes (live
+        2026-12-29). Same digits under the other letter are another parcel."""
+        import sys
+
+        ours, other = "R19999-123-4560", "S1999-91-23456-0"
+        monkeypatch.setattr(sys.modules[__name__], "_SITE", pp.PACS_SITES["island"])
+        log = _serve(monkeypatch, {ours: _results([(ours, "7")]), other: _results([(ours, "7")])},
+                     {"7": _detail(["9 PINE RD <BR> LANGLEY, WA 98260"], geo=ours)})
+        out = pp.resolve_mailing("island", [ours, other])
+        assert [e for e in log if e[0] == "search"] == [("search", ours), ("search", other)]
+        assert out[ours].mailing_address == "9 PINE RD, LANGLEY, WA 98260"
+        assert out[other].outcome == pp.PARCEL_NOT_FOUND
+
+    def test_columbias_out_suffix_is_not_a_lettered_id(self, monkeypatch):
+        import sys
+
+        monkeypatch.setattr(sys.modules[__name__], "_SITE", pp.PACS_SITES["columbia"])
+        log = _serve(monkeypatch, {"1999990180000": _NONE_FOUND}, {})
+        monkeypatch.setattr(pp, "ownership_year", lambda url, html: None)
+        out = pp.resolve_mailing("columbia", ["1999990180000-OUT"])
+        assert ("search", "1999990180000") in log
+        assert out["1999990180000-OUT"].outcome == pp.PARCEL_NOT_FOUND
+
     def test_an_unknown_county_makes_no_request(self, monkeypatch):
         log = _serve(monkeypatch, {}, {})
         out = pp.resolve_mailing("pierce", [_PARCEL])
