@@ -230,6 +230,13 @@ def _edge_secrets() -> list[str]:
     ]
 
 
+def edge_secret_accepted(presented: list[str]) -> bool:
+    """Whether these X-BL-Edge-Secret values are exactly one, and one of ours."""
+    return len(presented) == 1 and any(
+        secrets.compare_digest(presented[0].encode(), s.encode()) for s in _edge_secrets()
+    )
+
+
 def _warn_edge(reason: str) -> None:
     # Bounded: a direct-to-origin flood must not flood the log. Never logs values.
     global _edge_last_warn
@@ -250,10 +257,7 @@ def _edge_client_ip(request: Request) -> str | None:
     presented = request.headers.getlist(EDGE_SECRET_HEADER)
     if not presented:
         return None
-    configured = _edge_secrets()
-    if len(presented) != 1 or not configured or not any(
-        secrets.compare_digest(presented[0].encode(), s.encode()) for s in configured
-    ):
+    if not edge_secret_accepted(presented):
         _warn_edge("edge secret presented but not accepted")
         return None
     values = request.headers.getlist(EDGE_CLIENT_IP_HEADER)

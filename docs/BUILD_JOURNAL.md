@@ -35,6 +35,25 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-29 — Launch follow-ups: edge-only setting, unstored exports, killed-worker tests, two county fixes
+
+**Built:** branch `fix/launch-followups`, no migration.
+- `EDGE_ONLY_MODE` (`off`, `report`, `enforce`): what to do with a request that lacks the edge secret. `/health` and `/ready` always answer.
+- Runs and batches no longer store a copy of their export. Nothing read it: every download is built from the database. The file is still built before billing, as a check. Files already stored are left alone.
+- `tests/test_worker_killed.py`: a real worker process is killed at four points of a run, then the production recovery runs. Leads and bill come out once every time.
+- **Clallam:** the page-size menu is found again. The portal dropped its `onchange`, the scraper stayed at 5 rows a page, and a week over 250 documents ran into the 50-page cap and failed. It also links the detail page from another cell now; without that link the parcel was never read and the lead was dropped. The same live week went from 0 leads to 1, with its parcel.
+- **King, unincorporated:** a case page that answers with Cloudflare's check stops that source at once instead of being asked three times. The check is not bypassed.
+
+**Tried / Decided:** moving scheduled tasks to a worker of their own was rehearsed locally with real workers: no task lost, none run twice. The order of steps is in `infra/scaling-guide.md`.
+
+**Failed / Blocked:** Douglas auction amounts: the county's free page prints none and the notice image is sold. Pillow still has no release that fixes CVE-2026-137940; next check 2027-01-12.
+
+**Facts learned:** a worker killed between queueing the email and recording it sends that email twice; the leads and the bill are not touched. Clallam's `history unreadable` in `type_health` was this page cap. A dropped lead leaves only an INFO line.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
+
+---
+
 ## 2026-12-28 — The health check tests the longest-unchecked record types first
 
 **Built:** branch `fix/canary-oldest-first`, no migration. The two routine slots of each hourly canary run are drawn from the eight (connector, type) pairs checked longest ago; they were drawn at random from all of them. A probe that runs out of time is stored as `unknown` with its check time and leaves the connector's status alone.
