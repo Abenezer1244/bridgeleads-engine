@@ -19,6 +19,20 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-30 — Skagit's parcel was glued to its map number
+
+**Built:** branch `fix/skagit-parcel-cell`, no migration. The results cell prints the parcel and, under it, the map number. `textContent` ran them together, so every Skagit parcel was wrong and none found an address. `innerText` keeps the line break and the parcel is read as `P` plus 4 to 6 digits. Live, 12/15 to 12/29 probate: 0 of 15 parcels found a property address before, all of them after. No customer had run Skagit, so nothing was delivered or billed with a wrong parcel.
+
+**Checked:** the six counties of #752, run read-only from the production worker (in memory, no job, nothing saved or billed). Whatcom, Skagit, Grant, Jefferson and Whitman return leads with parcels.
+
+**Failed / Blocked:** Grant's assessor portal does not answer from production either, and the county's own page still links the same address. Whatcom's assessor portal answers with its own "currently unavailable" page. Until they return, leads there have a property address and no mailing address.
+
+**Facts learned:** a lead count with "has a parcel" does not prove the parcel is right: look it up. Island posts December filings as "being processed" with no parcel; the parcel appears when the county indexes them (all November filings checked were indexed). Asotin's legal notices on nwmarket.com still end at 12-01. Skagit has no mailing address source.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
+
+---
+
 ## 2026-12-29 — Webhook addresses are verified; old security log rows can be deleted
 
 **Built:** two local branches, one on the other, plus a matching web branch.

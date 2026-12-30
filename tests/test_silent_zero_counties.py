@@ -399,9 +399,11 @@ def _skagit(record_type="pre_foreclosure", doc_types=None):
                                   [record_type], record_type=record_type, doc_types=doc_types)
 
 
-async def test_skagit_reads_a_search_with_exactly_one_result():
+# The county prints the map number under the parcel; glued on, no address was ever found.
+@pytest.mark.parametrize("cell", ["P999914", "P999914<br>9999-009-009-0099", "P999914<br>999999-9-009-0099"])
+async def test_skagit_reads_a_search_with_exactly_one_result(cell):
     cells = ["", "", "", "20261200000112/2/2026NOTICE OF DEFAULT", "DOE JANE Q", "EXAMPLE BANK NA", "", "",
-             "LOT 1", "P999914"]
+             "LOT 1", cell]
     html = ("<table><tr>" + "".join(f"<th>{h}</th>" for h in ["", "", "", "File", "Grantor", "Grantee", "Filer",
                                                              "Comment", "Legal", "Parcel"])
             + "</tr><tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr></table>")
