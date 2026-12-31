@@ -503,6 +503,26 @@ async def test_a_snohomish_strict_row_left_unheld_is_a_breach_and_unstamped_is_n
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("record_type", ["probate", "pre_foreclosure", "trustee_sale", "tax_delinquent"])
+async def test_an_asotin_strict_row_left_unheld_is_a_breach(db, business_user, record_type):
+    from src.api.lead_qualification import POLICY_ASOTIN_STRICT, stamp
+
+    cfg = await _config(db, business_user, record_type=record_type)
+    await db.execute(text("UPDATE scraper_configs SET county = 'asotin' WHERE id = :i"), {"i": cfg.id})
+    await db.commit()
+    job = await _job(db, business_user, cfg)
+    row = {"party_name": "JANE DOE", "parcel_id": "10040300100010000",
+           "property_address": "1 STRICT AVE, CLARKSTON, WA 99403",
+           "mailing_address": "PO BOX 1, CLARKSTON, WA 99403",
+           "enrichment_data": stamp({}, POLICY_ASOTIN_STRICT)}
+    short = {**row, "mailing_address": None}
+    await _row(db, job, business_user.id, row)                                    # qualified: fine
+    await _row(db, job, business_user.id, short, mark=NOT_QUALIFIED)              # held: fine
+    await _row(db, job, business_user.id, short)                                  # breach
+    assert _mine(_measure(qq.gate_invariants), job)["unheld_unqualified"] == {job: 1}
+
+
+@pytest.mark.asyncio
 async def test_outbound_work_on_an_unqualified_snohomish_copy_is_a_breach(monkeypatch, db, business_user, starter_user):
     monkeypatch.setattr(qq, "SNOHOMISH_ADDRESS_RULE_AT", qq.GATE_DEPLOYED_AT)
     cfg = await _config(db, business_user, record_type="tax_delinquent")
