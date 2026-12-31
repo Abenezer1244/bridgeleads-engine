@@ -154,6 +154,23 @@ async def test_rows_that_must_not_be_delivered_are_left_alone(db, business_user)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [None, "asotin_strict_v1"])
+async def test_an_asotin_strict_row_is_never_delivered_late(db, business_user, policy):
+    """A held Asotin lead waits for a later complete run: an address found by a sweep
+    releases a row without the policy, and never one that carries it."""
+    cfg = await _config(db, business_user)
+    job = await _job(db, business_user, cfg)
+    rid = await _held_row(db, business_user, job,
+                          ed={"qualification_policy": policy} if policy else None)
+    before = await _used(db, business_user)
+    await _recover(db, rid, situs=SITUS)
+    late.deliver_completed_held_rows()
+    released = policy is None
+    assert ((await _ed(db, rid)).get(DELIVERY_EXCLUDED_KEY) is None) is released
+    assert await _used(db, business_user) == before + (1 if released else 0)
+
+
+@pytest.mark.asyncio
 async def test_no_quota_left_keeps_it_held(db, business_user):
     cfg = await _config(db, business_user)
     job = await _job(db, business_user, cfg)
