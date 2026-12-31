@@ -49,6 +49,7 @@ from sqlalchemy import text
 from src.api.lead_actionability import delivery_excluded_sql, not_qualified_excluded_sql
 from src.api.lead_qualification import (
     ASOTIN_STRICT_TYPES,
+    BENTON_STRICT_TYPES,
     HOLD_KEY,
     OWNER_SOURCE_BY_SOURCE,
     POLICIES,
@@ -100,6 +101,7 @@ _CV_JOBS = ("JOIN jobs j ON j.id = r.job_id "
 _POLICY_SUBJECT = (f"(r.enrichment_data->>'{POLICY_KEY}' IN "
                    f"({', '.join(repr(p) for p in POLICIES)}))")
 _ASOTIN_TYPES = ", ".join(repr(t) for t in ASOTIN_STRICT_TYPES)
+_BENTON_TYPES = ", ".join(repr(t) for t in BENTON_STRICT_TYPES)
 _SNOHOMISH_TYPES = ", ".join(repr(t) for t in (*SNOHOMISH_NTS_TYPES, SNOHOMISH_TAX_TYPE))
 # The monitor judges finished runs by TODAY's rule. snohomish_v1 counted an all-UNKNOWN
 # address as present until 2026-12-01 (owner decision that day), so a Snohomish run is
@@ -112,7 +114,9 @@ _POLICY_JOBS = ("JOIN jobs j ON j.id = r.job_id "
                 "(sc.record_type = 'code_violation' OR (lower(btrim(sc.county)) = 'snohomish' "
                 f"AND sc.record_type IN ({_SNOHOMISH_TYPES}) "
                 "AND j.started_at >= :snoho_rule_at) "
-                # Asotin runs hold their own rows; runs before the policy carry no stamp.
+                # Asotin and Benton runs hold their own rows; runs before the policy carry no stamp.
+                "OR (lower(btrim(sc.county)) = 'benton' AND upper(btrim(sc.state)) = 'WA' "
+                f"AND sc.record_type IN ({_BENTON_TYPES})) "
                 "OR (lower(btrim(sc.county)) = 'asotin' AND upper(btrim(sc.state)) = 'WA' "
                 f"AND sc.record_type IN ({_ASOTIN_TYPES})))")
 # Held at delivery: the hold mark, or (live) an unqualified snohomish_v1 prior-run copy,

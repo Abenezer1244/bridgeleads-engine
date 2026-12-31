@@ -66,6 +66,7 @@ from src.api.lead_actionability import (
 )
 from src.api.lead_qualification import (
     POLICY_ASOTIN_STRICT,
+    POLICY_BENTON_STRICT,
     POLICY_CODE_VIOLATION,
     POLICY_KEY,
     POLICY_KING_STRICT,
@@ -137,7 +138,8 @@ _HELD_CV = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
 # (phase 2d); never an asotin_strict_v1 row, which only a later complete run delivers; and a no-address mark on one must not deliver it under this rule (Codex 2b-ii).
 _HELD_NO_ADDRESS = (f"r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}' "
                     f"AND COALESCE(r.enrichment_data->>'{POLICY_KEY}', '') "
-                    f"NOT IN ('{POLICY_SNOHOMISH}', '{POLICY_KING_STRICT}', '{POLICY_ASOTIN_STRICT}')")
+                    f"NOT IN ('{POLICY_SNOHOMISH}', '{POLICY_KING_STRICT}', '{POLICY_ASOTIN_STRICT}', "
+                    f"'{POLICY_BENTON_STRICT}')")
 # A Snohomish row snohomish_v1 held (any of its record types): qualified_sql decides it.
 _HELD_SNOHOMISH = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
                    f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
@@ -150,9 +152,14 @@ _HELD_KING_TAX = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_TAX_OWNER
 _HELD_KING_STRICT = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_STRICT}' "
                      f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' "
                      f"IN ('{NOT_QUALIFIED}', '{NO_ADDRESS}')")
+#   * a Benton row benton_strict_v1 held (whichever mark it carries), once the mailing sweep
+#     completes it (BENTON_STRICT_LATE_DELIVERY_ENABLED).
+_HELD_BENTON = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_BENTON_STRICT}' "
+                f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' "
+                f"IN ('{NOT_QUALIFIED}', '{NO_ADDRESS}')")
 _NOT_LATE = f"(r.enrichment_data -> '{LATE_KEY}') IS NULL"
 _HELD = (f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH} OR {_HELD_KING_TAX} "
-         f"OR {_HELD_KING_STRICT}) "
+         f"OR {_HELD_KING_STRICT} OR {_HELD_BENTON}) "
          f"AND {_NOT_LATE}")
 # The column is json. A document jsonb would reject (a \u0000 escape, a number past
 # numeric's range) makes every json -> / ->> on it raise, and would fail the jsonb write
@@ -202,6 +209,7 @@ def _eligible(record_type: str) -> str:
             f"AND ((CAST(:cv_on AS boolean) AND {record_type} = 'code_violation' AND {_HELD_CV}) "
             f"  OR (CAST(:kt_on AS boolean) AND {record_type} = 'tax_delinquent' AND {_HELD_KING_TAX}) "
             f"  OR (CAST(:ks_on AS boolean) AND {_HELD_KING_STRICT}) "
+            f"  OR (CAST(:bn_on AS boolean) AND {_HELD_BENTON}) "
             f"  OR (CAST(:na_on AS boolean) AND {record_type} <> 'code_violation' "
             f"      AND {_HELD_NO_ADDRESS} AND {address_actionable_sql('r')}) "
             f"  OR (CAST(:sn_on AS boolean) AND {_HELD_SNOHOMISH}))")
@@ -335,6 +343,7 @@ def _rule_params() -> dict:
             "na_on": bool(settings.NO_ADDRESS_LATE_DELIVERY_ENABLED),
             "sn_on": bool(settings.SNOHOMISH_LATE_DELIVERY_ENABLED),
             "ks_on": bool(settings.KING_STRICT_LATE_DELIVERY_ENABLED),
+            "bn_on": bool(settings.BENTON_STRICT_LATE_DELIVERY_ENABLED),
             "kf_on": bool(settings.KING_FILING_ID_DEDUP),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date())}
 
@@ -353,12 +362,12 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
         raise
     except Exception as exc:  # noqa: BLE001 -- those rows stay hidden and are asked again next tick
         _logger.warning("Filings waiting on another run not settled: %s", type(exc).__name__)
-    if not any(switches[s] for s in ("cv_on", "na_on", "sn_on", "kt_on", "ks_on")):
+    if not any(switches[s] for s in ("cv_on", "na_on", "sn_on", "kt_on", "ks_on", "bn_on")):
         # No new delivery or charge; rows already delivered still get their contact
         # request, dialer decision and notice below (Codex, phase 2).
         stats["skipped"] = ("CV_LATE_DELIVERY_ENABLED, NO_ADDRESS_LATE_DELIVERY_ENABLED, "
-                            "SNOHOMISH_LATE_DELIVERY_ENABLED, KING_TAX_LATE_DELIVERY_ENABLED "
-                            "and KING_STRICT_LATE_DELIVERY_ENABLED "
+                            "SNOHOMISH_LATE_DELIVERY_ENABLED, KING_TAX_LATE_DELIVERY_ENABLED, "
+                            "KING_STRICT_LATE_DELIVERY_ENABLED and BENTON_STRICT_LATE_DELIVERY_ENABLED "
                             "are off")
         return {**stats, **_after_delivery()}
     from src.privacy.authorize import RuleSnapshotError, load_rule_snapshot
@@ -842,10 +851,11 @@ def _deliver_one(db, row, privacy, switches, fresh_tax=None) -> str:
                            # hold, or the qualification policy that held it (code
                            # violations, snohomish_v1 or king_tax_owner_v1), read from
                            # the locked row.
-                           "policy": (NO_ADDRESS if locked.held == NO_ADDRESS and locked.policy != POLICY_KING_STRICT
+                           "policy": (NO_ADDRESS if locked.held == NO_ADDRESS
+                                      and locked.policy not in (POLICY_KING_STRICT, POLICY_BENTON_STRICT)
                                       else locked.policy
                                       if locked.policy in (POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER,
-                                                       POLICY_KING_STRICT)
+                                                       POLICY_KING_STRICT, POLICY_BENTON_STRICT)
                                       else POLICY_CODE_VIOLATION),
                            # Announced by notify_late_deliveries, exactly once.
                            "notified": False}}

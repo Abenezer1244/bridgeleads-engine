@@ -62,8 +62,20 @@ POLICY_KING_STRICT = "king_strict_v1"
 # address and a mailing address, judged after enrichment (tasks/asotin-completion.md).
 POLICY_ASOTIN_STRICT = "asotin_strict_v1"
 ASOTIN_STRICT_TYPES = ("probate", "pre_foreclosure", "trustee_sale", "tax_delinquent")
+# Benton County, WA: an official reference, a parcel the assessor's current roll carries, an
+# owner, a property address and a mailing address. Stamped only while
+# settings.BENTON_STRICT_QUALIFICATION is on.
+POLICY_BENTON_STRICT = "benton_strict_v1"
+BENTON_STRICT_TYPES = ("probate", "death_certificate", "pre_foreclosure", "trustee_sale",
+                       "tax_delinquent")
 POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER, POLICY_KING_STRICT,
-            POLICY_ASOTIN_STRICT)
+            POLICY_ASOTIN_STRICT, POLICY_BENTON_STRICT)
+# What the assessor answered about a row's own parcel: {source, parcel, outcome, checked_at}.
+# "found" and "none" (no mailing printed) are pages that named the parcel.
+ASSESSOR_LOOKUP_KEY = "assessor_lookup"
+BENTON_LOOKUP_SOURCE = "pacs_benton"
+_ON_ROLL = ("found", "none")
+_OFF_ROLL = ("parcel_not_found", "parcel_mismatch")
 KING_FORECLOSURE_TYPES = ("pre_foreclosure", "trustee_sale")
 KING_STRICT_TYPES = ("probate", "death_certificate", *KING_FORECLOSURE_TYPES, "tax_delinquent")
 KING_EVIDENCE_SOURCE = "king_parcel_owners"
@@ -129,6 +141,8 @@ _ALIAS_RE = re.compile(r"[a-z_][a-z0-9_]*")
 _PARCEL_RE = re.compile(r"[0-9]{10}")
 # A Snohomish parcel is 14 digits (leading zeros kept).
 _SNOHOMISH_PIN_RE = re.compile(r"[0-9]{14}")
+# A Benton parcel is 15 digits (leading zeros kept).
+_BENTON_PARCEL_RE = re.compile(r"[0-9]{15}")
 _HAS_ALNUM = re.compile(r"[A-Za-z0-9]")
 
 
@@ -136,6 +150,12 @@ def asotin_strict_applies(county: Any, record_type: Any, state: Any) -> bool:
     """asotin_strict_v1 applies to new rows of this run."""
     return ((county or "").strip().lower() == "asotin" and (state or "").strip().upper() == "WA"
             and record_type in ASOTIN_STRICT_TYPES)
+
+
+def benton_strict_applies(county: Any, record_type: Any, state: Any) -> bool:
+    """benton_strict_v1 covers this run's county and type (the switch is the caller's)."""
+    return ((county or "").strip().lower() == "benton" and (state or "").strip().upper() == "WA"
+            and record_type in BENTON_STRICT_TYPES)
 
 
 def policy_of(enrichment_data: Any) -> str | None:
@@ -348,6 +368,34 @@ def _asotin_reasons(row: Any) -> list[str]:
     return reasons
 
 
+def _benton_reference(ed: dict) -> bool:
+    """The recording, trustee-sale or tax-account number the lead came from."""
+    notice = ed.get("nts_source")
+    return (_case_ref(ed.get("instrument_number")) or _case_ref(ed.get("account_number"))
+            or (isinstance(notice, dict) and _case_ref(notice.get("ts_number"))))
+
+
+def _benton_reasons(row: Any, ed: dict) -> list[str]:
+    parcel = (_str(_field(row, "parcel_id")) or "").strip(_TRIM)
+    lookup = ed.get(ASSESSOR_LOOKUP_KEY)
+    lookup = lookup if isinstance(lookup, dict) else {}
+    on_roll = (_str(lookup.get("source")) == BENTON_LOOKUP_SOURCE
+               and _str(lookup.get("parcel")) == parcel
+               and _str(lookup.get("outcome")) in _ON_ROLL)
+    reasons: list[str] = []
+    if not (parcel.isascii() and _BENTON_PARCEL_RE.fullmatch(parcel) and on_roll):
+        reasons.append(PARCEL_UNRESOLVED)
+    if not _usable(_str(_field(row, "party_name"))):
+        reasons.append(MISSING_OWNER)
+    if not _known_address(_str(_field(row, "property_address"))):
+        reasons.append(MISSING_PROPERTY_ADDRESS)
+    if not _known_address(_str(_field(row, "mailing_address"))):
+        reasons.append(MAILING_UNRESOLVED)
+    if not _benton_reference(ed):
+        reasons.append(INVALID_CASE_DATA)
+    return reasons
+
+
 def qualification_reasons(row: Any) -> list[str]:
     """Why a subject row is not a deliverable lead; [] when it qualifies or is not subject."""
     ed = _field(row, "enrichment_data")
@@ -362,6 +410,8 @@ def qualification_reasons(row: Any) -> list[str]:
         return _king_reasons(row, ed)
     if policy == POLICY_ASOTIN_STRICT:
         return _asotin_reasons(row)
+    if policy == POLICY_BENTON_STRICT:
+        return _benton_reasons(row, ed)
     reasons: list[str] = []
     expected_owner_source = OWNER_SOURCE_BY_SOURCE.get(_str(ed.get("source")) or "")
     if expected_owner_source is None:
@@ -464,6 +514,16 @@ def qualification_state(row: Any) -> str | None:
         # Only a mailing address can still arrive (the mailing sweep; a later run delivers it).
         return (ENRICHMENT_PENDING if reasons == [MAILING_UNRESOLVED] and not _mailing_ended(ed)
                 else NOT_QUALIFIED_STATE)
+    if policy == POLICY_BENTON_STRICT:
+        # The mailing sweep asks the assessor again: it can bring the mailing address and the
+        # proof that the parcel is on the roll, nothing else.
+        parcel = (_str(_field(row, "parcel_id")) or "").strip(_TRIM)
+        lookup = ed.get(ASSESSOR_LOOKUP_KEY)
+        off_roll = isinstance(lookup, dict) and _str(lookup.get("outcome")) in _OFF_ROLL
+        waiting = (set(reasons) <= {PARCEL_UNRESOLVED, MAILING_UNRESOLVED}
+                   and MAILING_UNRESOLVED in reasons and not off_roll and not _mailing_ended(ed)
+                   and _BENTON_PARCEL_RE.fullmatch(parcel) is not None)
+        return ENRICHMENT_PENDING if waiting else NOT_QUALIFIED_STATE
     if policy == POLICY_SNOHOMISH:
         # Evidence still to come (or a mailing the recovery sweep can find): retryable.
         return (ENRICHMENT_PENDING if set(reasons) <= {OWNER_PENDING, MAILING_UNRESOLVED}
@@ -542,6 +602,36 @@ def _asotin_checks_sql(alias: str) -> str:
         _usable_sql(f"{alias}.party_name"),
         _known_address_sql(f"{alias}.property_address"),
         _known_address_sql(f"{alias}.mailing_address"),
+    ))
+
+
+def _benton_checks_sql(alias: str) -> str:
+    """The benton_strict_v1 checks (the SQL twin of _benton_reasons returning []). No regex
+    braces: callers run this through str.format."""
+    ed = f"{alias}.enrichment_data"
+    lookup = f"({ed} -> '{ASSESSOR_LOOKUP_KEY}')"
+    parcel = _btrim(f"{alias}.parcel_id")
+
+    def lookup_str(field: str) -> str:
+        return f"json_typeof({lookup}->'{field}') = 'string' AND {lookup}->>'{field}' COLLATE \"C\""
+
+    def reference(doc: str, key: str) -> str:
+        return (f"COALESCE(json_typeof({doc}->'{key}') IN ('string', 'number') "
+                f"AND {_usable_sql(f'({doc}->>{key!r})')}, false)")
+
+    notice = f"({ed} -> 'nts_source')"
+    outcomes = ", ".join(f"'{o}'" for o in _ON_ROLL)
+    return " AND ".join((
+        f"(length({parcel}) = 15 AND {parcel} COLLATE \"C\" ~ '^[0-9]+$')",
+        f"json_typeof({lookup}) = 'object'",
+        f"({lookup_str('source')} = '{BENTON_LOOKUP_SOURCE}')",
+        f"({lookup_str('parcel')} = {parcel})",
+        f"({lookup_str('outcome')} IN ({outcomes}))",
+        _usable_sql(f"{alias}.party_name"),
+        _known_address_sql(f"{alias}.property_address"),
+        _known_address_sql(f"{alias}.mailing_address"),
+        f"({reference(ed, 'instrument_number')} OR {reference(ed, 'account_number')} "
+        f"OR (json_typeof({notice}) = 'object' AND {reference(notice, 'ts_number')}))",
     ))
 
 
@@ -635,6 +725,7 @@ def qualified_sql(alias: str) -> str:
             f"OR ({policy} = '{POLICY_SNOHOMISH}' AND COALESCE(({_snohomish_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_STRICT}' AND COALESCE(({_king_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_ASOTIN_STRICT}' AND COALESCE(({_asotin_checks_sql(alias)}), false)) "
+            f"OR ({policy} = '{POLICY_BENTON_STRICT}' AND COALESCE(({_benton_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_TAX_OWNER}' "
             f"AND COALESCE({_usable_sql(f'{alias}.party_name')}, false)))")
 

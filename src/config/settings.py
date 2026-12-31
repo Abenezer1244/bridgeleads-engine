@@ -459,6 +459,13 @@ class Settings(BaseSettings):
     # already stamped stay under the policy.
     KING_STRICT_QUALIFICATION: bool = False
     KING_STRICT_LATE_DELIVERY_ENABLED: bool = False
+    # Benton strict qualification (src/api/lead_qualification.py benton_strict_v1): a Benton
+    # lead is delivered and billed only with an official reference, a parcel on the assessor's
+    # current roll, an owner, a property address and a mailing address; the rest are held. A
+    # billing change that waits for the owner. LATE_DELIVERY delivers and bills a held row once
+    # the mailing sweep completes it. Rows already stamped stay under the policy.
+    BENTON_STRICT_QUALIFICATION: bool = False
+    BENTON_STRICT_LATE_DELIVERY_ENABLED: bool = False
     # Reads King's Certificate of Delinquency (kingcounty.gov) to label a tax lead as in
     # foreclosure. OFF until the county permits it: its website terms bar commercial use
     # without written permission.

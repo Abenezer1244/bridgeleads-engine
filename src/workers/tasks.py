@@ -22,8 +22,10 @@ from src.api.lead_actionability import (
 )
 from src.api.lead_qualification import (
     POLICY_ASOTIN_STRICT,
+    POLICY_BENTON_STRICT,
     POLICY_KING_TAX_OWNER,
     asotin_strict_applies,
+    benton_strict_applies,
 )
 from src.api.lead_qualification import stamp as stamp_qualification_policy
 from src.api.lead_qualification import stamp_snohomish as stamp_snohomish_policy
@@ -805,6 +807,14 @@ def _snohomish_strict(config) -> bool:
 
     return bool(_settings.SNOHOMISH_STRICT_QUALIFICATION) and applies(
         config.county, config.record_type)
+
+
+def _benton_strict(config) -> bool:
+    """New rows of this run are stamped benton_strict_v1 (switch on, a Benton type)."""
+    from src.config import settings as _settings
+
+    return bool(_settings.BENTON_STRICT_QUALIFICATION) and benton_strict_applies(
+        config.county, config.record_type, config.state)
 
 
 # A job whose account already runs its share of the slots is offered again this
@@ -1836,6 +1846,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
             instruments=[(rec.enrichment_data or {}).get("instrument_number") for rec in records if rec.parcel_id],
         )
 
+        _benton_policy = _benton_strict(config)   # read once: one run, one rule
         batch_size = 1000
         _saved_keys: set[str] = set()
         for i in range(0, len(records), batch_size):
@@ -1894,6 +1905,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 # Its own statement: a probate row already took the subtype branch above.
                 if asotin_strict_applies(config.county, config.record_type, config.state):
                     _enrichment = stamp_qualification_policy(_enrichment, POLICY_ASOTIN_STRICT)
+                elif _benton_policy:
+                    _enrichment = stamp_qualification_policy(_enrichment, POLICY_BENTON_STRICT)
                 rows.append({
                     "id": str(_uuid.uuid4()),
                     "job_id": job_id,
@@ -2589,6 +2602,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # are held as not qualified too (never as no_address, which late delivery could
         # release without an owner check).
         _asotin_policy = asotin_strict_applies(config.county, config.record_type, config.state)
+        # Held by the stamp, not the switch: a retry after a switch flip keeps its rows' rule.
+        _benton_run = benton_strict_applies(config.county, config.record_type, config.state)
         _is_policy = _is_cv or _snoho_policy
         _held = 0
         _owner_held = 0
@@ -2601,11 +2616,11 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 # King tax: rows with an address but no owner yet are held as not
                 # qualified (only stamped rows are subject; owner, 2026-11-30).
                 # An Asotin row must also have its owner, parcel and both addresses.
-                if (_king_policy or _asotin_policy
+                if (_king_policy or _asotin_policy or _benton_run
                         or is_king_tax(config.county, config.record_type)):
                     _owner_held = mark_not_qualified_rows(
                         db, job_id=job_id, user_id=str(job.user_id))
-                if _asotin_policy:       # its log line covers every row held, either way
+                if _asotin_policy or (_benton_run and _benton_policy):       # its log line covers every row held, either way
                     _owner_held += _no_address_held
             db.commit()
         except Exception as exc:
@@ -2649,6 +2664,14 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
                 "delivered and not billed, because the owner, the parcel, the property address "
                 "or the mailing address is missing.",
+                db=db,
+            )
+        elif _benton_run and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
+                "delivered and not billed, because the owner, the county parcel, the property "
+                "address, the mailing address or the county reference could not be confirmed.",
                 db=db,
             )
         if _held and _snoho_policy:
