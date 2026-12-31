@@ -49,6 +49,9 @@ _logger = setup_logger("scraper.template.laserfiche")
 # Cowlitz renamed it from "Search" about 2026-12-10.
 _SEARCH_NAME = "SearchAuditorsPublicRecords"
 _LISTING_TIMEOUT_S = 30
+# Pause before asking again, times the attempt: the portal's bad spells last longer than a
+# polite delay, so tries a second apart all land in the same one.
+_RETRY_PAUSE_S = 10
 
 _DOC_TYPE_MAP = {
     # Bare "ESTATE" is excluded — it whole-word-matches "REAL ESTATE
@@ -360,15 +363,18 @@ class LaserficheWebLinkScraper(BridgeScraper):
 
     async def _persist(self, read, arg):
         """``await read(arg)``, asked again when it fails. The portal at times never draws a
-        day's results or a document's properties (live 2026-12-26). Each read starts from its
-        own page load, so a repeat is a clean one; the last failure fails the run."""
+        day's results or a document's properties (live 2026-12-26): its listing request is
+        left unanswered (1 in 6 loads, live 2026-12-31). A repeat waits, then runs in a new
+        browser session, since the server queues a session's requests behind the stuck one.
+        The last failure fails the run."""
         for attempt in range(1, settings.MAX_RETRIES):
             try:
                 return await read(arg)
             except ScraperExecutionError as exc:
                 _logger.warning("Laserfiche %s: %s; asking again (%d/%d)", self.county,
                                 exc.reason, attempt + 1, settings.MAX_RETRIES)
-                await self.polite_delay()
+                await asyncio.sleep(_RETRY_PAUSE_S * attempt)
+                await self.reset_context()
         return await read(arg)
 
     async def _read_day(self, day: str) -> list[dict]:
@@ -450,7 +456,8 @@ class LaserficheWebLinkScraper(BridgeScraper):
             body = await self.page.inner_text("body")
             raise self._fail(
                 f"results count never appeared (block marker: {detect_block(body) or 'none'}; "
-                f"body {len(body)} chars)", date_from, date_to,
+                f"body {len(body)} chars; listing request "
+                f"{'unanswered' if pending else 'not open'})", date_from, date_to,
             )
         _logger.info("Search %s-%s returned %d total results", date_from, date_to, total)
         if total == 0:

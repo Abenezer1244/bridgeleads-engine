@@ -407,12 +407,35 @@ async def test_a_slow_portal_is_read_whole_day_after_day(page):
 @pytest.mark.asyncio
 async def test_rows_the_portal_never_serves_fail_the_day(page, monkeypatch):
     monkeypatch.setattr("src.scrapers.templates.laserfiche_weblink._LISTING_TIMEOUT_S", 1)
+    monkeypatch.setattr("src.scrapers.templates.laserfiche_weblink._RETRY_PAUSE_S", 0)
     s = await _serve_portal(page, {"11/12/2026": 97}, delay_s=6)
+
+    async def same_page():  # this test's page is served above; a new session would lose it
+        pass
+
+    s.reset_context = same_page
     before = _listener_counts(page)
     with pytest.raises(ScraperExecutionError, match="not served within 1s for 11/12/2026"):
         await s._collect("11/12/2026", "11/12/2026")
     assert _listener_counts(page) == before
     await page.unroute_all(behavior="ignoreErrors")
+
+
+def _new_sessions(monkeypatch, s) -> list:
+    """Record each retry's pause and new browser session instead of waiting."""
+    from src.scrapers.templates import laserfiche_weblink as lw
+
+    steps: list = []
+
+    async def pause(seconds):
+        steps.append(seconds)
+
+    async def reset():
+        steps.append("new session")
+
+    monkeypatch.setattr(lw.asyncio, "sleep", pause)
+    monkeypatch.setattr(s, "reset_context", reset)
+    return steps
 
 
 async def test_a_day_the_portal_never_drew_is_asked_for_again_then_fails(monkeypatch):
@@ -422,8 +445,7 @@ async def test_a_day_the_portal_never_drew_is_asked_for_again_then_fails(monkeyp
     asked: list[str] = []
     s = _FixturePortal({})
 
-    async def no_wait():
-        pass
+    steps = _new_sessions(monkeypatch, s)
 
     async def search(day, _to, answers_on=2):
         asked.append(day)
@@ -431,24 +453,27 @@ async def test_a_day_the_portal_never_drew_is_asked_for_again_then_fails(monkeyp
             raise s._fail("results count never appeared", day, day)
         return 1, [{"date": day}]
 
-    monkeypatch.setattr(s, "polite_delay", no_wait)
     monkeypatch.setattr(s, "_search", search)
     assert [r["date"] for r in await s._collect("12/20/2026", "12/21/2026")] == ["12/20/2026", "12/21/2026"]
     assert len(asked) == 4
+    assert steps == [10, "new session", 10, "new session"]
 
     asked.clear()
+    steps.clear()
     monkeypatch.setattr(s, "_search", lambda d, t: search(d, t, answers_on=99))
     with pytest.raises(ScraperExecutionError, match="results count never appeared"):
         await s._collect("12/20/2026", "12/21/2026")
     assert asked == ["12/20/2026"] * settings.MAX_RETRIES
+    # A bad spell outlasts tries a second apart, and the server queues a session's requests
+    # behind its stuck one (live 2026-12-31): each retry waits longer, in a new session.
+    assert steps == [10, "new session", 20, "new session"]
 
 
 async def test_a_document_that_never_settled_is_opened_again(monkeypatch):
     opened: list[str] = []
     s = _FixturePortal({})
 
-    async def no_wait():
-        pass
+    steps = _new_sessions(monkeypatch, s)
 
     async def read(row):
         opened.append(row["afn"])
@@ -456,6 +481,6 @@ async def test_a_document_that_never_settled_is_opened_again(monkeypatch):
             raise s._fail("entry properties never settled")
         return {"Rec Doc AFN": [row["afn"]]}
 
-    monkeypatch.setattr(s, "polite_delay", no_wait)
     assert await s._persist(read, {"afn": "1-0"}) == {"Rec Doc AFN": ["1-0"]}
     assert opened == ["1-0", "1-0"]
+    assert steps == [10, "new session"]
