@@ -532,3 +532,39 @@ async def test_each_document_is_opened_in_its_own_session(monkeypatch):
     for n in (1, 2):
         await type(s).__mro__[1]._read_entry(s, {"afn": f"{n}", "href": f"DocView.aspx?id={n}"})
     assert steps == ["new session", "DocView.aspx?id=1", "new session", "DocView.aspx?id=2"]
+
+
+_SIGN_IN = '<h1>Sign In</h1><input name="user"><input type="password">'
+
+
+@pytest.mark.parametrize("shown, seen", [
+    (_SIGN_IN, "search form unusable"),                         # instead of the search form
+    ("<input id='SearchAuditorsPublicRecords_Input0'><input id='SearchAuditorsPublicRecords_Input0_end'>"
+     "<input type='submit' value='Submit' onclick='document.body.innerHTML = document.querySelector(\"template\")"
+     f".innerHTML'><template>{_SIGN_IN}</template>", "results count never appeared"),   # instead of results
+])
+async def test_a_login_page_in_place_of_the_portal_fails_the_run(page, monkeypatch, shown, seen):
+    """A sign-in page is neither zero results nor something to get past."""
+    async def handle(route):
+        await route.fulfill(body=shown, content_type="text/html")
+
+    await page.route("**/*", handle)
+    page.set_default_timeout(1_500)
+    s = _on(page)
+    s.navigate = page.goto
+    _new_sessions(monkeypatch, s)
+    monkeypatch.setattr(page, "wait_for_timeout", _no_wait)
+    with pytest.raises(ScraperExecutionError, match=seen):
+        await s._collect("11/12/2026", "11/12/2026")
+    assert "Sign In" in await page.inner_text("body")
+
+
+async def _no_wait(_ms) -> None:
+    pass
+
+
+async def test_a_row_without_a_recording_number_fails_the_run(monkeypatch):
+    s = _scraper("pre_foreclosure")
+    _new_sessions(monkeypatch, s)
+    with pytest.raises(ScraperExecutionError, match="has no recording number"):
+        await s._read_entry(_row("Notice Of Trustees Sale", afn=" "))

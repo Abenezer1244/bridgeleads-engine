@@ -606,6 +606,8 @@ class LaserficheWebLinkScraper(BridgeScraper):
         href = row.get("href") or ""
         if "DocView.aspx" not in href:
             raise self._fail(f"result row {row.get('afn') or '?'} has no document link")
+        if not (row.get("afn") or "").strip():   # nothing to check the opened entry against
+            raise self._fail(f"a {row.get('doc_type') or 'result'} row has no recording number")
         # Each document in its own session: the viewer keeps requests open after its page is
         # read, and the next page waits behind them (live 2026-12-31: 1 of 8 hung in one
         # session, 0 of 8 in new ones).

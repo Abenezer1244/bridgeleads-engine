@@ -123,6 +123,9 @@ def test_the_deliverable_filing_of_a_group_is_elected():
     ({"DOE JANE A"}, "DOE JANE", "verified"),
     ({"DOE JOHN & JANE"}, "ROE ANN / DOE JOHN", "verified"),
     ({"ACME HOLDINGS LLC"}, "Acme Holdings, LLC", "verified"),
+    ({"DOE FAMILY TRUST"}, "DOE FAMILY TRUST", "verified"),
+    ({"DOE JANE LIVING TRUST"}, "DOE JANE", "different"),   # a trust in her name is for review, never assumed
+    ({"STATE OF WASHINGTON"}, "DOE JANE", "different"),
     ({"BUYER BRENDA"}, "DOE JANE", "different"),
     ({"DOE MARY"}, "DOE JANE", "different"),          # a surname alone is not the person
     ({"DOE JANE", "BUYER BRENDA"}, "DOE JANE", "several"),
