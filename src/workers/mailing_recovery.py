@@ -493,12 +493,25 @@ def _apply(db, by_parcel: dict, parcels: list[str], enriched: dict, stats: dict)
                        # that lacked it is part of that proof.
                        snapshot=(data.get("snapshot")
                                  if mailing or outcome == "parcel_not_found" else None),
-                       extra=_owner_keys(row, data.get("owner_name") if mailing else None))
+                       extra=(_owner_keys(row, data.get("owner_name")) | _clark_verdict(
+                           row, data.get("owner_of_record"))) if mailing else None)
 
         _key = {"found": "found", "none": "none", "parcel_not_found": "none",
                 "parcel_mismatch": "parcel_mismatch",
                 "identity_unverified": "unverified"}.get(outcome, "errors")
         stats[_key] = stats.get(_key, 0) + 1
+
+
+def _clark_verdict(row, owner: str | None) -> dict:
+    """clark_strict_v1's owner verdict, from the page that gave the address; {} for a row
+    outside that policy (``owner`` is only ever read from Clark's page)."""
+    from src.api.lead_qualification import POLICY_CLARK_STRICT, policy_of
+    from src.workers.clark_owner_evidence import judge
+
+    if owner is None or policy_of(row.enrichment_data) != POLICY_CLARK_STRICT:
+        return {}
+    return judge(party_name=row.party_name, parcel_id=row.parcel_id, record_type=row.record_type,
+                 enrichment_data=row.enrichment_data, owner=owner)
 
 
 def _owner_keys(row, owner: str | None) -> dict:
@@ -778,6 +791,8 @@ def recover_deferred_gis_mailing() -> dict:
                     "source": row.get("mailing_source"),
                     # The assessor's current owner, when the source names it (PACS).
                     "owner_name": row.get("owner_name"),
+                    # The owner Clark's page names: judged below, never stored.
+                    "owner_of_record": row.get("owner_of_record"),
                 }
             stats["parcels"] += len(attempted)
             _apply(db, by_parcel, attempted, enriched, stats)
@@ -796,6 +811,9 @@ def run_mailing_recovery_tick() -> dict:
     """
     king = {"candidates": 0, "parcels": 0, "unreached": 0, "found": 0, "none": 0,
             "unverified": 0, "errors": 0, "skipped": ""}
+    from src.scrapers.enrichment.clark_pic import CALL_BUDGET_S
+    from src.workers.clark_owner_evidence import recheck_waiting
+
     lock = _acquire_single_flight()
     if lock is None:
         king["skipped"] = "another tick is running"
@@ -810,6 +828,13 @@ def run_mailing_recovery_tick() -> dict:
             gis = recover_deferred_gis_mailing()
         except Exception as exc:  # noqa: BLE001 -- must not block the King tick
             _logger.warning("GIS mailing recovery tick failed: %s", str(exc)[:160])
+        # Clark rows that have their address but no usable owner verdict: same paced reader,
+        # only while a whole call still fits in the tick.
+        if deadline - time.monotonic() > CALL_BUDGET_S:
+            try:
+                recheck_waiting()
+            except Exception as exc:  # noqa: BLE001 -- must not block the King tick
+                _logger.warning("Clark owner recheck failed: %s", type(exc).__name__)
         return {"gis": gis, "king": _recover_impl(king, deadline=deadline)}
     finally:
         _release_single_flight(lock)

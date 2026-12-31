@@ -138,6 +138,9 @@ class MailingAnswer:
     # The assessor's current owner, when the source page names it (PACS). Display-only:
     # probate/death-certificate rows record it beside the decedent (title_status).
     owner_name: str | None = None
+    # The owner the page names, only to verify a lead under clark_strict_v1; never stored or
+    # shown. None: not read. "": the page names nobody.
+    owner_of_record: str | None = None
 
     @property
     def is_found(self) -> bool:

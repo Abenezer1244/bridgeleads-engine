@@ -73,6 +73,9 @@ TAX_CAP_EXEMPT_SOURCES = frozenset({
     # 10 days (pacs_tax_crawler), so its oldest unpaid year is not an age signal. The cap
     # hid 82 of 111 parcels. Owner decision 2026-12-31.
     "asotin_pacs_tax",
+    # Columbia — the same reader and crawl as Asotin. The cap hid 22 of the 68 parcels one
+    # run billed, and would have hidden all 68 from 2027-01-01. Owner decision 2026-12-31.
+    "columbia_pacs_tax",
 })
 
 # Bind-parameter name for the raw-SQL twin (tax_cap_sql). Callers bind this to
