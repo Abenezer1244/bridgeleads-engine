@@ -104,7 +104,7 @@ async def test_download_canonicalizes_before_any_credential(client, starter_user
     id is checked first (AW2): malformed with no auth, a bearer, or a real download token are
     all the same 404, never a 401 / 403 / 500."""
     real = _job(starter_user.id)
-    token = mint_download_token(starter_user.id, real)
+    token = mint_download_token(starter_user.id, real, cg=0)
     for bad in _MALFORMED:
         for kwargs in ({}, {"headers": _auth(starter_token)}, {"params": {"token": token}}):
             r = await client.get(f"/jobs/{bad}/download", **kwargs)
@@ -159,7 +159,8 @@ async def test_another_accounts_run_is_404_in_any_spelling(client, business_user
 def _token_with(user_id: str, **claims) -> str:
     now = int(time.time())
     payload = {"sub": str(user_id), "purpose": "download", "aud": "bridgeleads-download",
-               "iss": "bridgeleads", "jti": uuid.uuid4().hex, "iat": now, "exp": now + 60}
+               "iss": "bridgeleads", "jti": uuid.uuid4().hex, "iat": now, "exp": now + 60,
+               "cg": 0}  # every link carries the owner's generation (fresh user: 0)
     payload.update(claims)
     return jwt.encode({k: v for k, v in payload.items() if v is not _ABSENT},
                       settings.SECRET_KEY, algorithm="HS256")

@@ -15,6 +15,11 @@ sweep gives it a property or mailing address. Its own kill switch
 (NO_ADDRESS_LATE_DELIVERY_ENABLED); the proof's policy is "no_address". A row with no
 claim (NULL dedup_hash, or a weak claim dedup released) is never delivered late.
 
+And a third (tasks/snohomish-wa-seven.md, phase 2d): a Snohomish row held under
+snohomish_v1 is delivered once it qualifies (its owner verified against the county roll,
+parcel, both addresses, notice or tax details), behind SNOHOMISH_LATE_DELIVERY_ENABLED;
+the proof's policy is "snohomish_v1".
+
 WHAT A LATE DELIVERY IS
 -----------------------
 One transaction per row, under the locks of everything it reads, in the order
@@ -59,10 +64,23 @@ from src.api.lead_actionability import (
     address_actionable_sql,
     not_privacy_suppressed_sql,
 )
-from src.api.lead_qualification import POLICY_CODE_VIOLATION, POLICY_KEY, qualified_sql
+from src.api.lead_qualification import (
+    POLICY_ASOTIN_STRICT,
+    POLICY_CODE_VIOLATION,
+    POLICY_KEY,
+    POLICY_KING_STRICT,
+    POLICY_KING_TAX_OWNER,
+    POLICY_SNOHOMISH,
+    qualified_sql,
+)
 from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 from src.config import settings
+from src.config.constants import API_TRIGGER
+from src.scrapers.king_tax_state import SOURCE as KING_TAX_SOURCE
 from src.utils.logger import setup_logger
+from src.workers import king_owner_evidence
+from src.workers.tasks_helpers import claim_scope, king_filings
+from src.workers.tasks_helpers.king_filings import NEW_FILING, RULE_KEY
 
 _logger = setup_logger("worker.cv_late_delivery")
 
@@ -113,43 +131,104 @@ _STATEMENT_TIMEOUT_MS = 10000
 #     mark_no_address_rows), once a sweep gives it a property or mailing address
 #     (owner, 2026-11-15: "promote and bill"). Rows with no claim (NULL dedup_hash, or a
 #     weak claim released by dedup) are never delivered late: there is no property to bill once.
-_HELD_CV = (f"r.enrichment_data::jsonb->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
-            f"AND r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
-_HELD_NO_ADDRESS = f"r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}'"
-_NOT_LATE = f"NOT (r.enrichment_data::jsonb ? '{LATE_KEY}')"
-_HELD = f"({_HELD_CV} OR {_HELD_NO_ADDRESS}) AND {_NOT_LATE}"
+_HELD_CV = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
+            f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
+# Never a snohomish_v1 or king_strict_v1 row: its policy's own late release decides those
+# (phase 2d); never an asotin_strict_v1 row, which only a later complete run delivers; and a no-address mark on one must not deliver it under this rule (Codex 2b-ii).
+_HELD_NO_ADDRESS = (f"r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}' "
+                    f"AND COALESCE(r.enrichment_data->>'{POLICY_KEY}', '') "
+                    f"NOT IN ('{POLICY_SNOHOMISH}', '{POLICY_KING_STRICT}', '{POLICY_ASOTIN_STRICT}')")
+# A Snohomish row snohomish_v1 held (any of its record types): qualified_sql decides it.
+_HELD_SNOHOMISH = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
+                   f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
+#   * a King tax lead held until its owner is named (owner, 2026-11-30), once the owner
+#     sweep names it (KING_TAX_LATE_DELIVERY_ENABLED).
+_HELD_KING_TAX = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_TAX_OWNER}' "
+                  f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
+#   * a King row king_strict_v1 held (any of its record types, whichever mark it carries),
+#     once its owner is verified and both addresses are known (KING_STRICT_LATE_DELIVERY_ENABLED).
+_HELD_KING_STRICT = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_STRICT}' "
+                     f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' "
+                     f"IN ('{NOT_QUALIFIED}', '{NO_ADDRESS}')")
+_NOT_LATE = f"(r.enrichment_data -> '{LATE_KEY}') IS NULL"
+_HELD = (f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH} OR {_HELD_KING_TAX} "
+         f"OR {_HELD_KING_STRICT}) "
+         f"AND {_NOT_LATE}")
+# The column is json. A document jsonb would reject (a \u0000 escape, a number past
+# numeric's range) makes every json -> / ->> on it raise, and would fail the jsonb write
+# too. Every scan here reads such a row as not matching (CASE fixes the evaluation order),
+# so one bad row can neither abort a tick nor fill an account's batch slots every tick
+# (Codex 2d). A WHERE clause can evaluate its json reads on rows the id filter would
+# drop (a sequential scan), so every WHERE read is guarded, not only the scans.
+# pg_input_is_valid: Postgres 16+ (production runs 17).
+#
+# That parse costs a full read of every scanned document (about 1.6 s on 272k rows in
+# production). Every guarded predicate needs one top-level key to be present (the hold
+# mark, or the late_delivery proof), so a plain text match on the stored json rules out
+# the rows without it first: no parse, and it cannot raise. CASE keeps that order. A key
+# can also be spelled with \u escapes, which json reads decode, so a document with any \u
+# escape is never ruled out here; it goes on to the parse (Codex). strpos, not LIKE: LIKE
+# reads a backslash as its own escape.
+_HOLD_MARK = DELIVERY_EXCLUDED_KEY
+
+
+def _guarded(predicate: str, needs: str, column: str = "r.enrichment_data") -> str:
+    """``predicate`` over ``column``, which requires top-level key ``needs``; false for a
+    document without that key (cheap text match) or one jsonb rejects."""
+    return (f"(CASE WHEN strpos({column}::text, '\"{needs}\"') = 0 "
+            f"AND strpos({column}::text, chr(92) || 'u') = 0 THEN false "
+            f"WHEN pg_input_is_valid({column}::text, 'jsonb') THEN ({predicate}) ELSE false END)")
+
+
+# Every king_strict_v1 row still held, whichever hold it carries.
+_KING_STRICT_WAITING = _guarded(
+    f"{_HELD_KING_STRICT} AND r.is_duplicate = false AND {_NOT_LATE}", _HOLD_MARK)
 
 
 def _eligible(record_type: str) -> str:
     """The delivery rule for a row whose run's record type is the SQL expression
-    ``record_type``. Binds _rule_params(): the two kill switches (:cv_on, :na_on) and
-    today's tax cap year."""
-    return (f"r.is_duplicate = false AND r.duplicate_reason IS NULL "
-            f"AND jsonb_typeof(r.enrichment_data::jsonb) = 'object' AND {_NOT_LATE} "
+    ``record_type``. Binds _rule_params(): the kill switches (:cv_on, :na_on,
+    :sn_on) and today's tax cap year."""
+    return _guarded(
+            needs=_HOLD_MARK, predicate=
+            f"r.is_duplicate = false AND r.duplicate_reason IS NULL "
+            f"AND json_typeof(r.enrichment_data) = 'object' AND {_NOT_LATE} "
             f"AND {qualified_sql('r')} AND {not_privacy_suppressed_sql('r')} "
             # The standing tax recency cap (Codex, phase 2): a capped tax row is hidden from
             # every list, export and dialer, so it is never charged either.
             f"AND {tax_cap_sql('r')} "
+            # A King tax balance the county no longer lists (_recheck_king_tax).
+            f"AND COALESCE(r.enrichment_data->>'payment_status', '') <> 'paid' "
             f"AND ((CAST(:cv_on AS boolean) AND {record_type} = 'code_violation' AND {_HELD_CV}) "
+            f"  OR (CAST(:kt_on AS boolean) AND {record_type} = 'tax_delinquent' AND {_HELD_KING_TAX}) "
+            f"  OR (CAST(:ks_on AS boolean) AND {_HELD_KING_STRICT}) "
             f"  OR (CAST(:na_on AS boolean) AND {record_type} <> 'code_violation' "
-            f"      AND {_HELD_NO_ADDRESS} AND {address_actionable_sql('r')}))")
+            f"      AND {_HELD_NO_ADDRESS} AND {address_actionable_sql('r')}) "
+            f"  OR (CAST(:sn_on AS boolean) AND {_HELD_SNOHOMISH}))")
 # Not withheld by a privacy rule (migration 126): a held row a person asked to be removed
 # from must never be delivered or billed late. In discovery AND under the row lock, so a
 # row flagged between the two is skipped as stale.
+
+# A later King filing on a delivered property (king_filings): its claim stays with the row
+# delivered first, so it is found by its mark. Nothing carries one unless that switch was on.
+_NEW_KING_FILING = _guarded(f"r.enrichment_data->>'{RULE_KEY}' = '{NEW_FILING}'", RULE_KEY)
 
 # Discovery only (ids, on the system session: it spans accounts). Round-robin across
 # accounts, oldest first within each. Every condition is decided again under the locks,
 # in the account's own RLS session, so a row that changes after this read is skipped.
 _CANDIDATES_SQL = f"""
-    SELECT id, user_id, job_id FROM (
+    SELECT id, user_id, job_id, policy FROM (
       SELECT r.id::text AS id, r.user_id::text AS user_id, r.job_id::text AS job_id,
+             r.enrichment_data->>'{POLICY_KEY}' AS policy,
              r.created_at,
              row_number() OVER (PARTITION BY r.user_id ORDER BY r.created_at, r.id) AS rn
       FROM results r
       JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
       JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
       JOIN delivered_records dr ON dr.user_id = r.user_id AND dr.dedup_hash = r.dedup_hash
-                               AND dr.first_result_id = r.id
+                               AND (dr.first_result_id = r.id OR (CAST(:kf_on AS boolean)
+                                    AND {claim_scope.applies_sql('dr', 'sc.record_type')}
+                                    AND {_NEW_KING_FILING}))
       WHERE {_eligible('sc.record_type')}
     ) c
     WHERE rn <= :per_account
@@ -157,7 +236,7 @@ _CANDIDATES_SQL = f"""
     LIMIT :batch
 """  # noqa: S608 -- splices only module constants; every value is bound
 
-_LOCK_JOB_SQL = ("SELECT sc.skip_trace_enabled, sc.deliver, sc.record_type "
+_LOCK_JOB_SQL = ("SELECT sc.skip_trace_enabled, sc.deliver, sc.record_type, j.trigger "
                  "FROM jobs j JOIN scraper_configs sc ON sc.id = j.scraper_config_id "
                  "WHERE j.id = CAST(:jid AS uuid) AND j.user_id = CAST(:uid AS uuid) "
                  "AND sc.user_id = j.user_id AND j.status = 'done' FOR UPDATE OF j")
@@ -165,7 +244,9 @@ _LOCK_JOB_SQL = ("SELECT sc.skip_trace_enabled, sc.deliver, sc.record_type "
 # a mailing address alone is never asked (Codex, phase 2).
 _LOCK_ROW_SQL = f"""
     SELECT r.dedup_hash,
-           (r.enrichment_data::jsonb->>'{DELIVERY_EXCLUDED_KEY}') AS held,
+           (r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}') AS held,
+           (r.enrichment_data->>'{POLICY_KEY}') AS policy,
+           (r.enrichment_data->>'{RULE_KEY}') AS filing_rule,
            (r.property_address IS NOT NULL AND btrim(r.property_address) <> ''
             AND btrim(r.property_address) <> '{ADDRESS_PLACEHOLDER}') AS has_situs
     FROM results r
@@ -173,19 +254,88 @@ _LOCK_ROW_SQL = f"""
       AND r.job_id = CAST(:jid AS uuid) AND {_eligible('CAST(:rtype AS text)')}
     FOR UPDATE OF r
 """  # noqa: S608 -- splices only module constants; every value is bound
-_LOCK_CLAIM_SQL = ("SELECT first_result_id::text FROM delivered_records "
-                   "WHERE user_id = CAST(:uid AS uuid) AND dedup_hash = :hash FOR UPDATE")
+def _lock_claim_sql() -> str:
+    """The claim on this property that applies to the run's type (claim_scope)."""
+    return ("SELECT d.first_result_id::text FROM delivered_records d "  # noqa: S608 - module SQL only
+            "WHERE d.user_id = CAST(:uid AS uuid) AND d.dedup_hash = :hash "
+            f"AND {claim_scope.applies_sql('d', 'CAST(:rtype AS text)')} FOR UPDATE")
 _DELIVER_SQL = f"""
     UPDATE results r SET enrichment_data =
       ((r.enrichment_data::jsonb - '{DELIVERY_EXCLUDED_KEY}') || CAST(:late AS jsonb))::json
-    WHERE r.id = CAST(:rid AS uuid) AND r.user_id = CAST(:uid AS uuid) AND {_HELD}
+    WHERE r.id = CAST(:rid AS uuid) AND r.user_id = CAST(:uid AS uuid) AND {_guarded(_HELD, _HOLD_MARK)}
 """  # noqa: S608 -- splices only module constants; every value is bound
 
 
+_KING_TAX_ROWS_SQL = f"""
+    SELECT r.id::text AS id, r.parcel_id, r.enrichment_data->'account_numbers' AS accounts
+    FROM results r JOIN jobs j ON j.id = r.job_id JOIN scraper_configs sc ON sc.id = j.scraper_config_id
+    WHERE r.id = ANY(CAST(:ids AS uuid[])) AND sc.record_type = 'tax_delinquent'
+      AND {_guarded(f"r.enrichment_data->>'source' = '{KING_TAX_SOURCE}'", "source")}
+"""  # noqa: S608 -- splices only module constants; every value is bound
+_KING_TAX_BALANCE_SQL = """
+    UPDATE results SET
+      delinquent_amount = COALESCE(CAST(:amount AS numeric), delinquent_amount),
+      delinquent_bill_year = COALESCE(CAST(:year AS integer), delinquent_bill_year),
+      enrichment_data = ((enrichment_data::jsonb - 'tax_sale_date' - 'not_yet_due_amount')
+                         || CAST(:fresh AS jsonb))::json
+    WHERE id = CAST(:rid AS uuid) AND user_id = CAST(:uid AS uuid)
+"""
+
+
+def _recheck_king_tax(rows) -> tuple[list, dict]:
+    """(rows that may still be delivered, fresh balance per row id).
+
+    A King tax lead can wait days for its owner, and the balance may be paid meanwhile: it
+    is asked again before any charge. A parcel the county no longer lists is marked paid and
+    never charged; when the county cannot be asked, its rows wait for the next tick. The
+    other rows are untouched. No database session is open while the county answers."""
+    from src.db.session import rls_sync_session, system_sync_session
+    from src.scrapers.king_wa_tax_delinquent import recheck_balances
+
+    with system_sync_session() as db:
+        tax = {r.id: r for r in db.execute(sa_text(_KING_TAX_ROWS_SQL), {"ids": [r["id"] for r in rows]})}
+        db.rollback()
+    if not tax:
+        return rows, {}
+    asked: dict[str, list] = {}
+    for r in tax.values():                       # two accounts may hold different snapshots of one parcel
+        if r.parcel_id and isinstance(r.accounts, list) and r.accounts:
+            asked.setdefault(r.parcel_id, []).extend(r.accounts)
+    try:
+        balances = recheck_balances(asked) if asked else {}
+    except (SoftTimeLimitExceeded, TimeLimitExceeded):
+        raise
+    except Exception as exc:  # noqa: BLE001 -- unconfirmed is not delivered; asked again next tick
+        _logger.warning("Late delivery: King tax balances not confirmed: %s", type(exc).__name__)
+        return [r for r in rows if r["id"] not in tax], {}
+    keep, fresh = [], {}
+    for row in rows:
+        lead = tax.get(row["id"])
+        if lead is None:
+            keep.append(row)
+        elif lead.parcel_id not in balances:
+            continue                             # no account number to ask about
+        elif balances[lead.parcel_id] is not None:
+            keep.append(row)
+            fresh[row["id"]] = balances[lead.parcel_id]
+        else:
+            with rls_sync_session(row["user_id"]) as db:
+                db.execute(sa_text(_KING_TAX_BALANCE_SQL), {
+                    "rid": row["id"], "uid": row["user_id"], "amount": None, "year": None,
+                    "fresh": json.dumps({"payment_status": "paid", "tax_state": "paid",
+                                         "payment_checked_at": datetime.now(UTC).isoformat()})})
+                db.commit()
+    return keep, fresh
+
+
 def _rule_params() -> dict:
-    """The delivery rule's bound values: the two kill switches and today's tax cap year."""
+    """The delivery rule's bound values: the kill switches and today's tax cap year."""
     return {"cv_on": bool(settings.CV_LATE_DELIVERY_ENABLED),
+            "kt_on": bool(settings.KING_TAX_LATE_DELIVERY_ENABLED),
             "na_on": bool(settings.NO_ADDRESS_LATE_DELIVERY_ENABLED),
+            "sn_on": bool(settings.SNOHOMISH_LATE_DELIVERY_ENABLED),
+            "ks_on": bool(settings.KING_STRICT_LATE_DELIVERY_ENABLED),
+            "kf_on": bool(settings.KING_FILING_ID_DEDUP),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date())}
 
 
@@ -196,13 +346,30 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
     stats = {"candidates": 0, "delivered": 0, "no_quota": 0, "blocked": 0, "stale": 0,
              "errors": 0, "privacy_withheld": 0, "skipped": ""}
     switches = _rule_params()
-    if not (switches["cv_on"] or switches["na_on"]):
+    # Before the kill switches: it charges nothing, it only moves a waiting row to "held".
+    try:
+        king_filings.settle_waiting()
+    except (SoftTimeLimitExceeded, TimeLimitExceeded):
+        raise
+    except Exception as exc:  # noqa: BLE001 -- those rows stay hidden and are asked again next tick
+        _logger.warning("Filings waiting on another run not settled: %s", type(exc).__name__)
+    if not any(switches[s] for s in ("cv_on", "na_on", "sn_on", "kt_on", "ks_on")):
         # No new delivery or charge; rows already delivered still get their contact
         # request, dialer decision and notice below (Codex, phase 2).
-        stats["skipped"] = "CV_LATE_DELIVERY_ENABLED and NO_ADDRESS_LATE_DELIVERY_ENABLED are off"
+        stats["skipped"] = ("CV_LATE_DELIVERY_ENABLED, NO_ADDRESS_LATE_DELIVERY_ENABLED, "
+                            "SNOHOMISH_LATE_DELIVERY_ENABLED, KING_TAX_LATE_DELIVERY_ENABLED "
+                            "and KING_STRICT_LATE_DELIVERY_ENABLED "
+                            "are off")
         return {**stats, **_after_delivery()}
     from src.privacy.authorize import RuleSnapshotError, load_rule_snapshot
 
+    if switches["ks_on"]:
+        try:
+            king_owner_evidence.refresh_held(_KING_STRICT_WAITING)
+        except (SoftTimeLimitExceeded, TimeLimitExceeded):
+            raise
+        except Exception as exc:  # noqa: BLE001 -- those rows stay held and are judged next tick
+            _logger.warning("King owner evidence not refreshed: %s", type(exc).__name__)
     with system_sync_session() as db:
         # The privacy rules before any delivery (Phase 6 P5g): a held row a rule
         # withholds is flagged, never charged. Unreadable rules: the whole tick does
@@ -219,6 +386,18 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
                           {"batch": batch, "per_account": _PER_ACCOUNT_ROWS, **switches}).mappings().all()
         db.rollback()
     stats["candidates"] = len(rows)
+    strict = [r["id"] for r in rows if r["policy"] == POLICY_KING_STRICT]
+    if strict:
+        # The county's answer as it stands now, for exactly these rows: an answer that has
+        # since expired or names somebody else is written back, and the lock refuses the row.
+        try:
+            king_owner_evidence.judge_again(strict)
+        except (SoftTimeLimitExceeded, TimeLimitExceeded):
+            raise
+        except Exception as exc:  # noqa: BLE001 -- unconfirmed is not delivered; asked again next tick
+            _logger.warning("King owner evidence not confirmed: %s", type(exc).__name__)
+            rows = [r for r in rows if r["policy"] != POLICY_KING_STRICT]
+    rows, fresh_tax = _recheck_king_tax(rows)
     by_account: dict[str, list] = {}
     for row in rows:
         by_account.setdefault(row["user_id"], []).append(row)
@@ -227,7 +406,7 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
     for user_id, account_rows in by_account.items():
         with rls_sync_session(user_id) as db:
             for row in account_rows:
-                outcome = _deliver_one(db, row, privacy, switches)
+                outcome = _deliver_one(db, row, privacy, switches, fresh_tax.get(row["id"]))
                 stats[outcome] += 1
                 if outcome in ("no_quota", "blocked"):
                     break                        # the rest of this account cannot be charged either
@@ -273,7 +452,7 @@ _PENDING_SCOPE = f"""
     FROM results r
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
-    WHERE r.enrichment_data::jsonb->'{LATE_KEY}'->>'notified' = 'false'
+    WHERE {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'notified' = 'false'", LATE_KEY)}
       AND {not_privacy_suppressed_sql('r')}
 """  # noqa: S608 -- splices only module constants
 # Oldest pending delivery first, so a backlog drains in order and no account is skipped
@@ -282,14 +461,14 @@ _PENDING_ACCOUNTS_SQL = f"""
     SELECT r.user_id::text AS user_id
     {_PENDING_SCOPE}
     GROUP BY r.user_id
-    ORDER BY min(r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at'), r.user_id
+    ORDER BY min(r.enrichment_data->'{LATE_KEY}'->>'delivered_at'), r.user_id
     LIMIT :limit
 """  # noqa: S608 -- splices only module constants; every value is bound
 _PENDING_ROWS_SQL = f"""
     SELECT r.id::text AS id, r.job_id::text AS job_id
     {_PENDING_SCOPE}
       AND r.user_id = CAST(:uid AS uuid)
-    ORDER BY r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at', r.id
+    ORDER BY r.enrichment_data->'{LATE_KEY}'->>'delivered_at', r.id
     FOR UPDATE OF r
 """  # noqa: S608 -- splices only module constants; every value is bound
 _MARK_NOTIFIED_SQL = f"""
@@ -303,18 +482,19 @@ _CONTACTS_PENDING_SQL = f"""
     FROM results r
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
-    WHERE r.is_duplicate = false
-      AND r.enrichment_data::jsonb->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'
+    WHERE r.is_duplicate = false AND j.trigger <> '{API_TRIGGER}'
+      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'", LATE_KEY)}
       AND {not_privacy_suppressed_sql('r')}
     GROUP BY r.job_id, r.user_id
-    ORDER BY min(r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at')
+    ORDER BY min(r.enrichment_data->'{LATE_KEY}'->>'delivered_at')
     LIMIT :limit
 """  # noqa: S608 -- splices only module constants; every value is bound
 _MARK_CONTACTS_SQL = f"""
     UPDATE results SET enrichment_data =
       jsonb_set(enrichment_data::jsonb, '{{{LATE_KEY},{CONTACTS_KEY}}}', to_jsonb(CAST(:state AS text)))::json
     WHERE user_id = CAST(:uid AS uuid) AND job_id = CAST(:jid AS uuid) AND id = ANY(CAST(:ids AS uuid[]))
-      AND enrichment_data::jsonb->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'
+      AND {_guarded(f"enrichment_data->'{LATE_KEY}'->>'{CONTACTS_KEY}' = '{CONTACTS_PENDING}'",
+                    LATE_KEY, "enrichment_data")}
 """  # noqa: S608 -- splices only module constants; every value is bound
 _CONTACT_JOBS = 50
 # The enqueue's own outcomes (as degradation_repair reads them): wait and try next tick,
@@ -382,9 +562,9 @@ _DIALER_PENDING_SQL = f"""
     FROM results r
     JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id AND j.status = 'done'
     JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
-    WHERE r.is_duplicate = false
-      AND r.enrichment_data::jsonb->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'
-    ORDER BY r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at', r.id
+    WHERE r.is_duplicate = false AND j.trigger <> '{API_TRIGGER}'
+      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'", LATE_KEY)}
+    ORDER BY r.enrichment_data->'{LATE_KEY}'->>'delivered_at', r.id
     LIMIT :limit
 """  # noqa: S608 -- splices only module constants; every value is bound
 _DIALER_LOCK_JOB_SQL = """
@@ -396,10 +576,10 @@ _DIALER_LOCK_JOB_SQL = """
     FOR UPDATE OF j
 """
 _DIALER_LOCK_ROW_SQL = f"""
-    SELECT r.enrichment_data::jsonb->'{LATE_KEY}'->>'delivered_at' AS delivered_at
+    SELECT r.enrichment_data->'{LATE_KEY}'->>'delivered_at' AS delivered_at
     FROM results r
     WHERE r.id = CAST(:rid AS uuid) AND r.user_id = CAST(:uid AS uuid) AND r.job_id = CAST(:jid AS uuid)
-      AND r.enrichment_data::jsonb->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'
+      AND {_guarded(f"r.enrichment_data->'{LATE_KEY}'->>'{DIALER_KEY}' = '{DIALER_PENDING}'", LATE_KEY)}
     FOR UPDATE OF r
 """  # noqa: S608 -- splices only module constants; every value is bound
 _TRACE_IN_FLIGHT_SQL = """
@@ -611,18 +791,20 @@ def notify_late_deliveries() -> int:
     return announced
 
 
-def _deliver_one(db, row, privacy, switches) -> str:
+def _deliver_one(db, row, privacy, switches, fresh_tax=None) -> str:
     """Deliver and charge one row in its own transaction; the stats key for the outcome.
 
     The row is authorized under `privacy` while locked and BEFORE any charge: a row a
     rule withholds is flagged and never charged (`privacy_withheld`); a rule error rolls
-    the row back like any other failure."""
+    the row back like any other failure. `fresh_tax`: a King tax row's balance as just
+    rechecked (_recheck_king_tax), stored with the delivery."""
     from src.privacy.enforce import enforce_rows
     from src.workers.tasks import grant_records
 
     params = {"rid": row["id"], "uid": row["user_id"], "jid": row["job_id"]}
     try:
         db.execute(sa_text(f"SET LOCAL statement_timeout = '{_STATEMENT_TIMEOUT_MS}'"))
+        king_filings.lock_for_late_delivery(db, row["user_id"])
         run = db.execute(sa_text(_LOCK_JOB_SQL), params).first()
         if run is None:
             db.rollback()
@@ -632,10 +814,19 @@ def _deliver_one(db, row, privacy, switches) -> str:
         if locked is None or not locked.dedup_hash:
             db.rollback()
             return "stale"
-        holder = db.execute(sa_text(_LOCK_CLAIM_SQL),
-                            {"uid": row["user_id"], "hash": locked.dedup_hash}).scalar()
-        if holder != row["id"]:
+        if locked.policy == POLICY_KING_STRICT and not king_owner_evidence.confirmed_under_lock(db, row["id"]):
+            db.rollback()                        # answered again since; judged at the next tick
+            return "stale"
+        claim = db.execute(sa_text(_lock_claim_sql()),
+                           {"uid": row["user_id"], "hash": locked.dedup_hash,
+                            "rtype": run.record_type}).first()
+        new_filing = locked.filing_rule == NEW_FILING and settings.KING_FILING_ID_DEDUP
+        # A claim whose first row was purged (NULL) still stands: only a new filing passes it.
+        if claim is None or (claim[0] != row["id"] and not new_filing):
             db.rollback()                        # a later run took the claim and delivered it
+            return "stale"
+        if king_filings.hide_if_charged(db, row["job_id"], row["user_id"], row["id"]):
+            db.commit()
             return "stale"
         if enforce_rows(db, privacy, [row["id"]]).flagged:
             db.commit()                          # flagged: never charged, never delivered
@@ -647,26 +838,42 @@ def _deliver_one(db, row, privacy, switches) -> str:
             return "blocked" if block else "no_quota"
         late = {LATE_KEY: {"delivered_at": at.isoformat(), "quota_period_start":
                            window_start.isoformat() if window_start else None,
-                           # Which hold this charge released: the code-violation gate
-                           # (its policy, unchanged) or the run's no-address hold.
-                           "policy": NO_ADDRESS if locked.held == NO_ADDRESS else POLICY_CODE_VIOLATION,
+                           # Which hold this charge released: the run's no-address
+                           # hold, or the qualification policy that held it (code
+                           # violations, snohomish_v1 or king_tax_owner_v1), read from
+                           # the locked row.
+                           "policy": (NO_ADDRESS if locked.held == NO_ADDRESS and locked.policy != POLICY_KING_STRICT
+                                      else locked.policy
+                                      if locked.policy in (POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER,
+                                                       POLICY_KING_STRICT)
+                                      else POLICY_CODE_VIOLATION),
                            # Announced by notify_late_deliveries, exactly once.
                            "notified": False}}
-        if run.skip_trace_enabled and not locked.has_situs:
+        # An API run releases its lead like any run, but asks for no contacts and pushes
+        # to no dialer, whatever its scraper's settings say now (API_TRIGGER).
+        api_run = run.trigger == API_TRIGGER
+        traced = run.skip_trace_enabled and not api_run
+        if traced and not locked.has_situs:
             # Skip trace looks a lead up by its property address: a row delivered on a
             # mailing address alone is never asked.
             late[LATE_KEY][CONTACTS_KEY] = "not_requested"
-        elif run.skip_trace_enabled:
+        elif traced:
             # The run would have traced it: request_late_contacts asks the same enqueue,
             # for this row only, once (late delivery D1).
             late[LATE_KEY][CONTACTS_KEY] = CONTACTS_PENDING
-        if has_dialer_destination(run.deliver):
+        if not api_run and has_dialer_destination(run.deliver):
             # The run pushes to a dialer: push_late_dialer decides, once (late delivery D2).
             late[LATE_KEY][DIALER_KEY] = DIALER_PENDING
         written = db.execute(sa_text(_DELIVER_SQL), {**params, "late": json.dumps(late)}).rowcount
         if written != 1:
             db.rollback()
             return "stale"
+        if fresh_tax is not None:
+            db.execute(sa_text(_KING_TAX_BALANCE_SQL), {
+                "rid": row["id"], "uid": row["user_id"], "amount": fresh_tax["delinquent_amount"],
+                "year": fresh_tax["bill_year"],
+                "fresh": json.dumps({**fresh_tax, "payment_checked_at": at.isoformat()})})
+        king_filings.record_charged(db, row["job_id"], row["user_id"], result_id=row["id"])
         db.commit()
         return "delivered"
     except (SoftTimeLimitExceeded, TimeLimitExceeded):

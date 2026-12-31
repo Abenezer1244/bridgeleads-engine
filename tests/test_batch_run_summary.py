@@ -319,3 +319,43 @@ class TestTimeline:
         b = (await _list(client, starter_token))["mixed-bought"]
         assert b["skip_trace"] == "mixed"
         assert [(a["code"], a["have"]) for a in b["attention"]] == [("lookup_while_off", 1)]
+
+
+class TestUnavailableChildrenCountAsFailed:
+    """D1: a child refused at fan-out because no connector serves its record type is
+    never a job; it used to be a failed job and must still read as a failed scrape.
+    A plan-limit block is not (unchanged)."""
+
+    async def _with_blocked(self, db, user_id, name, children, blocked):
+        batch_id, _ = await _make_batch(db, user_id, name, children)
+        run = (await db.execute(
+            select(BatchRun).where(BatchRun.batch_id == batch_id))).scalar_one()
+        run.failed_children = blocked
+        run.status = "partial" if children else "failed"
+        await db.commit()
+
+    async def test_unavailable_child_is_a_failed_scrape(
+        self, client, db, starter_user, starter_token,
+    ):
+        unavailable = {"config_id": str(uuid.uuid4()), "county": "king",
+                       "record_type": "divorce", "code": "type_unavailable",
+                       "reason": "Divorce records are unavailable for King County, WA."}
+        plan_limit = {"config_id": str(uuid.uuid4()), "county": "king",
+                      "record_type": "probate", "reason": "plan limit"}
+        await self._with_blocked(db, starter_user.id, "d1-mixed",
+                                 [("pierce", "probate", "done", 3, False, [])],
+                                 [unavailable, plan_limit])
+        b = (await _list(client, starter_token))["d1-mixed"]
+        assert b["children_done"] == 1 and b["children_failed"] == 1
+        codes = {(a["code"], a.get("have"), a.get("of")) for a in b["attention"]}
+        assert ("scrapes_failed", 1, 2) in codes
+
+    async def test_a_run_with_only_unavailable_children_still_reports_them(
+        self, client, db, starter_user, starter_token,
+    ):
+        unavailable = {"config_id": str(uuid.uuid4()), "county": "king",
+                       "record_type": "divorce", "code": "type_unavailable",
+                       "reason": "Divorce records are unavailable for King County, WA."}
+        await self._with_blocked(db, starter_user.id, "d1-none-ran", [], [unavailable])
+        b = (await _list(client, starter_token))["d1-none-ran"]
+        assert b["children_failed"] == 1

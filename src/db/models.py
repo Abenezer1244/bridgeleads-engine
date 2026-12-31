@@ -23,7 +23,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, relationship, validates
 
 from src.config.constants import RUN_SCRAPE_TIME_LIMIT_S
@@ -85,6 +85,15 @@ def _uuid():
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        # Migration 189, built CONCURRENTLY (alembic/env.py CONCURRENT_INDEXES).
+        Index(
+            "uq_users_verified_from_pending_id",
+            "verified_from_pending_id",
+            unique=True,
+            postgresql_where=text("verified_from_pending_id IS NOT NULL"),
+        ),
+    )
 
     id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     # H3 (P5): encrypted at rest. Fernet is non-deterministic, so this column can
@@ -239,6 +248,9 @@ class User(Base):
     # user's link; referral_credit_cents accumulates $20 per successful
     # conversion of a referred user to a paid plan.
     referral_code = Column(String(16), unique=True, nullable=True, index=True)
+    # The pending_registrations row (the emailed link) this account was verified from
+    # (migration 189): a retry of that link after an unseen success is told to sign in.
+    verified_from_pending_id = Column(UUID(as_uuid=False), nullable=True)
     referred_by_user_id = Column(
         UUID(as_uuid=False),
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -266,6 +278,11 @@ class User(Base):
     # rate-limited or unreachable — see the Phase 0 Codex adversarial
     # review of the auth fail-closed posture.
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    # Credential version (migration 183). Every revocation increments it in the
+    # same transaction as the change it protects; every token carries the value it
+    # was granted from (claim "cg") and is dead once they differ. Revocation by
+    # version, not by clock: see src/api/auth.py token_generation.
+    credential_generation = Column(BigInteger, nullable=False, default=0, server_default=text("0"))
     # MFA (H2): TOTP. mfa_secret_encrypted holds a Fernet token of the TOTP
     # secret (src/utils/crypto.py) — never the raw secret. Backup codes live in
     # the mfa_backup_codes table. mfa_enabled gates the login MFA challenge.
@@ -514,6 +531,137 @@ class UserSession(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     last_seen_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    # The credential generation this family's tokens carry (migration 184); NULL for
+    # a family recorded before then. Listing compares it with the user's current
+    # generation instead of comparing clocks.
+    credential_generation = Column(BigInteger, nullable=True)
+
+
+class ApiKey(Base):
+    """A named, scoped public API key (migration 192; src/api/public_keys.py).
+
+    Works only on /api/v1, never on the dashboard routes (the legacy single key is
+    users.api_key_hash). `key_id` is the public half of the token and the lookup key;
+    `secret_hash` is an HMAC of the whole token under the server pepper version
+    `pepper_version`, so the table alone cannot verify a guess. A key is dead once
+    revoked, expired, or minted under an older `credential_generation` than the
+    user's: every sign-out-everywhere, password change and deletion bumps it."""
+    __tablename__ = "api_keys"
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name = Column(String(64), nullable=False)
+    key_id = Column(String(16), nullable=False, unique=True)
+    secret_hash = Column(String(64), nullable=False)
+    pepper_version = Column(String(8), nullable=False)
+    scopes = Column(JSONB, nullable=False)
+    credential_generation = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+
+
+class WebhookEndpoint(Base):
+    """Where an account wants its events sent (migration 196). The URL can carry a
+    credential, so it is encrypted like the signing secrets; never log either."""
+    __tablename__ = "webhook_endpoints"
+    __table_args__ = (UniqueConstraint("id", "user_id", name="uq_webhook_endpoints_id_user"),)
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+    )
+    url = Column(EncryptedString, nullable=False)
+    description = Column(String(120), nullable=True)
+    event_types = Column(JSONB, nullable=False)  # constants.WEBHOOK_EVENT_TYPES, never empty
+    secret = Column(EncryptedString, nullable=False)
+    # After a rotation, deliveries are signed with both until this expires.
+    prev_secret = Column(EncryptedString, nullable=True)
+    prev_secret_expires_at = Column(DateTime(timezone=True), nullable=True)
+    # No Python default: it would join every INSERT, and the app role may not set it (199).
+    enabled = Column(Boolean, nullable=False, server_default=text("false"))
+    disabled_reason = Column(String(32), nullable=True, server_default=text("'unverified'"))
+    # 210: null until its owner returned the code a test carried. Never enabled without it.
+    verified_at = Column(DateTime(timezone=True), nullable=True)
+    failing_since = Column(DateTime(timezone=True), nullable=True)  # cleared by a success
+    slow_until = Column(DateTime(timezone=True), nullable=True)  # 202: cleared by a quick answer
+    last_failed_at = Column(DateTime(timezone=True), nullable=True)  # 205: a real event's, for the hourly alert
+    wanted_since = Column(JSONB, server_default=text("'{}'"), nullable=False)  # 205: {type: since when}, by a trigger
+    # 204: new each time it is switched off (by a trigger); see WebhookEvent.recipients.
+    activation = Column(UUID(as_uuid=False), nullable=False, server_default=text("gen_random_uuid()"))
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class WebhookEvent(Base):
+    """One thing that happened, recorded with it by publish_webhook_event() (migration
+    197), never by application code. `data` is ids, counts and dates, and never changes:
+    every attempt sends the same body."""
+    __tablename__ = "webhook_events"
+    __table_args__ = (
+        UniqueConstraint("user_id", "type", "source_id", name="uq_webhook_events_source"),
+        UniqueConstraint("id", "user_id", name="uq_webhook_events_id_user"),
+    )
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+    )
+    type = Column(String(32), nullable=False)
+    source_id = Column(UUID(as_uuid=False), nullable=False)  # the job or batch run
+    data = Column(JSONB, nullable=False)
+    # 204: the activations of the endpoints that were on and subscribed when it happened.
+    recipients = Column(ARRAY(UUID(as_uuid=False)), nullable=False, server_default=text("'{}'"))
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    fanned_out_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class WebhookDelivery(Base):
+    """One event for one endpoint, with its retry state (migration 196)."""
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        UniqueConstraint("event_id", "endpoint_id", name="uq_webhook_deliveries_event_endpoint"),
+        ForeignKeyConstraint(["event_id", "user_id"], ["webhook_events.id", "webhook_events.user_id"],
+                             name="fk_webhook_deliveries_event", ondelete="CASCADE"),
+        ForeignKeyConstraint(["endpoint_id", "user_id"],
+                             ["webhook_endpoints.id", "webhook_endpoints.user_id"],
+                             name="fk_webhook_deliveries_endpoint", ondelete="CASCADE"),
+    )
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+    )
+    event_id = Column(UUID(as_uuid=False), nullable=False)
+    endpoint_id = Column(UUID(as_uuid=False), nullable=False)
+    # pending | sending (leased: claimed_at + claim_token) | delivered | exhausted | cancelled
+    status = Column(String(16), nullable=False, default="pending", server_default="pending")
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    next_attempt_at = Column(DateTime(timezone=True), nullable=True, server_default=func.now())
+    claimed_at = Column(DateTime(timezone=True), nullable=True)
+    claim_token = Column(UUID(as_uuid=False), nullable=True)
+    last_status_code = Column(Integer, nullable=True)
+    last_error = Column(String(64), nullable=True)  # a short code, never the receiver's text
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    delivered_at = Column(DateTime(timezone=True), nullable=True)
+    retried_at = Column(DateTime(timezone=True), nullable=True)  # its one manual retry (201)
+
+
+class WebhookRequest(Base):
+    """An Idempotency-Key an API client added an endpoint or rotated a secret with
+    (migration 200). Outlives the endpoint, so a late retry never restores one."""
+    __tablename__ = "webhook_requests"
+
+    user_id = Column(
+        UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True,
+    )
+    idempotency_key = Column(String(64), primary_key=True)
+    fingerprint = Column(String(64), nullable=False)  # keyed: it covers the URL
+    endpoint_id = Column(UUID(as_uuid=False), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class PendingEmailChange(Base):
@@ -651,6 +799,12 @@ class ScraperConfig(Base):
     # to child configs + their jobs/results. The FK is what nulls/cascades, so the
     # column itself carries no inline ForeignKey.
     batch_id = Column(UUID(as_uuid=False), nullable=True, index=True)
+    # Migration 194: POST /api/v1/scrapers repeat protection, as
+    # scraper_batches.idempotency_key. request_fingerprint (sha256 of the normalized
+    # request, taken at create and never recomputed from later edits) refuses a
+    # different request reusing a key. NULL = created without one (the dashboard).
+    idempotency_key = Column(String(64), nullable=True)
+    request_fingerprint = Column(String(64), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -664,6 +818,14 @@ class ScraperConfig(Base):
             func.lower(county),
             func.upper(state),
             "record_type",
+        ),
+        # Migration 194, built CONCURRENTLY (alembic/env.py CONCURRENT_INDEXES).
+        Index(
+            "uq_scraper_configs_user_idempotency_key",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
         # Tenant-scoped composite FK (Codex P1): a child config's (batch_id,
         # user_id) must match a scraper_batches row owned by the SAME user.
@@ -692,6 +854,14 @@ class ScraperBatch(Base):
     # this composite-unique exists solely to be the FK target.
     __table_args__ = (
         UniqueConstraint("id", "user_id", name="uq_scraper_batches_id_user"),
+        # Migration 187, built CONCURRENTLY (alembic/env.py CONCURRENT_INDEXES).
+        Index(
+            "uq_scraper_batches_user_idempotency_key",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
         # Delivery-mode allowlist at the DB layer (Codex P2): scraper_batches is
         # also written by tests/scheduler paths, so bad data must fail early —
         # API validation alone doesn't cover non-API writers.
@@ -725,6 +895,12 @@ class ScraperBatch(Base):
         String(16), nullable=False, default="everything", server_default="everything"
     )
     status = Column(String(16), nullable=False, default="active")  # active | archived
+    # Migration 187: POST /batches repeat protection, as jobs.idempotency_key. A
+    # client retrying a create whose response was lost gets this batch back instead
+    # of a second fan-out. request_fingerprint (sha256 of the request without the
+    # key) refuses a different request reusing a key. NULL = created without one.
+    idempotency_key = Column(String(64), nullable=True)
+    request_fingerprint = Column(String(64), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
@@ -878,12 +1054,14 @@ class Job(Base):
     user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     scraper_config_id = Column(UUID(as_uuid=False), ForeignKey("scraper_configs.id", ondelete="CASCADE"), nullable=False, index=True)
     status = Column(String(32), nullable=False, default="pending", index=True)
-    # manual | scheduled | batch | test. Free-text on purpose (no CHECK, no enum):
+    # manual | scheduled | batch | test | api. Free-text on purpose (no CHECK, no enum):
     # adding a trigger needs no migration. The two halves of the set live apart:
     # the CLIENT may only send "manual" or "test" (JobCreate.valid_trigger in
     # src/api/schemas.py whitelists exactly those two), while SERVER code sets
-    # "scheduled" (src/workers/scheduler_helpers/dispatch.py) and "batch"
-    # (src/workers/batch_tasks.py). Those four are every value CURRENTLY WRITTEN
+    # "scheduled" (src/workers/scheduler_helpers/dispatch.py), "batch"
+    # (src/workers/batch_tasks.py) and "api" (constants.API_TRIGGER, POST
+    # /api/v1/scrapers/{id}/runs; such a run only scrapes, see the constant). Those five
+    # are every value CURRENTLY WRITTEN
     # -- verified by grepping every trigger= literal. Rows already in the database
     # may carry retired values, so read this as "what the app emits today", NOT as
     # a safe assumption when querying historical jobs. Keep it in sync: it drifted
@@ -1004,6 +1182,11 @@ class Job(Base):
     # reserved_count-based behaviour they started under, the same deploy seam
     # migration 087 used.
     quota_period_start = Column(DateTime(timezone=True), nullable=True)
+    # Migration 203: set with 'done'. Each of constants.DELIVERY_CHANNELS leaves the list
+    # once queued, and the last takes the time with it; what is still owed past that time
+    # is queued by tasks.queue_missed_deliveries.
+    delivery_due_at = Column(DateTime(timezone=True), nullable=True)
+    delivery_channels = Column(ARRAY(Text), nullable=True)
     # Phase 5 (migration 039): set once the dialer-push sweep has handled this
     # job (after skip-trace settles). NULL = not yet evaluated; the sweep claims
     # only done jobs with a dialer_webhook_url whose skip-trace is settled and
@@ -1019,10 +1202,25 @@ class Job(Base):
     # POST /jobs / run-once), exempt because Postgres treats NULLs as distinct.
     # Mirrors BatchRun.scheduled_for + uq_batch_runs_occurrence.
     scheduled_for = Column(DateTime(timezone=True), nullable=True)
+    # Migration 181: the client's idempotency key for POST /jobs. A create whose
+    # response was lost can be retried with the same key and gets the original
+    # job back instead of a second run (even after that run finished). Unique per
+    # user (uq_jobs_user_idempotency_key, partial on NOT NULL). NULL = created
+    # without one: scheduled and batch runs, and clients that send none.
+    idempotency_key = Column(String(64), nullable=True)
 
     # PERF (migration 033): list_jobs filters user_id and orders by created_at.
     __table_args__ = (
         Index("ix_jobs_user_created", "user_id", "created_at"),
+        # Migration 178: GET /jobs/completed-count, a per-account finished_at range.
+        Index("ix_jobs_user_status_finished", "user_id", "status", "finished_at"),
+        # Migration 182: /analytics/summary's first-productive-run lookup reads one
+        # scraper's DONE runs in (created_at, id) order and stops at the first match.
+        Index(
+            "ix_jobs_user_config_done_created",
+            "user_id", "scraper_config_id", "created_at", "id",
+            postgresql_where=text("status = 'done'"),
+        ),
         # UNIQUE(id, user_id) is what lets contact_lookup_actions reference a job
         # via a tenant-scoped COMPOSITE FK (migration 101, finding 16-1). id is
         # already unique (PK); this exists solely to be the FK target. Unlike the
@@ -1040,6 +1238,17 @@ class Job(Base):
             "scraper_config_id",
             "scheduled_for",
             unique=True,
+        ),
+        # Migration 191, CONCURRENTLY: fair scrape admission reads each waiting
+        # account's newest started_at (admit_next_scrape).
+        Index("ix_jobs_user_started", "user_id", "started_at"),
+        # Migration 181, built CONCURRENTLY (alembic/env.py CONCURRENT_INDEXES).
+        Index(
+            "uq_jobs_user_idempotency_key",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
     )
 
@@ -1342,10 +1551,11 @@ class Result(Base):
 
 
 class DeliveredRecord(Base):
-    """Append-only log of (user_id, dedup_hash) pairs (Sprint 6.4).
+    """Append-only log of (user_id, dedup_hash, record_type) claims (Sprint 6.4).
 
-    Unique constraint on (user_id, dedup_hash) — the first successful
-    INSERT for a given hash wins. Subsequent scrape runs that produce
+    Unique on (user_id, dedup_hash, record_type) since migration 180 (each record type
+    is its own lead; claim_scope) — the first successful INSERT for a given hash and
+    type wins. Subsequent scrape runs that produce
     the same parcel_id + property_address hash get an ON CONFLICT and
     the worker flags the new Result as is_duplicate=true.
 
@@ -1356,7 +1566,8 @@ class DeliveredRecord(Base):
 
     __tablename__ = "delivered_records"
     __table_args__ = (
-        UniqueConstraint("user_id", "dedup_hash", name="uq_delivered_records_user_hash"),
+        UniqueConstraint("user_id", "dedup_hash", "record_type",
+                         name="uq_delivered_records_user_hash_type"),
     )
 
     id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
@@ -1373,6 +1584,9 @@ class DeliveredRecord(Base):
         nullable=True,
     )
     first_job_id = Column(UUID(as_uuid=False), nullable=True)
+    # Migration 179/180: the record type this claim was made for ('*' = a legacy claim no
+    # route could type, which blocks every type). Part of the claim's unique key.
+    record_type = Column(String(64), nullable=False)
     parcel_id = Column(String(64), nullable=True)
     property_address = Column(String(512), nullable=True)
     first_delivered_at = Column(
@@ -1437,6 +1651,8 @@ class CountyConnector(Base):
     gis_endpoint = Column(Text, nullable=True)  # Free ArcGIS REST API URL
     assessor_url = Column(Text, nullable=True)  # County assessor website (PACS enrichment)
     health_status = Column(String(16), nullable=False, default="unknown")  # healthy | degraded | down | unknown
+    # Per record type, for operators: src/workers/scheduler_helpers/type_health.py (migration 208).
+    type_health = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     max_date_range_days = Column(Integer, nullable=True)  # null = unlimited, 30 = single-date portals
     last_checked = Column(DateTime(timezone=True), nullable=True)
     active = Column(Boolean, nullable=False, default=True)
@@ -1897,10 +2113,12 @@ class DialerDelivery(Base):
         nullable=False,
     )
     vendor_id = Column(String(32), nullable=False)
-    # pending | delivered | failed
+    # pending | sending | delivered | failed | skipped | unknown (may have landed)
     status = Column(String(16), nullable=False, default="pending", index=True)
     attempts = Column(Integer, nullable=False, default=0)
     last_error = Column(String(256), nullable=True)
+    # When it last became pending or sending. NULL: queued before migration 185.
+    touched_at = Column(DateTime(timezone=True), nullable=True)
     vendor_response_code = Column(Integer, nullable=True)
     vendor_contact_id = Column(String(128), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -2125,6 +2343,19 @@ class ProbateNoticeRow(Base):
     privacy_suppression_id = Column(
         UUID(as_uuid=False), ForeignKey("privacy_suppressions.id", ondelete="RESTRICT"),
         nullable=True)
+
+
+class SharedScrape(Base):
+    """One day's county scrape, reused by runs asking the same question (migration 186).
+    System-only under RLS; every reader and writer is src/workers/shared_scrape.py."""
+
+    __tablename__ = "shared_scrapes"
+
+    key = Column(String(64), primary_key=True)
+    payload = Column(Text, nullable=False)
+    generation = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
 
 
 class ExternalSourceHealth(Base):

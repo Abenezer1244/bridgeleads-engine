@@ -91,6 +91,13 @@ CONCURRENT_INDEXES = {
     "ix_pending_skip_trace_spent",   # migration 102, CONCURRENTLY
     "ix_pending_skip_trace_queued_frontier",  # migration 103, CONCURRENTLY
     "ix_pending_skip_trace_account_spent",    # migration 105, CONCURRENTLY
+    "ix_jobs_user_status_finished",           # migration 178, CONCURRENTLY
+    "uq_jobs_user_idempotency_key",           # migration 181, CONCURRENTLY
+    "ix_jobs_user_config_done_created",       # migration 182, CONCURRENTLY
+    "uq_scraper_batches_user_idempotency_key",  # migration 187, CONCURRENTLY
+    "uq_users_verified_from_pending_id",        # migration 189, CONCURRENTLY
+    "ix_jobs_user_started",                     # migration 191, CONCURRENTLY
+    "uq_scraper_configs_user_idempotency_key",  # migration 194, CONCURRENTLY
 }
 
 

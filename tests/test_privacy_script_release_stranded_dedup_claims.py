@@ -35,8 +35,10 @@ def test_a_withheld_claim_is_released_without_its_subject(s):  # noqa: F811
     for rid, parcel in ((kept, "1111111111"), (withheld, "2222222222")):
         s.execute(text(
             "INSERT INTO delivered_records (id, user_id, dedup_hash, first_result_id, "
-            "first_job_id, parcel_id, property_address) "
-            "VALUES (gen_random_uuid(), :u, :h, :r, :j, :p, '1 TEST ST')"),
+            "first_job_id, parcel_id, property_address, record_type) "
+            "VALUES (gen_random_uuid(), :u, :h, :r, :j, :p, '1 TEST ST', "
+            "(SELECT sc.record_type FROM jobs j JOIN scraper_configs sc "
+            "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id WHERE j.id = :j))"),
             {"u": uid, "h": uuid.uuid4().hex, "r": rid, "j": job, "p": parcel})
 
     rows = {r.rid: r for r in s.execute(text(_script()._Q_CLAIMS), {"j": job, "u": uid})}

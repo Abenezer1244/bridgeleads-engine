@@ -43,7 +43,8 @@ async def _run(db, user, record_type="probate") -> str:
     return job
 
 
-async def _lead(db, user, job, *, prop=None, mailing=MAILING, ed=None, claim=True, **kw) -> str:
+async def _lead(db, user, job, *, prop=None, mailing=MAILING, ed=None, claim=True,
+                record_type="probate", **kw) -> str:
     rid, h = str(uuid.uuid4()), uuid.uuid4().hex
     kw.setdefault("is_duplicate", False)
     db.add(Result(id=rid, job_id=job, user_id=user.id, parcel_id="986000000001", dedup_hash=h,
@@ -53,7 +54,7 @@ async def _lead(db, user, job, *, prop=None, mailing=MAILING, ed=None, claim=Tru
     await db.commit()
     if claim:
         db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=user.id, dedup_hash=h,
-                               first_result_id=rid, first_job_id=job))
+                               first_result_id=rid, first_job_id=job, record_type=record_type))
         await db.commit()
     return rid
 
@@ -86,7 +87,7 @@ async def test_only_leads_with_no_address_at_billing_are_stamped_then_billed_onc
         "no_claim": await _lead(db, u, job, claim=False),
         "duplicate": await _lead(db, u, job, is_duplicate=True, duplicate_reason="same_run"),
         "still_no_address": await _lead(db, u, job, mailing=None),
-        "code_violation": await _lead(db, u, cv_job),
+        "code_violation": await _lead(db, u, cv_job, record_type="code_violation"),
     }
 
     dry = _go(u, [job, cv_job], 2, apply=False)

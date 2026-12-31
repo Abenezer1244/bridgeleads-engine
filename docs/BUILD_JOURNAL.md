@@ -19,6 +19,7 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+<<<<<<< HEAD
 ## 2026-11-24 — Benton no-address leads: honest labels + review-only parcel candidate (#675)
 
 **Built / Shipped:** #675 merged as `a36d4acf`, worker deployed. Started from the owner asking why 9 Benton probate / death-certificate leads in one run had no address.
@@ -39,6 +40,1023 @@ to understand *why* the code is the way it is and *what's been attempted before*
 **Pending / Handoff:** every Benton config is `manual` (no scheduled run), so the new labels appear only on the next manual run. The one review candidate needs a human decision before any parcel is attached; nothing downstream does it automatically.
 
 **Facts learned:** Benton PACS account-number search behaves as a prefix search. A result grid counts as complete only when its "1 - N of M" heading parses, there are no paging links, and the heading agrees with the rows parsed.
+=======
+## 2026-12-30 — A Snohomish auction notice is charged once
+
+**Built:** branch `feat/snohomish-one-charge-per-notice`, no migration, behind `SNOHOMISH_NOTICE_ONE_CHARGE` (default off). Pre-foreclosure and trustee sale read the same notices there, and each record type claims a property on its own, so one notice could be charged twice. The King filing rule (`king_filings.py`) now has rules per county: Snohomish pairs those two types, matched on the trustee's sale number, or on the deed's recording number plus the auction date when no sale number is printed (17 of 118 notices). A different notice on the property is still charged when it arrives under the other type. King's behaviour is unchanged.
+
+**Checked:** replayed read-only on a real admin run: it hides exactly the 6 leads that were charged twice. No customer account had a notice charged under both types.
+
+**Caught in review (Codex):** rows waiting on another run were stranded when the switch, or every late-delivery switch, was turned off. They now settle whatever the switches say.
+
+**Known limit:** a notice printed first without a sale number and later with one can still be charged twice. Codex rated this High. Kept: 0 cases on the same auction date in production, and matching on property and day could hide a second loan's sale.
+
+**Pending / Handoff:** not merged, deployed or switched on when this was written. Late delivery of a held Snohomish lead is still unproven on real data.
+
+---
+
+## 2026-12-30 — Skagit's parcel was glued to its map number
+
+**Built:** branch `fix/skagit-parcel-cell`, no migration. The results cell prints the parcel and, under it, the map number. `textContent` ran them together, so every Skagit parcel was wrong and none found an address. `innerText` keeps the line break and the parcel is read as `P` plus 4 to 6 digits. Live, 12/15 to 12/29 probate: 0 of 15 parcels found a property address before, all of them after. No customer had run Skagit, so nothing was delivered or billed with a wrong parcel.
+
+**Checked:** the six counties of #752, run read-only from the production worker (in memory, no job, nothing saved or billed). Whatcom, Skagit, Grant, Jefferson and Whitman return leads with parcels.
+
+**Failed / Blocked:** Grant's assessor portal does not answer from production either, and the county's own page still links the same address. Whatcom's assessor portal answers with its own "currently unavailable" page. Until they return, leads there have a property address and no mailing address.
+
+**Facts learned:** a lead count with "has a parcel" does not prove the parcel is right: look it up. Island posts December filings as "being processed" with no parcel; the parcel appears when the county indexes them (all November filings checked were indexed). Asotin's legal notices on nwmarket.com still end at 12-01. Skagit has no mailing address source.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
+
+---
+
+## 2026-12-29 — Webhook addresses are verified; old security log rows can be deleted
+
+**Built:** two local branches, one on the other, plus a matching web branch.
+- `feat/security-log-retention` (migration 209): a daily job deletes `audit_events` rows older than `SECURITY_LOG_RETENTION_DAYS`. It is 0, so off, until a period is chosen. The delete runs through `purge_audit_events()`, which refuses anything under 90 days; the workers still hold no DELETE on the table.
+- `feat/webhook-address-proof` (migration 210): a new webhook endpoint starts switched off and can be sent tests only. The test carries a `verification_code`; giving it back switches the endpoint on. A CHECK in the database refuses an enabled endpoint that is not verified.
+
+**Tried / Decided:** the code is derived from the endpoint id with the server's key, not stored, and the delivery history leaves it out, so holding the account is not enough. Verification attempts share the 5-a-minute budget of tests and retries. The receiver's answer is still never read: a challenge the server must echo would have needed that.
+
+**Caught in review (Codex):** tests had to be allowed for an unverified endpoint at three separate gates (service, SQL function, sender); the log purge did not say how many rows were left; the browser test took the code from a helper instead of from the body that is sent.
+
+**Facts learned:** a column with a `server_default` ignores an ORM value of `None`; pass `null()`. Running four suite shards, a type-check and `next dev` together ran this machine out of memory and crashed the dev server. `test_redis_safety` can fail when another process deletes a Playwright temp folder while pytest collects.
+
+**Pending / Handoff:** not merged or deployed when this was written. The backend goes before the website, and 210 before the new code on every service. The retention period is the owner's to choose.
+
+---
+
+## 2026-12-29 — Six counties that said "0 leads" while leads existed
+
+**Built:** branch `fix/silent-zero-counties`, no migration. Cause table, plan and before/after counts: `tasks/silent-zero-counties.md`.
+- **Whatcom:** reads both parcel layouts and the new trustee-sale labels. If cards print parcel numbers and none can be read, the run fails instead of returning 0. A search window that errors now fails the run too; it was skipped with only a log line, so a timeout looked like 0 leads.
+- **Skagit:** a search with exactly one result is read; it used to fail the run. Three more document types are searched.
+- **Grant, Island, Jefferson, Whitman:** each county's own labels live in one table that the scraper and the customer's type selector both read. Grant and Island parcels are read, for pre-foreclosure and probate.
+- **Releases:** abbreviated releases and discontinuances are dropped everywhere.
+- **Billing:** a filing delivered earlier without a parcel keeps its old claim when it comes back with one, matched on the county's recording number.
+
+**Tried / Decided:** a short Grant parcel is completed only when the statewide layer has exactly one parcel under it, never padded. An Island notice takes its parcel from the recorded document only when that names exactly one. Both cases are reported on the run.
+
+**Caught in review (Codex):** the first billing guard matched on name and date and would have hidden a second filing by the same person that day.
+
+**Caught in live runs:** Island's detail link sits in the second column, so the first version still found no parcel. A weekend with no filings prints "No results found", which was taken for a page that never loaded and failed the whole run in four counties.
+
+**Failed / Blocked:** Grant's mailing-address portal did not answer from the development machine, so mailing addresses there are unproven.
+
+**Facts learned:** the statewide layer and Island's PACS both need Island's dashes. A test database left on an old migration shows up as dozens of "relation does not exist" failures: rebuild it with `alembic upgrade head`.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written. The health check still calls a type healthy when records come back with no parcel or address at all, which is how the Grant and Island gap stayed hidden.
+
+---
+
+## 2026-12-29 — King tax re-runs called already-delivered leads "no address"
+
+**Built:** branch `fix/king-tax-no-address-count`, no migration; website branch `fix/king-tax-skipped-address-label` for the wording. A King tax re-run looks up no address for leads an earlier run delivered. The ones left without an address are now marked (`enrichment_data.address_lookup`), and the breakdown, the tab counts, the lists and the already-delivered CSV all read that mark as already delivered.
+
+**Why:** a real run of 11,845 records reported 11,767 as "no address" and 48 as already delivered. All 11,815 were already delivered. Those leads normally copy their address from the first delivered row, and that row had been purged. Billing was right (30 new, 30 billed).
+
+**Tried / Decided:** copying the address from a newer run of the same account was rejected. A row with a property address can be sent to paid contact lookup, so a run with contact lookup on could have bought about 11,600 of them.
+
+**Caught in review (Codex):** a mark that failed to save left the wrong count. Marking now shares the skip's own fallback: every row is looked up.
+
+**Known limit:** finished runs keep the counts they were saved with. No backfill.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
+
+---
+
+## 2026-12-29 — Launch follow-ups: edge-only setting, unstored exports, killed-worker tests, two county fixes
+
+**Built:** branch `fix/launch-followups`, no migration.
+- `EDGE_ONLY_MODE` (`off`, `report`, `enforce`): what to do with a request that lacks the edge secret. `/health` and `/ready` always answer.
+- Runs and batches no longer store a copy of their export. Nothing read it: every download is built from the database. The file is still built before billing, as a check. Files already stored are left alone.
+- `tests/test_worker_killed.py`: a real worker process is killed at four points of a run, then the production recovery runs. Leads and bill come out once every time.
+- **Clallam:** the page-size menu is found again. The portal dropped its `onchange`, the scraper stayed at 5 rows a page, and a week over 250 documents ran into the 50-page cap and failed. It also links the detail page from another cell now; without that link the parcel was never read and the lead was dropped. The same live week went from 0 leads to 1, with its parcel.
+- **King, unincorporated:** a case page that answers with Cloudflare's check stops that source at once instead of being asked three times. The check is not bypassed.
+
+**Tried / Decided:** moving scheduled tasks to a worker of their own was rehearsed locally with real workers: no task lost, none run twice. The order of steps is in `infra/scaling-guide.md`.
+
+**Failed / Blocked:** Douglas auction amounts: the county's free page prints none and the notice image is sold. Pillow still has no release that fixes CVE-2026-137940; next check 2027-01-12.
+
+**Facts learned:** a worker killed between queueing the email and recording it sends that email twice; the leads and the bill are not touched. Clallam's `history unreadable` in `type_health` was this page cap. A dropped lead leaves only an INFO line.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
+
+---
+
+## 2026-12-28 — The health check tests the longest-unchecked record types first
+
+**Built:** branch `fix/canary-oldest-first`, no migration. The two routine slots of each hourly canary run are drawn from the eight (connector, type) pairs checked longest ago; they were drawn at random from all of them. A probe that runs out of time is stored as `unknown` with its check time and leaves the connector's status alone.
+
+**Why:** twelve hours after #747 was deployed, 38 of 70 pairs had no result. The connectors that stay down fill three of the five slots every hour, which left two random picks among about 65 pairs.
+
+**Tried / Decided:** strictly oldest first was rejected: a probe whose worker is killed records nothing and would be picked every hour. Simulated with production's shape (2,000 runs), a full round takes 38 hours at the median and 53 at the 99th percentile, inside the 72 after which a verdict counts as stale.
+
+**Caught in review (Codex):** a probe that timed out kept its place at the front and would have ended about one run in four; hence the stored timeout.
+
+**Known limit:** a connector never certified still goes first by design, so one whose probe always times out keeps drawing a priority slot, as before.
+
+**Facts learned:** test runs in parallel need a Redis instance each, not only a database each: the suite clears its Redis before every test, and sharing one gave 30 or so false failures.
+
+**Pending / Handoff:** not pushed, merged or deployed when this was written.
+
+---
+
+## 2026-12-26 — Ten counties' failing health checks, and Douglas's missing amounts
+
+**Built:** branch `fix/county-health-and-douglas-auction-owed` (migration 208), website branch `fix/amount-not-published`. Cause table and design: `tasks/county-health-plan.md`.
+- **EagleWeb (Lewis, Pacific, Thurston):** the portal refuses a search ending after the date it has published. The scraper now reads that date, searches up to it and stores it as the run's window end, so "since last run" comes back for the rest. The public login is matched as a button too, and a landing page that forwards is followed.
+- **Tyler (Okanogan):** an aborted disclaimer is tried again; a 403 is reported as a refusal.
+- **Cowlitz:** its renamed search form was fixed in #746. The portal still at times never draws a day or a document, so each is asked again (three tries) before the run fails.
+- **Benton tax:** the results sheet of a finished sale is a verified zero. An unknown document still fails.
+- **Asotin:** notices are found through the listing pages, since the sitemap has been 404 since 11-16. A paper that stopped posting never counts as read.
+- **Health:** one stored state per record type (healthy, verified zero, degraded, source unavailable, access blocked, parser, worker, data quality, unknown), printed by `python -m scripts.county_health`. `health_status` and its paging are unchanged.
+- **Douglas:** a blank amount says "Not published by the county" in both CSVs and on the website. No amount was filled in: the recorder's free page prints none.
+
+**Tried / Decided:** the click and `form.submit` fallbacks were removed from the EagleWeb search; in 30 hours of production logs they never once reached results, and what they post is not the window asked for. Douglas images are sold, so none was bought.
+
+**Failed / Blocked:** Spokane's search is answered by Cloudflare with a 429 and an interactive check. We do not bypass it. Asotin's paper has posted nothing since 12-01. Chelan and Cowlitz auction notices wait for an operator's review, and Clark's are held on purpose. Those types stay red.
+
+**Caught in review (Codex, four rounds):** a partial result counted as healthy; a name in an exception could have been stored; a failed Asotin notice could fall out of the catch-up window; the shorter window could be lost when the progress write was retried.
+
+**Facts learned:** nwmarket.com marks each notice `id="advert_N"` and every page but the last with a "Next Page" link. A local test Postgres with `fsync=off` runs the suite several times faster.
+
+**Pending / Handoff:** some Cowlitz probate and lis pendens documents are filed by section and township with no parcel number (live 2026-12-26), and leads without one are dropped by the existing rule: worth its own look. Not merged or deployed when this was written. After a deploy, watch the canary for a day before calling a county healthy.
+
+---
+
+## 2026-12-26 — King County: the 28 gaps (local branch, not merged)
+
+**Built:** `feat/king-wa-28-gaps`, migrations 206 and 207, with a matching web branch. Tax balances carry a date, a stage and a payment status; a run must reconcile before it is done; every owner, property and mailing lookup ends within 30 days; a missing city makes a batch partial; wrong documents are refused and alerted. Filing-level duplicate checks and strict qualification are built behind switches that are off.
+
+**Tried / Decided:** the first design for filing-level duplicates gave a new filing its own property hash; it was dropped for a ledger of charged filings (206), so claims are never rewritten. A name says whether it is the taxpayer or a filing's party, and is never called the legal owner.
+
+**Failed / Blocked:** King divorce, court probate, a separate death record and ownership history have no new source; each waits for an owner decision.
+
+**Caught & fixed:** several Codex rounds. The most serious: a strict lead could be billed on an owner answer that had expired or changed; it is now confirmed under the lock that bills it. The browser check passed 208 pages while a Terms dialog covered them all; an open dialog now fails it.
+
+**Facts learned:** `test_privacy_erasure_driver` fails when `test_schedule_catch_up` runs just before it, on main too (file order hides it). Another county runs on King's recorder software and stores King's source strings, so a rule about King must read the run's county, never the row's source.
+
+**Pending / Handoff:** Backend ships before the frontend.
+
+---
+
+## 2026-12-25 — Public API: final review, still switched off
+
+**Built / Shipped:** migration 202 (slow webhook receivers get a lane of their own; four sender processes) with a load-test harness, and migration 205 with the fixes from the final review.
+
+**Tried / Decided:** a migration that touches several live tables takes all its locks at once or none (`NOWAIT`, retried), so it cannot deadlock with a run. A plan check reads the plan in force at the write, not at sign-in. A run whose event was not recorded is recorded again within minutes, dated when the run ended.
+
+**Failed / Blocked:** Codex declined the security half of the webhook review; a separate Claude reviewer did it.
+
+**Facts learned:** `json` columns accept escapes that `->>` then refuses, so 205 cleans `results.enrichment_data` on write. Postgres `now()` is the transaction's start: a timestamp compared across transactions needs `clock_timestamp()`.
+
+**Pending / Handoff:** enabling the API needs the owner's go-ahead, the legal pages, and the rollout prerequisites.
+
+---
+
+## 2026-12-25 — Reliability fixes across billing, sign-in, delivery and webhooks
+
+**Built:** BE branch `fix/review-findings`, migrations 203 and 204. Each part had a Codex plan check and review.
+- **Billing/quota:** the account follows the larger of two live subscriptions, whatever order Stripe's events arrive in; a run is settled against the window current once the users row is held.
+- **Requests:** no database connection is held while a password is checked or a photo is read; a CSV download has a deadline per piece and in total; live-log admission answers 503 when Redis cannot.
+- **Run delivery:** `jobs.delivery_channels` (203) is set with `done` and names what the run still has to queue; each channel leaves it once queued, and `queue_missed_deliveries` queues the rest (every 5 minutes, for a day).
+- **Dialer:** the claim commits with its outbox rows, the cap counts sendable leads only, and the destination is read again before a send.
+- **Webhooks:** an event names its recipients when it is recorded (204, `webhook_endpoints.activation`), so switching an endpoint off and on, or adding a type, never sends what came before.
+
+**Tried / Decided:** ordinary account locks are now `FOR NO KEY UPDATE`: they still exclude each other but no longer block a foreign-key check or the webhook trigger (250 ms limit). Account deletion and email change (a unique column) keep `FOR UPDATE`. A customer's server is never called under a row lock. Delivery stays at-least-once.
+
+**Failed / Caught in review:** the first delivery mark was cleared even when the broker refused the message; the first per-account sign-in count could expire apart from the total it was part of. Both redone.
+
+**Facts learned:** a role created after migration 186 had no policy on `shared_scrapes`; the provisioning scripts now set it. Role tests skip on a cluster that already has the runtime roles, so run them on a fresh one.
+
+---
+
+## 2026-12-23 — Public API and customer webhooks, shipped switched off
+
+**Built / Shipped:** `/api/v1` (scoped keys, counties, leads, scrapers, runs, usage) and customer webhooks (signed, retried, with delivery history, test sends and one manual retry), plus the dashboard routes to manage keys and endpoints. Migrations 192–201. `PUBLIC_API_ENABLED` is off: `/api/v1` answers 404, no key or endpoint can be created and nothing is sent. The settings page and developer docs are not built yet.
+
+**Tried / Decided:** events are recorded by a trigger in the same transaction as the run's ending, and recording can never fail the run. Delivery is at least once, so receivers drop repeats by `webhook-id`. Test sends never affect an endpoint's health.
+
+**Facts learned:** the ten migrations were rehearsed on a local Supabase Postgres 17 as the non-superuser owner, with the runtime roles in place: 2.3 s, and the grants match the provisioning scripts.
+
+**Pending / Handoff:** enabling it needs the rollout prerequisites, `API_KEY_PEPPERS`, and a worker service of its own on the `webhooks` queue (`.env.example`).
+
+---
+
+## 2026-12-22 — Guarded test Redis, load-test target adapter, signup retry + batch key (FE)
+
+**Built / Shipped:** BE branch `fix/prelaunch-items-17-21`, FE branch
+`fix/signup-retry-batch-key`. Codex GO on each part.
+- **Tests:** FLUSHDB runs only on a dedicated `TEST_REDIS_URL` (`tests/_redis_safety.py`), which must
+  name a different database number from `REDIS_URL`. CI sets both.
+- **Load harness:** `scripts/loadtest/target.py` replaces the free-form URL. Staging is refused until a
+  target is pinned there in a reviewed commit, and must show a marker row through its API and its database.
+- **FE:** register and verify-email resend a busy refusal; a link whose account exists offers sign-in;
+  each batch launch carries an idempotency key.
+
+**Tried / Decided:** comparing database numbers, not hosts: aliases and forwarded ports cannot defeat it.
+The staging marker is a county_connectors row with no record types, so no product endpoint was needed.
+
+**Failed / Blocked:** a run of the adapter's tests during the long suite, on the same Postgres, deleted
+that suite's users and failed one of its tests: parallel runs need a database each, not only a Redis each.
+
+**Caught & fixed:** (Codex) the guard's own test could flush another database; an edit during a signup retry
+sent the old password; a batch key was lost after an edit or a success; a database password or a
+comma-separated host could send the harness elsewhere.
+
+**Pending / Handoff:** after merge, every local runner needs `TEST_REDIS_URL` and an explicit `REDIS_URL`.
+
+**Facts learned:** with e-mail verification on, the password is hashed at verify-email, so that page, not
+register, gets the "auth-busy" 503.
+
+## 2026-12-15 → 12-16 — Website compliance audit (delta on 2026-11): legal sub-pages, Terms §3, claims, a11y
+
+**Built / Shipped:** nothing shipped. Local branches `audit/bridgeleads-legal-compliance` in both repos, unpushed.
+- **FE** 61ff8cd, 39c9952, c31318f, 7d7bd69, 36db038, 369ff16:
+  - `/cookies`, `/refund-policy` and `/cancellation-policy` as unversioned sub-pages, with footer and banner links;
+  - the Terms §3 rewrite (renewal, trial, cancellation, refunds, price changes, automatic lookups), with owner `<Fill>`s;
+  - "never a resold list" qualified in 5 places;
+  - the React Bits Light Pillar licence notice;
+  - three WCAG fixes (2.4.11 cookie-notice focus, 1.4.3 auth text, 2.1.1 table scroll);
+  - a CI guard pinning the Terms/Privacy page source to its version by sha256.
+- **BE (docs):** `docs/legal/audit-2026-12/` (00 executive report and risk matrix, 01 technical evidence, P1-FINDINGS,
+  TERMS-CUTOVER runbook) and `tasks/todo-legal-compliance-2026-12.md`.
+
+**Tried / Decided:**
+- Codex P0 consult: refund, cancellation and cookie pages are explanations of the Terms/Privacy, not separately
+  versioned. The Terms version is the publish date, so the bump is not prepared ahead.
+- The Terms bump order is forced by FE CI pinning types to BE `main`: BE first, with `LEGAL_REACCEPT_ENFORCED`
+  off during the gap, because otherwise every customer re-accepts text that isn't live yet.
+- The guard makes this branch's CI red on purpose until the cutover.
+
+**Failed / Blocked:**
+- The Codex adversarial review could not run (usage limit until 2026-12-19); an independent Claude subagent stood in.
+  **The Codex gate is still open.**
+- WA CCFS search was inconclusive: the positive control also returned 0.
+- My first 2.4.11 fix did nothing: a failed CRLF script edit dropped `ref={ref}`, so the effect returned early. The
+  in-browser measurement caught it.
+- Next servers stopped by TaskStop orphaned their node process on :3107; stop them by PID after checking the command line.
+
+**Caught & fixed:**
+- The reviewer found: Terms and Refund claimed every lookup is quoted, but the `skip_trace_enabled` add-on bills each
+  run automatically; the new routes were missing from `route-access.ts` (CI test); the payment grace is 7 days, not
+  immediate.
+- I found myself: unprefixed Auth.js cookie names (prod uses `__Secure-`/`__Host-`, verified with curl); my own
+  /cookies table was not keyboard-scrollable.
+
+**Pending / Handoff:** see the owner decisions in `00-EXECUTIVE-REPORT.md`:
+- entity and UBI;
+- portal cancel timing and proration;
+- the refund rule and price notice;
+- the EU/UK scope;
+- whether legal@ is monitored;
+- whether to email customers before the bump.
+
+Counsel items: dispute clause, purchase confirmation email, termination vs non-refundable, auto-renewal notice.
+After those, the Codex review, then a draft PR.
+
+**Facts learned:**
+- Auth.js sets `__Host-authjs.csrf-token` and `__Secure-authjs.callback-url` on every `/api/auth/*` call.
+- The Light Pillar is React Bits commit 1eeb6f1.
+- axe misreads contrast over the auth pages' WebGL pillar (it measures the light body behind it).
+- Downgrades get no proration (`proration_behavior` "none").
+
+---
+
+## 2026-12-04 → 12-12 — Dashboard lead charts: daily bars, first runs, ongoing change, chart announcements (BE #719–#724, FE #409–#419)
+
+**Built / Shipped:** all merged after green CI with the owner's OK, backend before frontend; Railway api/worker/beat
+and Vercel production checked after each.
+- **FE #409** (f89a22e5): daily bars instead of a line, a light bar behind each county and record-type row, the
+  neutral title "Leads per day" (owner's choice; the 90-day comparison fetch was dropped).
+- **BE #719** (e97ea238): migration 182, partial index `jobs(user_id, scraper_config_id, created_at, id) WHERE
+  status='done'`, built CONCURRENTLY, for the first-run lookup.
+- **BE #720** (1e4e710b): `/analytics/summary` comes from one grouped statement. Additive fields:
+  `TrendPoint.first_run_leads` and `first_runs` (county, state, record type, first day, leads). A "first productive
+  run" is a scraper's earliest DONE job with at least one qualifying lead, all time. Also fixed: NULL-county rows
+  made one 'unknown' row per state; now there is one.
+- **BE #721** (83ed3e33): the flaky stalled-limiter test checks the request's own session.
+- **FE #416** (f8ce125c): first-run days get a hollow mark; the tooltip names the counties.
+- **BE #723 / FE #417** (a7c3383b / 3a754f5e): a scraper's first run can land leads on several days, but only its
+  first day was named. `FirstRun.days` now carries per-day counts; the tooltip names each day's runs by that day's
+  counts, three at most, then "+N more" with their count.
+- **BE #724 / FE #418** (ea0637b7 / e2211d40): `ongoing_comparison` (the window's complete days through yesterday vs
+  the same number of days before, each with leads and first-run leads, plus `history_complete`). The dashboard shows
+  one line under the total, e.g. "Excluding first runs: 217 in the 30 days through yesterday, up 109% vs the prior
+  30 days". The percentage needs a complete history and at least 20 prior leads; under 1% reads "up <1%".
+- **FE #419** (cc6f1c7a): a polite status region outside the chart says "Dec 4: 101 leads, 101 from first runs"
+  when Left/Right moves the chart's day. Hover, focus alone and other keys stay silent; leaving the chart clears it.
+  The chart is named by its heading and described with how to use it.
+
+**Tried / Decided:**
+- A county's first lead day can't identify a backfill (runs span midnight; routine leads land the same day; a new
+  record type in an old county is a second backfill). Job attribution instead.
+- Whole days aren't dropped for the ongoing change: first-run leads are subtracted in both periods.
+- The ongoing periods end yesterday (today is still filling). `history_complete` reads only rows inside the two
+  periods, so a lead today can't change a comparison of two closed periods.
+- Announcements: only Left/Right count, since recharts ignores Up/Down/Home/End and those would have spoken the
+  hovered day. County names stay in the Daily counts table, not in each spoken step.
+
+**Failed / Blocked:**
+- Production EXPLAIN (owner's account, read-only): 30 days 21 ms; 90 days 130 ms (60–68 ms before #724). Codex's
+  single-join change didn't help (131 ms): the cost is reading ~14k leads over 180 days. Accepted.
+- The first production EXPLAIN runs had `transaction_read_only = off` (a connect-time listener didn't apply). Only
+  SELECTs and rolled-back EXPLAINs ran, so nothing changed; the script now sets READ ONLY per transaction and checks it.
+- GitHub Actions was billing-locked for a while; the owner cleared it. The #720 main CI/CD run never ran; the next
+  main run (a7c3383b) passed in full.
+- Not tested with a real screen reader (NVDA, VoiceOver) or Safari.
+
+**Caught & fixed:**
+- Codex review of #723/#417: three names hid a day's other counts ("+N more" now has a count); a per-row fallback
+  to `first_day`; a partial count when any left-out run was uncounted.
+- Codex review of #724/#418: a lead today could open the percentage; the copy didn't name the current period; a
+  change under 1% read "no change".
+- Codex review of #419: leaving the plot after an arrow press could announce the keyboard's day; ignored keys could
+  announce the hovered day.
+
+**Pending / Handoff:** nothing open from this work. Integration tests stay out of CI's default run; run
+`tests/test_analytics.py` locally on a guarded test DB (23 pass).
+
+**Facts learned:**
+- recharts 3.8: keyboard moves and hover take separate paths, and an active hover wins over the keyboard index;
+  `useIsTooltipActive` + `useActiveTooltipLabel` in a null child inside the chart give the active day.
+- FE CI checks API types against BE main, so the FE PR's type check fails until the BE PR merges; rerun it after.
+
+## 2026-12-04 — Idempotent run start: a lost "start run" answer can't make a second run (BE #716, FE #407)
+
+**Built / Shipped:** closes the open item from the dashboard redesign entry (a lost `POST /jobs` response could
+start a second run on retry). Both merged after green CI with the owner's OK, backend first.
+- **BE #716** (merge e2c6eabb, Railway api/worker/beat SUCCESS; log shows `Running upgrade 180 -> 181`).
+  - `POST /jobs` takes an optional `idempotency_key` (8–64 of `[A-Za-z0-9_-]`, body field because the BFF
+    forwards only content-type/accept). A repeat with the same key returns the job it already made, in any
+    status, and starts nothing; the same key for another scraper or trigger is 422 `idempotency_key_reused`.
+  - Migration 181: nullable `jobs.idempotency_key` + partial unique index `uq_jobs_user_idempotency_key
+    (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL`, built CONCURRENTLY under a 5 s lock_timeout,
+    restartable, rebuilds an invalid or wrong-shaped index, refuses a name owned by another object, verifies the
+    result. Listed in `CONCURRENT_INDEXES`.
+  - Replays have their own rate-limit zone `job_requests` (30/min) so a retry isn't refused by the 5/min create
+    limit; a 429 or a 409 `run_in_flight` with a key re-checks for a committed twin; a key-index 23505 race is
+    answered with the winner.
+  - `GET /jobs?scraper_config_id=` filters before the newest-100 limit (owner scope unchanged).
+- **FE #407** (merge c10de3dc, Vercel dpl_9W1rfmkr on bridgeleads.io / app. / www.).
+  - Quick start mints one key per intended run before creating the scraper, stores `{configId, key}` per user in
+    sessionStorage, and resends it on every retry.
+  - An unconfirmed start shows "Your quick scrape didn't finish starting. Continue"; Continue replays the key and
+    opens whatever run the attempt made. Only the attempt's own answer settles it (run, 404, or 422 key rotation).
+  - A record left by #404 (bare scraper id, no key) is marked legacy and looks up that scraper's runs with the new
+    filter before its first keyed start; an unscoped answer from an older API is refused and the record kept.
+
+**Tried / Decided:**
+- Header `Idempotency-Key` rejected: the BFF `/api/backend` proxy drops unknown headers.
+- Polling-based clearing of a stranded attempt (when a run for its scraper appears) was built and removed: it left
+  edge cases Codex kept finding (a run seen active that later fails; a scraper outside the 8 visible rows). One
+  Continue that replays the key covers every case.
+- Keys live for the life of the job row (no TTL); keyless callers (scheduler, batches, API users) are unchanged.
+
+**Failed / Blocked:**
+- First CI run of #716: 1 of 9,796 tests failed, `test_jobs_completed_count::test_a_stalled_limiter_proceeds_without_holding_a_db_transaction`
+  (`assert 1 == 0`, an idle-in-transaction connection seen during a 1 s window). Not reproduced locally in the same
+  file order; no earlier failure in CI history; this PR doesn't touch that endpoint. Re-ran the failed job, it
+  passed. Watch for a repeat: if it recurs it is a real timing flake to fix, not to re-run.
+- Running the backend tests locally against the rig DB wiped the rig user (shared `bridgeleads_idem_test`); had to
+  re-register, reseed and accept terms. Keep rig and pytest on separate databases.
+
+**Caught & fixed:** Codex: backend 3 passes, frontend 7 passes, plus a joint review of the filter. Notable:
+replay traffic counted against the create limit; a 429 hiding a committed twin; migration hardening (invalid
+index, name owned by another object); 409 catch too broad; key minted after scraper creation; stored values not
+validated; 422 retry loop; legacy #404 records starting a duplicate run; the legacy lookup limited to the newest
+100 runs; an older API ignoring the filter opening another scraper's run.
+
+**Pending / Handoff:**
+- Edge config, unchanged: nginx 5/min per-IP bucket on `/jobs`; prod Compose publishes port 8000 on all
+  interfaces.
+- The shared rate limiter retains rejected hits (pre-existing).
+- No recovery test under a non-BYPASSRLS role (needs the cutover roles).
+
+**Facts learned:**
+- React Query v5 runs options-level mutation callbacks after unmount; per-call `mutate(…, {onSettled})` ones don't.
+- `codex exec` needs `< /dev/null`; with `-i image` the prompt must go on stdin.
+- The FE regenerates API types from backend main, so a backend contract change must merge first.
+
+---
+
+## 2026-12-04 — Sign-in page fixes: honest errors, focus, lost messages (FE #403, #405, #406)
+
+**Built / Shipped:** frontend only (bridgeleads-web `app/(auth)/` and `lib/password-length.ts`). Three phases, each
+merged after green CI and the owner's OK. Each production deploy was checked with `vercel inspect bridgeleads.io`,
+which showed it Ready on production: #403 merge f49847ee (dpl_F6UCk7su), #405 f574d8a1 (dpl_3e8kTiHM), #406
+8a3b249c (dpl_H1iTB7xo).
+- **#403 Honest errors.**
+  - Reset password used to call every error an "invalid link". It now matches the backend's exact 400 detail:
+    only "Invalid or expired reset link" and "Reset link already used" show the dead-link view; the two reuse
+    details say "Choose a password you haven't used recently."; a 422 shows "Check the password rules and try
+    again." (UI copy: a 422 can also come from other request validation); rate limits, outages and network errors
+    keep their own messages, and anything else stays generic.
+  - Confirm email: the frontend shows the dead-link view on 400 and "Changing your email isn't available right
+    now." on 404. This backend's `POST /auth/email/confirm` has no feature flag and never answers 404 itself; a 404
+    would come from outside the handler (for example a deployment without the route, or a proxy).
+  - Password length counts code points like the backend (`passwordLength`), 10–72, with one checklist item for
+    both bounds.
+  - Reset and verify ignore submit until the link token is read.
+  - On success the done view shows first. Sign-out then runs; no Sign in link appears while it is pending, and a
+    plain full-load link appears only if it fails.
+- **#405 Focus.** When a form is replaced (register "Check your email", the reset and confirm done views, the
+  invalid-link views), focus moves to the new h1. It uses `focusOnMount`, a module-level ref callback in
+  `_components/AuthMessage.tsx`, with `tabIndex={-1}` and the default `:focus-visible` ring kept.
+- **#406 Lost messages.**
+  - When the account was created but the session could not start, register set "Account created" and then
+    navigated, so the message was lost. Verify sent `?verified=1`, which login never read.
+  - Both now `router.replace` to `/login?account=created` or `/login?verified=1`.
+  - Login shows one notice, by precedence: deletion scheduled > email changed > password reset > account created >
+    verified without a session. It appears only in the password step, and the email field's `aria-describedby`
+    includes it.
+  - The register handoff runs before the plan-pick save, which it starts without awaiting.
+  - The forgot-password heading takes focus too.
+
+**Tried / Decided:**
+- Codex was consulted before code and reviewed every phase.
+- The owner skipped the username field on verify-email. The link token uses the pending-registration ID as `sub`
+  and carries no email address; showing the email would turn a valid link into a bearer credential that reads it.
+- Hydration warnings were closed as not reproduced: none on the six auth pages checked in Chromium on master.
+- The focus ring on a focused heading was kept (Codex). In the Chromium run, keyboard navigation showed the ring
+  and the tested mouse path did not.
+- A notice still reappears on reload or after backing out of MFA, as the existing ones did (Codex Low, not changed).
+
+**Failed / Blocked:**
+- Safari and VoiceOver were not tested; all browser checks ran in Chromium.
+- Rig dead ends:
+  - The first register and verify runs answered `/auth/register` on the backend port, but both post to the
+    same-origin `/api/session/login`.
+  - The sign-up test hit the generic error before submitting when its `GET /auth/config` stub omitted
+    `legal_versions`. The real endpoint returns `legal_versions.terms` and `legal_versions.privacy`.
+  - A stub that stalled every `crypto.subtle.digest` also stalled Next's client navigation. The stall had to target
+    only the plan-pick hash of the test email.
+
+**Caught & fixed:** Codex NO-GOs before merge:
+- a client `<Link>` on the done view let the old sign-out keep running after navigation
+- a Sign in opened in a new tab left the sign-out running in this tab
+- the register handoff still waited on the awaited plan-pick save
+- the login notice could go unannounced while focus sat on the email field
+
+**Pending / Handoff:**
+- Reported to the owner, not fixed (predates this work): `signOutSafely` in one tab can race a sign-in the user
+  starts by hand in another tab.
+- The merged `claude/auth-*` branches are still on GitHub. Deleting them is the owner's call (unassigned).
+
+**Facts learned:**
+- A password-reuse rejection from `POST /auth/reset-password` leaves the reset link unconsumed: retry with a
+  compliant password while the link is still valid and unused. A failure after the token is consumed can require
+  a new link even though the password did not change.
+- Register and verify-email post to the same-origin `/api/session/login` (`step: "register" | "verify-email"`).
+  `SESSION_START_FAILED` ("session-start-failed") means the account exists but no session started.
+- A module-level ref callback has a stable identity, so React 19 calls it on mount and not on every re-render
+  (development Strict Mode may replay it).
+
+---
+
+## 2026-12-03 → 12-04 — Dashboard redesign: one headline, territory banner, design audit (FE #399–#402, #404)
+
+**Built / Shipped:** frontend only (bridgeleads-web `app/(dashboard)/dashboard/` plus the two dashboard notices,
+the shell's Running pill and the Results header). Each PR merged after green CI, and each production deploy was
+checked with the deployment API and `vercel inspect app.bridgeleads.io`.
+- **#399 Simplify the dashboard.** One headline (leads from completed runs in the selected period) replaces five KPI
+  cards. The other four become quiet facts. One 30/90-day period, owned by `page.tsx`, drives every analytics
+  figure (rankings and skip trace used to be fixed at 30d). Sections lose their card boxes, the chart loses its
+  gridlines, and the trend and rankings get conclusion titles. The runs table goes borderless. Skip-trace reads
+  "With skip-trace contacts" (hits over ALL leads, not a hit rate).
+- **#400 Territory banner.** A dark band shows the real WA county map (the landing's `wa-counties.ts` Census paths)
+  with the account's active counties lit. The headline line under the number becomes one short phrase; the
+  owner called the long version noise.
+- **#401 "Today" + date head the banner** in place of the county/scraper counts. The map sits on the right and runs
+  off the bottom edge. The separate title row is gone.
+- **#402 Design audit fixes (13).**
+  - Order: banner → account-blocking notices → number → Recent runs → trend → rankings → setup notices. At 1440 the
+    number starts at 336px (was ~880).
+  - Number vs comparison: the number's line is its dates; the full-day comparison is only the chart title.
+  - Recent runs picks table or compact list by its own width (container query `@min-[64rem]`; at 1024 the old table
+    hid Status and View). It has "Latest attempt" / "Last successful run" columns and shows 4 runs on phones.
+  - Stale data: rows, batches and the sidebar pill come only from a current answer.
+  - Notices: one neutral row each, with no teal fills or animations.
+- **#404** fixes two bugs that predated this work:
+  - Quick start created a second scraper when its run failed to start and the user retried. The stranded scraper id
+    now lives in `_quick-start.ts`, a useSyncExternalStore store keyed by `session.user.id` and mirrored to
+    sessionStorage, with a cross-mount single-flight guard.
+  - Error messages blinked on retries. `failing()` in `_lib.tsx` replaces raw `isError`.
+
+**Tried / Decided:**
+- Codex was consulted before code and reviewed every PR.
+- Primary metric: leads, not records used or scrapes.
+- The comparison comes from ONE 90-day answer, shown only if its last 30 days equal the series on screen, using
+  full days only (a part day against whole ones reads as a decline every morning).
+- Codex first proposed making the headline full-day too. It reversed that because a refresh could flip the
+  headline's dates. Final: the headline includes today ("Nov 4 – today"), and the percentage lives in the chart
+  title.
+- The owner chose banner A (territory map) from six rendered templates, then asked for Today + date in place of
+  the counts.
+- The skip-trace column left the desktop table too (it wrapped at 1440); the Results header links "Scraper
+  settings and skip tracing" instead.
+
+**Failed / Blocked:**
+- Claude in Chrome screenshots time out on the dashboard tab (the page is busy), so live checks were done by
+  reading the accessibility tree; layout was verified only in the local rig.
+- The firecrawl search was out of credits, so banner inspiration came from known patterns, not browsing.
+- The rig's borrowed Redis (6381) was stopped by another session mid-work; the rig moved to its own (6391).
+
+**Caught & fixed:** Codex NO-GOs before merge:
+- stale cached analytics/jobs shown as current after a failed refresh
+- skip-trace share mislabelled as a hit rate
+- a failed batch's finish time shown as a "last successful run"
+- ranking shares using their own bucket sums instead of the headline total
+- the Quick start retry lost after a poll or a remount, and a double click creating two scrapers
+
+**Pending / Handoff:**
+- A lost `POST /jobs` response can still start a second run on retry. That needs server-side idempotency on job
+  creation (not done).
+- Codex's last banner note (show "today so far" beside the number) was declined by the owner.
+
+**Facts learned:**
+- react-query v5 resets a never-loaded query to `pending` with `error: null` at every refetch (query-core
+  `fetchState`), so `isError` blinks between retries; `errorUpdatedAt` survives.
+- Per-call `mutate(…, { onSettled })` callbacks are skipped after the observer unmounts; options-level ones run.
+- `/analytics/summary` buckets by result `created_at` in `ANALYTICS_TIMEZONE`, counts only non-duplicate
+  actionable rows from done jobs, and reads each aggregate in a separate statement (buckets can disagree with
+  the trend for a moment).
+
+---
+
+## 2026-12-02 → 12-03 — Unslop: Deliver, the sign-in pages and the public pages (FE #385–#398)
+
+**Built / Shipped:** frontend only (bridgeleads-web), one page or shared piece at a time (some PRs cover a shared
+component or a group of sign-in pages), all merged and deployed
+to production after green CI (production checked with `vercel inspect app.bridgeleads.io` and a fetch of the
+live page). Deliver #385: cards became one list of rows; long emails and URLs show in full (wrapped, not cut).
+Sign-in pages: #386 shared auth shell (glass removed, solid card, a dark Suspense fallback, the form is a
+`<fieldset disabled>` until hydration and `[autofocus]` is refocused after), #387 login + forgot password, #388
+register / reset / verify (shared `FieldError` and `FormAlert` in `app/(auth)/_components/AuthMessage.tsx`: error
+words in text colour, toned red on an aria-hidden icon), #389 confirm email. Public pages: #390 Pricing, #391
+Coverage (audit note grey with an amber dot), #392 county pages (same note; arrows dropped from the hero button and
+guide links), #393 Guides (meta description and `llms.txt` now name all four guides), #394 guide articles (tighter
+related list, one-line meta line; legal text untouched), #395 PropStream comparison (column headings once on
+desktop, per-row labels sr-only there; "Starter free"), #396 shared legal shell (grey bullets, medium Contents
+toggle; Privacy and Terms), #397 privacy request form (readable errors, medium weight, spinner still under reduced
+motion), #398 its confirm page (same button and spinner). About and Terms needed no page-specific change (Terms took the shared-shell change in #396); Lists (an app page)
+stayed skipped by the owner.
+**Tried / Decided:** owner decisions — sign-in pillar stays animated; solid dark card; Show password stays
+tabbable; register claims kept as written (verified accurate); the shared closing "Start free →" arrow stays
+(owner declined); no contact line on About; Terms keeps its uppercase warranty and liability paragraphs (legal
+conspicuousness). Every page: audit first, then the owner picked refinements, Codex consult and review, rig
+comparison against master; pages with no slop got no PR.
+**Failed / Blocked:** I first told the owner the Pricing table headings were weight 500; they are 400, corrected in
+the thread. The Deliver estimate ("about half as tall") was wrong; it came out 21% shorter. One Terms "before" render
+was taken after the shared-shell edit was already on disk, so Terms was checked on the branch only (text-neutral
+change). Codex once waited on stdin and printed nothing; `</dev/null` fixed it. Git Bash rewrote `/pricing` into a
+Windows path until `MSYS_NO_PATHCONV=1`.
+**Caught & fixed:** Codex NO-GO on the first auth plan: with JavaScript off (or before hydration) the login and
+forgot forms native-GET submitted, putting email and password in the URL (`/login?email=..&password=`), reproduced
+on master; the disabled-until-hydrated fieldset closes it, and autofocus lost under the disabled fieldset is
+restored. The privacy request form's errors were `text-red-700` on the near-black page, measured 2.87:1; now
+text colour (about 16:1) with a red icon. Codex High on Coverage (chip text over the bright pillar) checked on real
+rendered pixels: the changed warning chips are ≥5.85:1, so it did not apply to the diff. Wrap fixes from Codex Lows:
+the warning dot stays on the line with its first word.
+**Pending / Handoff:** all reported to the owner, not fixed; the owner decides each. A plain Coverage chip measures 3.1:1 at its brightest edge where the
+pillar core crosses it at 1440px; "with every statute linked" (Guides lede and `llms.txt`) overstates, since the
+auction guide cites RCW 61.24.031 and the tax guide chapter 84.38 RCW without links; Privacy and Terms still show
+their placeholders ([Legal entity name], [retention period], [country], [mailing address]); auth items on the owner
+list (reset has no 72-character limit and treats every 4xx as an invalid link, register's "Account created" error
+is lost, no username field on verify, hydration warnings, no focus move when a form is replaced, confirm-email retry
+after a consumed token); the shared Nav "Start free" button is still semibold.
+**Facts learned:** rig numbers can miss what sits on top of a canvas: the contrast check compares computed
+backgrounds, so text over the animated pillar needs element screenshots and pixel sampling. The dev CSP blocks the
+local API origin, so rig flows that call it need `bypassCSP` plus a guarded override. `innerText` still includes
+`sr-only` text, which makes visible-text diffs a check that screen-reader labels survived.
+
+---
+
+## 2026-12-01 → 12-02 — Unslop: Results detail, Batch detail, Settings, Live run, Results list, admin (FE #368–#384)
+
+**Built / Shipped:** frontend only (bridgeleads-web), one page at a time, each phase its own PR, all merged and
+deployed to production after green CI: Results detail #368–#372; Batch detail #373–#375 (one record-type
+vocabulary in `lib/record-type-labels.ts`, trustee_sale = "Auction leads"); Settings #376–#379 (neutral
+`SurfaceCard glass={false}`, Billing prices in one format and "Recommended" as quiet text); Live run #380 (cleanup),
+#381 (header, status, ring, tiles), #382 (log and end-of-run panels); Results list #383; admin Counties + Funnel
+#384. Lists was skipped (owner). House rules applied everywhere: teal only for the primary action, selection and
+links; status words in text colour with the semantic colour on an aria-hidden icon or dot; sentence case; >=12px;
+font-medium; no decorative motion; no ellipses; money and ids in mono.
+**Tried / Decided:** owner decisions — Billing cards neutral and "Recommended" quiet text; Live run ring coloured by
+state (teal working, toned green done, toned red failed; the owner overruled Codex's neutral ring), the repeat bar
+under it dropped, View results primary and the CSV secondary; Results list uses "Auction leads" and "batch" finds
+batch rows; funnel bars at true width (no 2% floor). Codex consult before and review after every phase; any
+Critical/High was a NO-GO. Pre-existing bugs found on the way were reported to the owner, not fixed (see Pending).
+**Failed / Blocked:** the local rig login expires within minutes, so a long run died with 401/403 until each run
+started with a fresh login. Bash heredocs turned `
+` inside Python edit strings into real newlines and broke JS
+string literals three times; fixed with `chr()` replacements. The first Live run guard buffered the never-ending
+SSE log stream and hung; the stream now passes through unbuffered. `git add` of an already-staged deletion
+aborted one commit. Codex could not read a `tasks/todo.md` that had been moved in from a temp directory (the
+file kept the temp ACL); rewriting it in place fixed it.
+**Caught & fixed:** Billing annual Upgrade button's accessible name lacked its visible words (WCAG 2.5.3); a Live
+run large count split across two lines at 375px (now sized to its tile with a container query); the back-link
+hover colour lost to an inline style; the Results list amber warning icon at 2.5:1 (toned to 3.96:1); a stale
+comment naming the wrong gate (isLive vs isWorking).
+**Pending / Handoff (owner list, pre-existing, unchanged):** Live run — the log jumps to the bottom on every new
+line, log times are UTC, the Live chip shows for a queued run, focus falls to the page when a run ends during the
+cancel confirm or after a cancel, a failed done-hint confirmation still shows the completion actions. Settings —
+the billing switch dialog does not return focus and orders its buttons differently on mobile; the portal error
+says "No active subscription" for every failure; a bare "$" when the overage rate is missing. Admin — the add
+county form offers eviction (no connector) but not death_certificate; focus falls to the page after an add; the
+funnel header implies paid follows download. Shared components (error-state title weight, skeleton pulse,
+Button press nudge) left for a shared-components pass.
+**Facts learned:** a fail-closed Playwright guard can serve a whole page from fixtures (job rows, the SSE log
+stream, export URL, DELETE, admin reads, and even an `is_admin` flag in the browser's session read) so flows are
+compared against master without touching a backend; record request bodies, focus, contrast, motion (including a
+first-2.5s entrance probe) and overflow per state. Container queries (`text-[clamp(1rem,16cqi,1.5rem)]`) replace
+JS shrink-to-fit counters.
+
+---
+
+## 2026-11-30 → 12-01 — Dashboard + scrapers + New scraper wizard unslop; full "completed today" count (BE #702, FE #338–#363)
+
+**Built / Shipped:** frontend (bridgeleads-web): #338 dashboard and #339 scrapers list unslop; #343 flat
+`.btn-amber`, no repeated reset date on over-limit rows, a failed batch-detail fetch shows Retry instead
+of an empty panel; #344 "Scrapes completed today" counts the whole viewer-local day (it only saw the newest
+100 jobs). Backend #702 (ff565e37): `GET /jobs/completed-count?start&end` (counts the caller's successful jobs
+in [start, end); both bounds required with a UTC offset, end after start, up to 26 h, an invalid window is
+a 422 with a fixed message that never echoes input; per-user `dashboard_read` zone; commits before the
+limiter wait) + migration 178 index
+`ix_jobs_user_status_finished` (CONCURRENTLY; renumbered from 177, which collided with
+feat/dedup-by-record-type). Wizard/edit unslop in six phases: #349 cleanup, #351 plan gates + schedule
+validation, #353 stepper/shell, #360 Fields/Schedule/Delivery on one `StepCard`, #361 County step +
+`useRadioGroup` (every single choice is a real radio group), #363 edit page (shared `buildScheduleConfig`,
+`ProbateTodToggle`).
+**Tried / Decided:** "today" = the viewer's browser day (owner). The rig records the request bodies of 9
+create/edit scenarios (single, two batches, grandfathered TOD null, retired doc type, two-tab 409) and every
+wizard phase had to match master exactly. Focus stays on Continue between steps (a live region announces
+the step) instead of moving to the heading, which would fight the existing focus handling. Radio chips
+are not popover triggers; the explanation is the radio's description plus a separate info button.
+**Failed / Blocked:** two audit claims did not hold and were recorded as such: the edit page's "stale
+plan" (the session plan refreshes on token rotation; master locked correctly after a fresh sign-in +
+downgrade) and "blank" date inputs (a global input style covered the undefined token). The edit-page
+baseline first returned 409 on master too: the server refuses edits while a run is open and the rig has
+no worker, so the rig now cancels open runs between the create and edit phases.
+**Caught & fixed:** real bug: Schedule's Continue skipped weekday/day-of-month (single: an error on a
+hidden screen at Save; batch: a 422). My first fix blocked Continue on a hidden invalid day (Codex).
+Codex rounds on the plan gate (4 passes: a failed background refetch locking controls mid-edit, then two
+timestamp edge cases → fetch-success events), the next-run local-time preview (used today's date across
+DST), and the radio keyboard model (4 passes: re-selecting the checked county cleared the record type, tab
+stop vs focus, popover semantics on radios, stale focus after options change). Backend: overflow 500 →
+422, a limiter stall held a DB transaction (commit first; the regression test was verified by
+removing the commit and watching it fail).
+**Pending / Handoff:** small leftovers in bridgeleads-web `tasks/todo.md` (CountyStep IIFEs, moving
+`useSkipTracePricing`, DocTypePicker's own margin in the wizard). Dependabot moderate alert 19 on
+bridgeleads-web is untouched.
+**Facts learned:** Vercel's prod deploy for a merge is the deployment aliased to bridgeleads.io; check
+`vercel inspect https://bridgeleads.io`, not the commit status (which can still say pending). Next 16
+`next build` runs fine beside a running `next dev` in the same worktree. Windows `localhost` costs ~2 s per
+connect; the rig uses 127.0.0.1.
+
+---
+
+## 2026-12-01 — Marketing width rails (bridgeleads-web #357, #359)
+
+Follow-up to the 2026-11-30 landing entry below, which stopped at #355.
+
+**Built / Shipped:** on the landing, /pricing, /about and /compare/propstream, sections now sit on one of three
+width rails instead of one 1320px column: 1320 for section intros, 1440 for dense grids (record types, plan cards, the /pricing
+comparison table), 1520 for visual bands (hero screen, coverage map, the dated-run figures). The FAQ and
+the About page's essay rows are 1120 wide, set to the right edge of the 1320 column. The closing call to
+action is narrow and centered on every page that has it. #357 (e269cab) did the landing with opt-in props;
+#359 (a716f08) made those layouts the defaults and extended them to /pricing, /about and
+/compare/propstream (its side-by-side table is a 1120 band inside the 760 prose).
+**Tried / Decided:** Codex proposed the rails and which pages to leave alone: /coverage, /guides and the
+county pages stay at 1320 (their label-plus-text rows only spread apart when wider); guide articles (760) and
+/privacy, /terms (609) keep their reading widths. /pricing's billing toggle follows the 1320 intro, so above
+~1416px it sits slightly inside the 1440 cards' edge (intended split).
+**Failed / Blocked:** none.
+**Caught & fixed:** Codex review GO on both PRs; its nits (indentation of the new wrappers) fixed before merge.
+**Pending / Handoff:** real Safari on a Mac/iPhone is still untested (owner, needs an Apple device).
+Playwright WebKit and Firefox pass the 8 routes tested live after #359.
+**Facts learned:** the `centered`, `wide` and `offset` props from #357 no longer exist; FinalCta, Pricing and
+Faq layouts are the defaults. On WebKit the same headline renders a little narrower (font metrics), so width
+checks should compare edges, not exact text widths, across engines.
+
+---
+
+## 2026-11-30 — Landing (bridgeleads-web): restructure, 3D hero, trim, motion system, mobile speed, layout
+
+All frontend (bridgeleads-web). Each PR merged after CI, and its production deploy confirmed Ready and
+checked in Chromium (Playwright) on the live site; Safari/Firefox not checked.
+
+**Built / Shipped:**
+- #340 unslop polish (sentence-case labels, no headline periods, solid cards). #341 restructure into
+  hero, proof, problem, product, record types, how it works, coverage, plans, FAQ, close; verified claims
+  only (no testimonials exist, so proof = live county count, 7 types, one dated Pierce run 294/20/269/5).
+- #342 centered hero with the real Results screenshot tilted in 3D (CSS scroll timeline, md+); same PR
+  regenerated `lib/api-types.generated.ts` (backend schema had drifted; master CI was red).
+- #345 phones get the still pillar image before any WebGL probe (local mobile Lighthouse, 4 interleaved
+  runs per arm on a quiet machine: 62-65 -> 83-85).
+- #347 trim ~2,900 -> ~1,700 words (walkthrough + glossary removed); #347 also regenerated API types
+  after backend #702.
+- #348 motion system: CSS-first primitives, one IntersectionObserver, click-to-play sample run in How it
+  works; 11 of the 20 brief effects live, 9 in a dev-only `/motion-lab` (`page.dev.tsx` +
+  `pageExtensions` only under `next dev`; production 404, no lab code shipped).
+- #350 browser Sentry: lazy-import a 6-function re-export (`lib/sentry-browser-sdk.ts`, chunk 553 ->
+  234 KB) and start it after load + idle (6 s hard deadline); early errors are buffered and replayed through
+  Sentry's own GlobalHandlers wrappers saved at init. Checked against master with ingest intercepted: an
+  error at load, a primitive rejection, a stackless ErrorEvent and a later error gave the same type,
+  mechanism, handled flag, frame count and line/col.
+- #352 product visuals get their own widths (hero screen + coverage map 1520, dashboard 1440) so the page
+  is not one 1320 strip. #354 gtag.js loads at the window load event (owner accepted that visitors who
+  leave before load are not counted). #355 dev deps: minimatch (Dependabot #19) and cross-spawn
+  (critical, Windows batch injection) fixed; npm audit 11 -> 0.
+- Google PageSpeed Insights after all of it: mobile 93 (LCP 3.2 s, TBT 0, CLS 0), desktop 94;
+  Accessibility, Best Practices, SEO 100 on both.
+
+**Tried / Decided:** the GA `lazyOnload` change was dropped (Codex High: page-view loss + script on app
+routes) and later redone properly as #354 with a cancellable, route-retrying loader. A shadcn bump to fix
+minimatch was rejected (23 new transitive packages incl. systeminformation); used an override instead.
+Codex's suggestion to add a Held back record to the probate demo was declined (would be inaccurate).
+
+**Failed / Blocked:** local Lighthouse on this machine is unreliable (OneDrive/CPU spikes gave TBT of
+1-6 s on both arms); several A/B runs had to be discarded. The live mobile drop after #348 looked like a
+motion regression; interleaved local A/Bs with real data showed none (pre 82-83 vs post 83), and
+measurement noise plus the production-only Sentry cost likely explain most of it. Real Safari/Firefox not tested
+(WebKit/Firefox engines not installed; download pending owner OK).
+
+**Caught & fixed:** Codex NO-GO rounds on nearly every PR, all fixed before merge: demo screen-reader
+parity and focus, WCAG 2.2.2 pause control on the record-types tour, lab leaking into production, width
+animations causing reflow, reduced-motion focus loss, Sentry buffer fidelity (coordinates, primitive
+rejections), handler double-call/receiver, snapshot race during the async import, GA route retry.
+
+**Pending / Handoff:** real Safari/Firefox check; footer contact link (needs a working inbox); the
+`@ts-morph/common` minimatch override can go once shadcn pulls @ts-morph/common >= 0.29; Google has no
+real-user (CrUX) data for the site yet.
+
+**Facts learned:** local builds have no Sentry (no DSN) so local perf misses its cost: A/B with
+`NEXT_PUBLIC_VERCEL_ENV=production` + a dummy DSN and intercept `*.sentry.io` in Playwright. Frontend CI's
+API-types check fails whenever backend `schema/openapi.json` on main changes: regenerate and label new
+hold reasons. `next dev` writes an `AGENTS.md` into the repo: never commit it. Marketing pages force
+`color-scheme: dark`, so light/dark render the same.
+
+---
+
+## 2026-12-01 — Snohomish strict qualification goes live; UNKNOWN-address rule; late-delivery speed fix
+
+**Shipped:** FE #346, BE #704 (late release + owner retry), #705 (late-delivery prefilter), #706 (an
+all-UNKNOWN address is missing under snohomish_v1). Owner switched both Snohomish switches on at 03:49 UTC.
+**Tried / Decided:** live test runs on the admin account only (skip tracing and outbound off). Both found only
+copies of the 11-28 deliveries: 0 new, 0 billed, 4 and 218 held with the right reasons on the Results page. The
+tax run exposed "UNKNOWN UNKNOWN" situs addresses passing the address check (246 of 1,370 verified); owner chose
+to hold them. The gate monitor judges Snohomish runs from the rule change on, so older deliveries never page.
+**Caught & fixed:** the #704 jsonb guard made late-delivery discovery 2.5x slower in production (1.1 s -> 2.75 s);
+a cheap key match first brought it back to 1.2 s. Codex caught that a key can be spelled with unicode escapes, so
+any document with an escape still goes on to the full parse. My tool inputs kept turning backslash-u text into
+characters; building it with chr(92) avoided that. The local test DB was behind main's migrations (179).
+**Pending / Handoff:** no brand-new Snohomish lead has been held, retried or late-delivered on real data yet; a
+scheduled check runs after the 2026-12-03 Tribune crawl. Owner/counsel: Tribune terms (O5), blocked sources (O4).
+**Facts learned:** production Postgres is 17.6; pg_input_is_valid parses the whole document, so put cheap filters
+first in a CASE. The Results cards are the frozen breakdown; the tabs are live and can legitimately differ.
+
+## 2026-11-30 — Snohomish strict qualification: FE labels, late release (2d-i), owner retry (2d-ii)
+
+**Built (local, not pushed):** bridgeleads-web `feat/snohomish-held-reasons` (1c3f4a7): words for the
+new reason codes owner_pending / owner_not_on_record, policy-aware Held back copy, no automatic-delivery
+promise for snohomish_v1 rows, `isHeldBack` mirrors the backend's Held back list. Backend
+`feat/snohomish-2d-owner-retry` (stacked on 2d-i 732c02de): late release of snohomish_v1 holds behind
+`SNOHOMISH_LATE_DELIVERY_ENABLED` (default off), and an owner retry (`retry_held_owner_evidence`, beat
+:04/:24/:44) that re-checks rows held only for their owner against the local owner index, daily for 30 days.
+**Tried / Decided:** one switch gates both the retry and the release; the retry selects rows with an SQL
+predicate (`snohomish_owner_retryable_sql`: every other check holds, the owner check fails), pinned to the
+Python reasons by a twin test, so rows that cannot change never take a slot.
+**Caught & fixed (Codex, many rounds):** claim transfer could take the claim of a row late delivery already
+billed once it read as non-actionable (pre-existing for every late-delivery type; now a late_delivery proof
+counts as delivered). A `\u0000` escape anywhere in a json document makes `->`/`->>` raise, even on a row
+another filter would drop in a seq scan; it would have aborted the late-delivery tick for everyone. Every
+late-delivery and retry WHERE read is now under `pg_input_is_valid(doc, 'jsonb')` (Postgres 16+, prod 17.6).
+SQL NULL documents keep their old behavior. Retry: checked_at compared as a parsed timestamp of the writer's
+exact ISO shape (Postgres would also accept 'now'); the write is a single-row compare-and-set on the observed
+evidence plus every eligibility rule. A "future timestamp" rule first used the tick's own start time, which
+would have let an overlapping tick's fresh write be overwritten; the test caught it.
+**Pending / Handoff:** push and PRs need owner approval (FE PR, backend 2d PR). Before the switches flip:
+FE shipped, 2d shipped; then `SNOHOMISH_STRICT_QUALIFICATION` and `SNOHOMISH_LATE_DELIVERY_ENABLED` on.
+**Facts learned:** Postgres json operators de-escape the whole document; `json_typeof` and
+`pg_input_is_valid` do not raise. CASE is the only reliable way to order a guard before a json read.
+
+## 2026-11-30 — Pierce: CAPTCHA kept, dead name-reading lookup removed (#694), strict-rule trial, last source checks
+
+**Owner decisions:** keep CAPTCHA solving for the live Pierce ATIP address fallback (it supplied an address
+for 105 Pierce rows since July, 20 delivered; last needed 2026-11-04). `CAPTCHA_ENABLED` is shared with
+Asotin's live lis pendens scraper, so a global off switch would break Asotin.
+**Shipped:** #694 (live d18a9233) deleted `src/scrapers/enrichment/parcel.py::enrich_parcel`, which had no
+caller and held a second ATIP path that solved a reCAPTCHA and read the taxpayer name (outside the
+RCW 42.56.070(8) clearance, which covers Tacoma code-violation owner naming only) plus an unused Regrid call.
+**Strict-rule trial:** `scripts/strict_lite_report.py` (read-only, counts and row ids only) measures a
+stricter rule for probate / pre_foreclosure / divorce / trustee_sale: parcel + property + mailing + date +
+party, no assessor owner. Pierce, last 90 days: 1 of 1,473 delivered leads newly held (a pre_foreclosure
+lead with no mailing address). No-address leads are already held and unbilled (verified per job: billed =
+non-duplicate - no-address). All counties (parcel + property + mailing): Kitsap 38/38, Okanogan 10/10,
+Island 6/6 would lose every lead. Recommendation (Claude + Codex): keep the strict policy for code
+violations only; the code-violation "verified owner" element is not available for these types without counsel.
+**Caught & fixed:** the first trial run counted 5 complete Pierce auction leads as parcel-less: their
+notices print the parcel with dashes (kept as printed since #184). The report now judges the digits. Codex
+NO-GO x2 on the report (tenant join on scraper_configs; withheld and privacy-suppressed rows counted), then GO.
+**Crawler wording:** an undated NTS drop no longer says "parser gap, lead lost": a notice can also print no
+sale date (Tacoma 26-18955, "will on sell"). Behaviour and the `dropped_undated` counter are unchanged.
+**Sources checked by hand:** Puyallup's permit portal sits behind a bot-protection challenge (not bypassed;
+blocked for us, like Spokane). Sumner's EnerGov public search has no code-case module (permit, plan,
+inspection, request, project only). Neither city is a code-violation source.
+**Past-sale repair re-check:** 0 rows after the 2026-11-29 and 2026-11-30 match beats.
+
+---
+
+## 2026-11-29 — King seven-type audit: recorder, batch, tax, notice-crawl and run-gate reliability
+
+**Built (branch `feat/king-wa-seven-record-types-reliability`, local commits only, not pushed):** plan and
+findings in `tasks/todo.md` (King section).
+- Phase 1 `b64820dc`: a failed King LandmarkWeb 90-day window fails the run (was skipped, DONE short); a full
+  1000-row page needs a count that proves it complete. Batch completion sweep: no LIMIT on selection, ordered
+  least-recently-claimed, finalizes 20; a failing finalize keeps its lease; recovery sweep + watchdog respect
+  `next_retry_at`; stuck-running batch alert (>3h).
+- Phase 2a `3eb67333`: King tax Socrata outage after page retries is transient (bounded worker retry); stale
+  trustee cache with sales warns the customer; daily deferred-lookup backlog alert (reuses the owner/property
+  sweeps' own `_ELIGIBLE_ROW`).
+- Phase 2c `329be372`, `af4da154`, `0b3901d5`: recorder one-day range, form readback before submit, 408/429/5xx
+  retried, short page vs recordsFiltered, death-certificate party orientation, PID in a later cell; notice issue
+  fresh only when every notice saved; unreadable tax charge quarantines its parcel (window-aware, canary);
+  25-min tax scan deadline incl. an opt-in `safe_get(deadline=)`; saved scrapers for a type no connector serves
+  are refused on Run now (422), skipped by the scheduler, and blocked at batch fan-out with the reason.
+- Adversarial `af9a9ef8` + merge `7651b718` (origin/main 37e1bd98; conflict in nts_crawler.py keeps main's
+  stale-issue rule and this branch's lost-notice rule).
+
+**Tried / Decided:** per-type Codex reviews returned NOT READY for six types; 11 defects were verified in code
+and fixed one by one. Rejected "Tracerfy reachable for King" (skip trace is the opt-in paid customer feature).
+Kept on purpose: a notice that fails every week keeps the cache not-fresh (honest; alerts). D1 reports an
+unavailable type under the existing `config_inactive` eligibility code so the API Literal and frontend did not
+change.
+
+**Failed / caught:** Codex rounds caught, among others: test fixtures touching the live Redis gate and alert
+routes; backlog alert counting rows the sweeps skip by design (fixed by reusing their predicates instead of
+hand-copying rules four rounds running); a 402 for an unavailable type; plan-block and run-slot precedence in
+batch fan-out; tax quarantine failing a legitimate empty scan; a dripping or late-EOF body overrunning the scan
+deadline. My own mistakes: scripted edits that turned `
+` escapes into literal newlines (twice), a JS regex
+inside a non-raw Python string (SyntaxWarning), gate EXPECTs written as regex when they are literal, and a
+`codex exec` that hung 2h reading stdin (always pass `< /dev/null`).
+
+**Pending / Handoff (owner):** live checks before relying on R2/R4: LandmarkWeb `#documentCategory` option
+values, date readback and what `recordsFiltered` counts (first live run logs both counts). Phase 2b (CV failed
+jurisdiction in the batch summary). Owner decisions: hold+late-bill King tax leads without an owner; dedup scope
+by record type; 2Captcha on the King recorder vs the brief's CAPTCHA rule. Open Codex items (not regressions
+except as noted): worker claim ignores `next_retry_at` on duplicate delivery; 90-min parent cutoff vs child
+retries and the forced-finalize race; batch sweep now scans every running parent each minute and a failed
+finalize waits for lease expiry (new cost/latency); backlog scan DB cost (needs EXPLAIN on a replica); a
+scheduled run for an unavailable type is skipped with a log line only (was a visible failed job); gzip/header
+trickle can still overrun the tax deadline. Playwright QA not run. Production baseline report not run (Claude
+cannot read prod).
+
+**Facts learned:** King recorder production path is always the JSON fetch (submit sets `_json_results` or
+raises); DOM extraction only ran after it by accident. `ClarkWaProbateScraper` (king_wa_probate.py) is not the
+live Clark recorder (`clark_wa.py` is, per migration 082) - confirm in `county_connectors` before deleting it.
+`ops_alerts` writes an audit row for every call, so tests must count rows written after their own start.
+
+## 2026-11-28 — Snohomish seven-type audit + Phase 1 reliability fixes (PR #685)
+
+**Built (branch `feat/snohomish-wa-seven-record-types-reliability`, not pushed):** plan and baseline in
+`tasks/snohomish-wa-seven.md`.
+- D1: the Tribune back-issue sweep probes up to 2 days late (Snohomish only).
+- D3: a Pacific Publishing page that keeps linking an old issue no longer feeds the cache or renews the crawl
+  heartbeat, so Auction Leads cannot report a false zero. Pre-foreclosure refuses an old issue.
+- D2: dead recorder probate class removed; migration 176 deletes the two dead rows.
+- D4: the tax file lists a bill once per taxpayer and the parser doubled those balances.
+
+**Tried / Decided:** the brief's historical problems were mostly already fixed. Missing pre-foreclosure mailing
+was closed by #275/#346 (0 of 90 rows lack one). The "silent September trustee failures" were runs from before
+`records_found` existed (migration 099), and they billed leads. Kept blocked: probate and divorce (GR 31, paid
+Odyssey, account-gated recorder), death certificate (RCW 70.58A.540), code violation (no public case data with
+owner/status), tax-foreclosure list (RCW 42.56.070(8) click-through). Rejected Codex's date-format point: 20
+"Month D, YYYY" pre-foreclosure dates are the 2026-09-15 owner decision (frozen dedup key).
+
+**Failed / caught:** the first D3 used MAX(notice issue_date), which a sale-free issue never advances (Codex R1).
+The second still ingested the stale PDF before checking it (Codex R2). Final: check the issue's own filename date
+before ingesting. The dry run of the live tax file found D4; no test or review had.
+
+**Facts learned:** prod reads need `railway run -s api` + `DATABASE_URL_MIGRATE` in a READ ONLY transaction; the
+app roles are RLS-scoped and see 0 rows. The Tribune published the 2026-09-23 issue on Friday. Every NTS runs
+twice, so that missed issue lost 0 notices.
+
+**Pending:** owner decisions O1-O3 and O5 in the plan; re-chain 176 at merge; push/PR on approval.
+
+---
+
+## 2026-11-28 — Past-sale leads flagged, not held (#689, FE #336/#337); Pierce code-enforcement sources researched
+
+**Built / Shipped:** owner decision: a lead whose matched trustee sale already ran stays delivered and is
+flagged. #689 (live edb22634): derived export column `auction_status` = Upcoming / Today / Passed (blank
+without an auction date), appended LAST in every layout (legacy, lean pre_foreclosure/trustee_sale, crm_v1
+"Auction Status" after Foreclosure Minimum Bid, segment and batch files; JSON/XLSX share it). FE #336
+(live 209ffbf): the auction chip reads "Sale passed · N days ago" on an amber tint with body text colour
+(about 14.9:1 light, 7.0:1 dark). FE #337 (open): phone lead cards keep the amount and auction date whole.
+**Cleanup:** the QA scraper "QA Pierce probate 1128" was deleted (soft delete: run history kept).
+**Pierce code violations beyond Tacoma (researched, not built):** unincorporated Pierce County's PALS portal
+has an undocumented public JSON API (cases by map box; case #, parcel, address, type, status, dates, plus
+participant name and description). Its Terms of Use modal cites RCW 42.56.070(8) and makes the user
+represent that no list of individuals will be used for commercial purposes ("contacting ... the
+individuals identified on the list"). Verdict (Claude + Codex): blocked by terms, needs counsel. The path
+worth pursuing is a county-provided, property-only export (no participant names or free text) with the
+intended investor use disclosed and confirmed in writing. Cities checked (Lakewood, Puyallup, University
+Place, Bonney Lake, Gig Harbor, Sumner, Fife, Edgewood, DuPont, Fircrest, Steilacoom, Orting, Milton): no
+public code-case data, only complaint forms, 311 apps or permit portals; Puyallup and Sumner unverified
+(Puyallup blocks automated clients; Sumner's EnerGov code module unconfirmed).
+**Caught & fixed:** Codex reviews: #689 GO (JSON/XLSX side effect intended), FE #336 GO, FE #337 GO.
+**Facts learned:** the frontend repo does not allow GitHub auto-merge; merge after checks. The scraper
+delete control is an icon that only appears on hover (title, no aria-label).
+
+---
+
+## 2026-11-28 — Past trustee sales no longer attach to later filings (#686); 8 rows repaired; Pierce live QA
+
+**Built / Shipped:** #684 merged 19:57Z (deployed 7fb47352). #686 merged 20:52Z (deployed c129f695):
+the matcher's past-sale pass skips a pre_foreclosure lead recorded after the sale day
+(`past_sale_can_describe`); `scripts/repair_nts_past_sale_before_filing.py` cleared the stored ones.
+**Repair applied (owner-approved):** 8 Pierce rows detached (2 had been delivered as new); audit copy in
+`enrichment_data.nts_detached`; dry run afterwards printed 0. Re-run the dry run after the next 11:00 UTC
+match beat: it must still print 0.
+**Found by:** responsive QA of a Pierce results page: a lis pendens filed in November carried a
+September sale and its amount from an earlier notice on the same parcel.
+**Live QA in the app (admin account, skip trace off):** Pierce probate 11/16-11/22 on the deployed
+code: 12 found, 11 new, 1 combined, 11 billed, records_found set, CSV exported, every row with parcel and
+mailing. Results page checked at 320/390/430/768/1024/1920 px (cards on phones, no overflow) and in
+dark mode.
+**Caught & fixed:** Codex NO-GO on the repair (High: --apply trusted only an env SHA; Medium: could
+detach a sale still ahead; Low: audit lacked confidence), then GO. The first commit attempt was blocked
+for carrying a real recording number, owner name and address in code and tests; replaced with
+synthetic values.
+**Facts learned:** `railway run` does not set RAILWAY_GIT_COMMIT_SHA; read the deployed commit from
+`railway deployment list --service worker --json` (meta.commitHash). `codex exec` needs `< /dev/null`
+when run without a TTY or it waits on stdin.
+**Open (owner):** a delivered lead may show a sale that already passed ("85 days ago"); hold back or
+flag such leads? Phone details card wraps long amounts. The six Pierce source/policy decisions.
+
+---
+
+## 2026-11-28 — Pierce parcel pass: no silent early stop; live verification of all 5 Pierce types
+
+**Built:** `_fetch_parcels_from_detail` (ARMS) no longer `break`s on navigation failures. Opening a
+detail view or returning to the results raises TransientScrapeError; Next uses the confirmed
+`_go_to_next_page`; a page without detail links is skipped and a coverage check after the loop raises
+if any pending row was never reached; the pass stops once every pending row was looked up.
+The old pass could also loop until the 30-minute limit when Next did not advance (found while running
+the new tests against the old code). Two weak tests tightened (real feature in the CV recovery test;
+the final-poll test now asserts which check saw page 1).
+
+**Caught & fixed:** Codex NO-GO x2 (High: raise on a page with nothing pending; Medium: no successful
+two-page test), then GO.
+
+**Live verification (local, non-persisting, counts only):** probate 10/01-11/20 = 70 records over
+3 pages, 68 parcels (21 with a leading zero), 66 property / 65 mailing; probate 11/10-11/20 = 17/17
+parcels; pre_foreclosure 11/16-11/20 = 14 records, 14 parcels, 13 addresses; Tacoma code violations
+10/28-11/27 = 29 cases, 29 parcels and addresses (owner/mailing come from the later ATIP step);
+trustee_sale after a live Tacoma Daily Index crawl = 14 candidates, 12 stored, 12 leads with parcel
+and address. The one dropped notice (26-18955) prints no sale date in the source ("will on sell"), so
+dropping it is correct; the crawler's "parser gap" wording is wrong for that case.
+
+**Facts learned:** ARMS (Aumentum Recorder, Harris) terms, read first-hand 2026-11-28: no "high
+volume, automated, electronic processes", no data mining, "not ... compiled or linked for commercial
+usage". County code-enforcement case search covers unincorporated Pierce only.
+
+---
+
+## 2026-11-27 — Pierce seven-type audit + two scraper reliability fixes (Phase 1, unpushed)
+
+**Built (branch `feat/pierce-wa-seven-record-types-reliability`, not committed/pushed):**
+- ARMS parcel pass: `_return_to_first_page` replaces a swallowed First-page click. A reset not
+  confirmed by the page dropdown now raises TransientScrapeError (job retried) instead of starting
+  the parcel pass on the last page and delivering earlier pages' rows without parcels.
+- Tacoma code violations: exhausted transient page failures raise TransientScrapeError (job retried)
+  instead of a permanent RuntimeError; ArcGIS 200 bodies with a 4xx `error.code` (not 429) are
+  permanent; backoff uses asyncio.sleep and the request runs in `asyncio.to_thread`.
+- Tests: `tests/test_pierce_arms_parcel_pass.py` (real Chromium), `tests/test_pierce_cv_retry.py`.
+  296 Pierce/qualification/scraper tests pass on a dedicated test DB; ruff clean.
+
+**Tried / Decided:** read-only prod baseline (counts only) in `tasks/pierce-wa-seven.md`. The brief's
+"historical problems" were mostly already fixed: done+NULL `records_found` runs all predate migration
+099 (2026-09-20), guarded by #598; Probate "stuck connecting" = #217 + #273. Tacoma `parcelnumber` is
+`esriFieldTypeString` (live metadata), so leading zeros are safe; no change.
+
+**Caught & fixed:** Codex NO-GO round 1: High (invalid-query error bodies promoted to job retries),
+Medium (sync request on the event loop), Low (reset landing in the final poll). Round 2: GO.
+
+**Failed / Blocked:** owner/counsel decisions needed before any new Pierce type: ARMS terms ban
+commercial/automated use (P0-4); LINX terms ban redistribution; tax_delinquent has no lawful balance
+source; death_certificate has no lawful recent source; strict qualification for non-CV types changes
+billing; ATIP reCAPTCHA solving conflicts with the no-CAPTCHA-bypass rule.
+
+**Pending / Handoff:** commit + PR on owner OK. Codex noted the parcel pass can still stop early on
+detail-entry / Back to Results / Next failures inside `_fetch_parcels_from_detail` (records still
+delivered, without parcels); not changed here. Two Low test gaps (recovery test uses an empty page).
+
+**Facts learned:** local test DBs must not use port 5432: `src/db/session.py` rewrites the sync URL
+`:5432/` -> `:6543/`. Use a container on another port.
+>>>>>>> origin/main
 
 ---
 

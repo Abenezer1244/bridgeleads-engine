@@ -96,7 +96,7 @@ def report_lookups_for_user(
                    entitlement_ends_at
             FROM users
             WHERE id = :uid
-            FOR UPDATE
+            FOR NO KEY UPDATE
         """),
         {"uid": user_id},
     ).fetchone()

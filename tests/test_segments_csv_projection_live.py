@@ -208,6 +208,9 @@ async def test_no_promised_column_is_silently_blank(
         "overlap",
         # Only a tax foreclosure listing has a minimum bid; this lead is not one.
         "foreclosure_minimum_bid",
+        # A King tax balance's facts; this lead is not one.
+        "tax_balance_as_of", "tax_balance_status", "tax_payment_status", "tax_state", "tax_sale_date",
+        "owner_name_basis",   # King names only (2026-12-26)
     }
     blank = {c for c in OVERLAP_LEAD_COLUMNS if not (row.get(c) or "").strip()}
     unexpected = blank - allowed_blank
@@ -261,3 +264,16 @@ async def test_a_bid_only_tax_lead_keeps_its_bid_behind_a_non_tax_representative
                                             "lists": "Probate, Tax", "counties": "cowlitz"})], out)
     (row,) = list(csv.DictReader(io.StringIO(out.getvalue())))
     assert (row["foreclosure_minimum_bid"], row["delinquent_amount"]) == ("22912.46", "")
+
+
+async def test_a_blank_amount_from_a_source_that_prints_none_says_so(
+    db: AsyncSession, starter_user: User
+):
+    """Douglas's recorder sells the notice's image; the Lists CSV must not read as a miss."""
+    rid = await _seed(db, starter_user)
+    await db.execute(text(
+        "UPDATE results SET default_amount = NULL, "
+        "enrichment_data = '{\"nts\": {\"source\": \"douglas_recorder\"}}' WHERE id = :r"), {"r": rid})
+    await db.commit()
+    row = await _export_row(db, starter_user, rid)
+    assert (row["default_amount"], row["default_amount_type"]) == ("", "Not published by the county")

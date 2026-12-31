@@ -37,6 +37,7 @@ Volume reference (okanogan 2026-04-11):
 import re
 
 from src.api.middleware.security import add_scrape_domain
+from src.config import settings
 from src.scrapers.base_scraper import BridgeScraper, ScrapedRecord
 from src.scrapers.divorce import is_divorce_doc, orient_divorce_party
 from src.scrapers.preforeclosure import (
@@ -47,6 +48,7 @@ from src.scrapers.probate import orient_probate_party
 from src.scrapers.reliability import (
     ScraperBlockedError,
     ScraperExecutionError,
+    TransientScrapeError,
     classify_results_page,
     detect_block,
 )
@@ -204,7 +206,7 @@ class TylerSelfServiceScraper(BridgeScraper):
 
         # Step 1: disclaimer (a required disclaimer we cannot accept = real failure)
         if not await self._bypass_disclaimer():
-            raise ScraperExecutionError(
+            raise TransientScrapeError(
                 self.county, "Tyler SelfService",
                 "disclaimer bypass failed (search never started)",
                 record_type=self.active_record_type,
@@ -225,6 +227,7 @@ class TylerSelfServiceScraper(BridgeScraper):
 
         _logger.info("Document Type Search URL: %s", search_url)
         await self.navigate(search_url)
+        self._raise_if_refused()
         try:
             await self.page.wait_for_load_state("networkidle", timeout=15_000)
         except Exception:
@@ -339,6 +342,14 @@ class TylerSelfServiceScraper(BridgeScraper):
 
         return filtered
 
+    def _raise_if_refused(self) -> None:
+        """A 403/429 page has no disclaimer either: it must not read as "already accepted"."""
+        if self.nav_status in (403, 429):
+            raise ScraperBlockedError(
+                self.county, "Tyler SelfService", f"portal refused us (HTTP {self.nav_status})",
+                record_type=self.active_record_type,
+            )
+
     async def _bypass_disclaimer(self) -> bool:
         """Force-enable and click the disclaimer Accept button.
 
@@ -349,35 +360,46 @@ class TylerSelfServiceScraper(BridgeScraper):
         — no real consent is recorded beyond a cookie that subsequent
         page loads respect.
         """
-        try:
-            await self.page.wait_for_load_state("networkidle", timeout=10_000)
-        except Exception:
-            pass
+        for attempt in range(1, settings.MAX_RETRIES + 1):
+            if attempt > 1:
+                # A click can be aborted by the portal (net::ERR_ABORTED, production
+                # 2026-12-25). Load the page again: the answer may have gone through.
+                await self.navigate(self.base_url)
+            self._raise_if_refused()
+            try:
+                await self.page.wait_for_load_state("networkidle", timeout=10_000)
+            except Exception:
+                pass
 
-        btn = self.page.locator("#submitDisclaimerAccept").first
-        if await btn.count() == 0:
-            # Already past disclaimer (cookie set from prior run)
-            _logger.info("No disclaimer found — assumed already accepted")
+            btn = self.page.locator("#submitDisclaimerAccept").first
+            if await btn.count() == 0:
+                # Already past disclaimer (cookie set from prior run)
+                _logger.info("No disclaimer found — assumed already accepted")
+                return True
+
+            await self.page.evaluate(
+                "() => { const b = document.getElementById('submitDisclaimerAccept');"
+                "  if (b) { b.disabled = false; b.removeAttribute('disabled'); } }"
+            )
+
+            try:
+                async with self.page.expect_navigation(timeout=15_000, wait_until="domcontentloaded") as answer:
+                    await btn.click()
+                response = await answer.value
+                self.nav_status = response.status if response else None
+            except Exception as exc:
+                _logger.warning("Disclaimer click %d/%d failed: %s",
+                                attempt, settings.MAX_RETRIES, str(exc)[:120])
+                continue
+            self._raise_if_refused()
+
+            try:
+                await self.page.wait_for_load_state("networkidle", timeout=10_000)
+            except Exception:
+                pass
+            _logger.info("Disclaimer accepted, now at: %s", self.page.url)
             return True
-
-        await self.page.evaluate(
-            "() => { const b = document.getElementById('submitDisclaimerAccept');"
-            "  if (b) { b.disabled = false; b.removeAttribute('disabled'); } }"
-        )
-
-        try:
-            async with self.page.expect_navigation(timeout=15_000, wait_until="domcontentloaded"):
-                await btn.click()
-        except Exception as exc:
-            _logger.warning("Disclaimer click failed: %s", str(exc)[:120])
-            return False
-
-        try:
-            await self.page.wait_for_load_state("networkidle", timeout=10_000)
-        except Exception:
-            pass
-        _logger.info("Disclaimer accepted, now at: %s", self.page.url)
-        return True
+        return False
 
     async def _discover_search_url(self) -> str | None:
         """Walk from /Web/ home to the Document Type Search URL.

@@ -107,7 +107,7 @@ def _pending_deletion(uid: str) -> None:
 async def test_every_route_is_off_until_enabled(client, starter_user, store) -> None:
     auth = await _session(client, starter_user)
     eid = _ready(str(starter_user.id))
-    token = mint_account_export_token(str(starter_user.id), eid, 60)
+    token = mint_account_export_token(str(starter_user.id), eid, 60, cg=0)
     assert (await _ask(client, auth)).status_code == 404
     assert (await client.get("/auth/export", headers=auth)).status_code == 404
     assert (await client.get(f"/auth/export/{eid}/url", headers=auth)).status_code == 404
@@ -218,15 +218,25 @@ async def test_the_download_token_is_strict(
     assert (await client.get(base)).status_code == 401
     assert (await client.get(base + "garbage")).status_code == 401
     # A job download token for the same id never opens an export.
-    assert (await client.get(base + mint_download_token(uid, eid, 60))).status_code == 401
+    assert (await client.get(base + mint_download_token(uid, eid, 60, cg=0))).status_code == 401
     # Expired.
-    assert (await client.get(base + mint_account_export_token(uid, eid, -1))).status_code == 401
+    assert (await client.get(base + mint_account_export_token(uid, eid, -1, cg=0))).status_code == 401
     # Minted for another export.
-    assert (await client.get(base + mint_account_export_token(uid, theirs, 60))).status_code == 403
+    assert (await client.get(base + mint_account_export_token(uid, theirs, 60, cg=0))).status_code == 403
     # Another account's token naming this export: the row is not theirs.
-    assert (await client.get(base + mint_account_export_token(other, eid, 60))).status_code == 404
+    assert (await client.get(base + mint_account_export_token(other, eid, 60, cg=0))).status_code == 404
     # A malformed id is a 404 before any credential check.
     assert (await client.get("/auth/export/nope/download?token=x")).status_code == 404
+    # Generation-0 owner, no cutoff: the claim removed (re-signed) is refused, not read as 0.
+    import jwt
+
+    from src.config import settings
+
+    claims = jwt.decode(mint_account_export_token(uid, eid, 60, cg=0),
+                        options={"verify_signature": False})
+    claims.pop("cg")
+    bare = jwt.encode(claims, settings.SECRET_KEY, algorithm="HS256")
+    assert (await client.get(base + bare)).status_code == 401
     assert store.read == []
 
 
@@ -235,7 +245,7 @@ async def test_logout_all_and_a_deletion_request_kill_issued_links(
         client, starter_user, business_user, export_on, store) -> None:
     uid = str(starter_user.id)
     eid = _ready(uid)
-    token = mint_account_export_token(uid, eid, 3600)
+    token = mint_account_export_token(uid, eid, 3600, cg=0)
     time.sleep(1.1)  # iat has second resolution; the cutoff must be later
     auth = await _session(client, starter_user)
     assert (await client.post("/auth/logout-all", headers=auth)).status_code == 204
@@ -243,7 +253,7 @@ async def test_logout_all_and_a_deletion_request_kill_issued_links(
 
     other = str(business_user.id)
     theirs = _ready(other)
-    fresh = mint_account_export_token(other, theirs, 3600)
+    fresh = mint_account_export_token(other, theirs, 3600, cg=0)
     _pending_deletion(other)  # decision A: no download while scheduled for deletion
     assert (await client.get(f"/auth/export/{theirs}/download?token={fresh}")).status_code == 401
     assert store.read == []
@@ -253,7 +263,7 @@ async def test_logout_all_and_a_deletion_request_kill_issued_links(
 async def test_an_expired_export_never_downloads(client, starter_user, export_on, store) -> None:
     uid = str(starter_user.id)
     eid = _ready(uid, expired=True)
-    token = mint_account_export_token(uid, eid, 60)
+    token = mint_account_export_token(uid, eid, 60, cg=0)
     assert (await client.get(f"/auth/export/{eid}/download?token={token}")).status_code == 404
     assert store.read == []
 
@@ -265,7 +275,7 @@ async def test_a_storage_failure_is_a_503_not_a_broken_file(
     store.fail = True
     uid = str(starter_user.id)
     eid = _ready(uid)
-    token = mint_account_export_token(uid, eid, 60)
+    token = mint_account_export_token(uid, eid, 60, cg=0)
     assert (await client.get(f"/auth/export/{eid}/download?token={token}")).status_code == 503
     assert await _events(db, starter_user, "account_export_downloaded") == 0
 
@@ -274,5 +284,28 @@ async def test_a_storage_failure_is_a_503_not_a_broken_file(
 async def test_a_signed_token_with_a_malformed_subject_is_refused(
         client, starter_user, export_on, store) -> None:
     eid = _ready(str(starter_user.id))
-    token = mint_account_export_token("not-a-uuid", eid, 60)
+    token = mint_account_export_token("not-a-uuid", eid, 60, cg=0)
     assert (await client.get(f"/auth/export/{eid}/download?token={token}")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_an_app_minted_link_is_judged_by_version_not_clock(
+        client, starter_user, export_on, store) -> None:
+    """The link /url mints carries the account's credential generation: a revoke
+    cutoff stamped by a clock running ahead does not kill it, a revocation does."""
+    from datetime import UTC, datetime, timedelta
+
+
+    uid = str(starter_user.id)
+    auth = await _session(client, starter_user)
+    eid = _ready(uid)
+    url = (await client.get(f"/auth/export/{eid}/url", headers=auth)).json()["url"]
+    ahead = datetime.now(UTC) + timedelta(hours=1)
+    with sync_engine.begin() as c:
+        c.execute(text("UPDATE users SET revoked_at = :t WHERE id = :u"), {"t": ahead, "u": uid})
+    assert (await client.get(url)).status_code == 200
+
+    with sync_engine.begin() as c:
+        c.execute(text("UPDATE users SET credential_generation = credential_generation + 1 "
+                       "WHERE id = :u"), {"u": uid})
+    assert (await client.get(url)).status_code == 401

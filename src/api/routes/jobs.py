@@ -5,6 +5,7 @@ import concurrent.futures
 import functools
 import html
 import json
+import math
 import secrets
 import threading
 import time
@@ -29,6 +30,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    tuple_,
     type_coerce,
     update,
 )
@@ -40,8 +42,14 @@ from src.api import sse_leases
 from src.api.auth import CurrentUser, get_auth_context
 from src.api.deps import get_db, get_rls_db
 from src.api.dialer_filters import dialer_ready_conditions
+from src.api.download_spool import ClosingStreamingResponse, DownloadSpool, spooled_csv
 from src.api.entitlements import raise_plan_features, skip_trace_violation
-from src.api.errors import no_store_errors, run_refusal_http
+from src.api.errors import (
+    is_database_lock_contention,
+    is_database_unavailable,
+    no_store_errors,
+    run_refusal_http,
+)
 from src.api.lead_actionability import (
     ADDRESS_PLACEHOLDER,
     DELIVERY_EXCLUDED_KEY,
@@ -53,8 +61,8 @@ from src.api.lead_actionability import (
 )
 from src.api.lead_qualification import (
     HOLD_KEY,
-    POLICY_CODE_VIOLATION,
     is_subject,
+    policy_of,
     qualification_reasons,
     qualification_state,
 )
@@ -94,14 +102,20 @@ from src.api.schemas import (
     ContactLookupSummary,
     ContactLookupUnavailableResponse,
     DuplicateSource,
+    IdempotencyKeyReusedResponse,
+    JobCompletedCount,
+    JobCompletedCountRefused,
     JobCreate,
     JobResponse,
     LogLine,
+    PlainRefusalResponse,
     QualificationReason,
+    RequestValidationErrorResponse,
     ResultRow,
     ResultsPage,
     RunBreakdown,
 )
+from src.api.task_publish import publish
 from src.api.tax_filters import build_tax_conditions, tax_cap_condition
 from src.config import settings
 from src.config.constants import (
@@ -117,37 +131,21 @@ from src.config.lookup_pricing import included_lookups_remaining, unit_price_cen
 from src.db import Job, JobLog, Result, ScraperConfig, User
 from src.db import session as db_session
 from src.utils.logger import setup_logger
-from src.utils.owner_pending import is_king_tax, owner_name_pending
+from src.utils.owner_basis import owner_name_basis
+from src.utils.owner_pending import is_king_run, is_king_tax, owner_name_pending
 from src.utils.skip_trace_pause_state import UNKNOWN as PAUSE_UNKNOWN
 from src.utils.skip_trace_pause_state import PauseState, read_pause_state
 
 _logger = setup_logger("api.jobs")
 
-# Rows per cursor FETCH when a job's lead CSV streams (download_export): small
+# Rows per cursor FETCH when a job's lead CSV is built (download_export): small
 # enough to keep the API's memory flat, large enough not to round-trip per row.
 _DOWNLOAD_STREAM_ROWS = 500
-
-
-class _ClosingStreamingResponse(StreamingResponse):
-    """A StreamingResponse that always runs `on_close` when the response ends,
-    however it ends. Starlette can return without closing the body iterator when
-    a send fails, and an iterator that never started has no `finally` to run; a
-    server-side cursor left to garbage collection would hold its transaction
-    (and a pooled connection) open. `on_close` must be idempotent."""
-
-    def __init__(self, *args, on_close, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._on_close = on_close
-
-    async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            await self._on_close()
 
 # Live log stream (GET /jobs/{id}/logs).
 _SSE_TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
 _SSE_MAX_DURATION_SECONDS = 1800
+_SSE_ADMISSION_SECONDS = 5  # a stream may wait this long for Redis to grant its slot
 _SSE_STATUS_CHECK_SECONDS = 60
 # How often the stream sends a comment line when the job is quiet.
 #
@@ -164,6 +162,15 @@ _SSE_STATUS_CHECK_SECONDS = 60
 # must not be conflated — a healthy connection to a dead worker is exactly the
 # state the whole Live Run rework exists to stop misreporting.
 _SSE_KEEPALIVE_SECONDS = 15
+# How long a stream whose job is over keeps listening for its last lines: the worker marks
+# a job done before it writes its closing line and publishes the end.
+_SSE_END_GRACE_SECONDS = 5
+_SSE_TIMEOUT_EVENT = "data: {\"type\": \"timeout\"}\n\n"
+# Stored lines read (and held) at a time when a log is replayed.
+_LOG_PAGE_ROWS = 500
+# A finished job's replay holds no lease; it is cut when one step (the next page read, or a
+# send to a client that stopped reading) takes longer than this.
+_REPLAY_STEP_SECONDS = 30
 _SSE_HEADERS = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",  # Disable nginx buffering for SSE
@@ -270,9 +277,18 @@ async def list_jobs(
             "newest-100 window. The batch shows as one combined row instead."
         ),
     ),
+    scraper_config_id: uuid.UUID | None = Query(
+        None,
+        description=(
+            "Only this scraper's runs, filtered before the newest-100 limit, so a "
+            "scraper's runs are found however many newer runs the account has."
+        ),
+    ),
     db: AsyncSession = Depends(get_rls_db),
 ) -> list[JobResponse]:
     stmt = select(Job).where(Job.user_id == current_user.id)
+    if scraper_config_id is not None:
+        stmt = stmt.where(Job.scraper_config_id == str(scraper_config_id))
     if exclude_batch_children:
         # Filter batch children out BEFORE the LIMIT (Codex P1) — annotating
         # batch_id post-fetch would let a large batch's children fill the window
@@ -309,10 +325,115 @@ async def list_jobs(
     return responses
 
 
+# A calendar day is 23 to 25 hours across a DST change; the cap keeps this a
+# "one day" count. Migration 178's (user_id, status, finished_at) index bounds the scan.
+COMPLETED_COUNT_MAX_SPAN = timedelta(hours=26)
+_COMPLETED_COUNT_BAD_WINDOW = (
+    "start and end must be ISO 8601 times with a UTC offset, end after start and at "
+    "most 26 hours later."
+)
+
+
+def _utc_instant(value: str | None) -> datetime:
+    """An offset-bearing ISO 8601 time as UTC, or a 422 with a fixed message (never
+    the rejected input). Parsed here rather than by FastAPI so every refusal carries
+    the route's no-store header; a date at the edge of the calendar (0001 at +14:00)
+    overflows the conversion and is refused, not a 500."""
+    try:
+        parsed = datetime.fromisoformat(value) if value else None
+        if parsed is None or parsed.tzinfo is None:
+            raise ValueError
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=_COMPLETED_COUNT_BAD_WINDOW
+        ) from None
+
+
+def _window_param(name: str, description: str) -> dict:
+    return {
+        "name": name, "in": "query", "required": True, "description": description,
+        "schema": {"type": "string", "format": "date-time", "title": name.capitalize()},
+    }
+
+
+# Declared before GET /{job_id}, which would otherwise take "completed-count" as an id.
+# The bounds are parsed in the body (so every refusal is no-store and echo-free), which
+# makes FastAPI see them as optional; the published contract says what the route needs.
+@router.get(
+    "/completed-count",
+    response_model=JobCompletedCount,
+    responses={422: {"model": JobCompletedCountRefused}},
+    openapi_extra={"parameters": [
+        _window_param("start", "Inclusive start: ISO 8601 with a UTC offset."),
+        _window_param("end", "Exclusive end: ISO 8601 with a UTC offset, at most 26 hours after start."),
+    ]},
+)
+async def count_completed_jobs(
+    request: Request,
+    current_user: CurrentUser,
+    response: Response,
+    # Published by openapi_extra above as required date-times.
+    start: str | None = Query(None, include_in_schema=False),
+    end: str | None = Query(None, include_in_schema=False),
+    db: AsyncSession = Depends(get_rls_db),
+) -> JobCompletedCount:
+    """Runs of the caller that finished successfully in [start, end).
+
+    The dashboard sends the viewer's local midnight and the next one, so "today"
+    is the viewer's day, not a server zone. GET /jobs returns only the newest 100
+    runs, so counting that page undercounted a busy day. Batch children count
+    one by one, as they do on the dashboard card.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    user_id = str(current_user.id)
+    # Auth and the RLS bind ran SQL, so a transaction is open. End it before waiting
+    # on Redis: a stalled limiter must not hold a database connection per dashboard
+    # poll. The after_begin listener re-binds RLS when the count opens the next one.
+    await db.commit()
+    with no_store_errors():
+        # Own per-user bucket; a stalled limiter proceeds (a read buys nothing and
+        # a polling dashboard must not flap to 503), as the lookup reads do.
+        try:
+            await asyncio.wait_for(
+                rate_limit(request, zone="dashboard_read", identifier=user_id),
+                _LOOKUP_REDIS_CALL_BOUND_S,
+            )
+        except TimeoutError:
+            _logger.warning("completed-count: rate limiter stalled; proceeding")
+        start_utc, end_utc = _utc_instant(start), _utc_instant(end)
+        span = end_utc - start_utc
+        if span <= timedelta(0) or span > COMPLETED_COUNT_MAX_SPAN:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=_COMPLETED_COUNT_BAD_WINDOW,
+            )
+        count = (
+            await db.execute(
+                select(func.count())
+                .select_from(Job)
+                .where(
+                    Job.user_id == user_id,
+                    Job.status == "done",
+                    Job.finished_at >= start_utc,
+                    Job.finished_at < end_utc,
+                )
+            )
+        ).scalar_one()
+    return JobCompletedCount(count=count)
+
+
 # ─── One active run per scraper (UX audit F-003, migration 104) ──────────────
 # The partial unique index is the authority; the pre-check below only turns the
 # common case into a clear 409 before any other work.
 ONE_ACTIVE_JOB_INDEX = "uq_jobs_one_active_per_config"
+# Migration 181: one job per (user, idempotency key).
+IDEMPOTENCY_KEY_INDEX = "uq_jobs_user_idempotency_key"
+
+
+class IdempotencyRaceError(Exception):
+    """A concurrent create with the same idempotency key committed first. The
+    session is rolled back; the caller re-reads that job and replays it."""
 
 
 def _run_in_flight_http(job_id: str | None, *, stopping: bool) -> HTTPException:
@@ -352,6 +473,7 @@ async def enqueue_scrape_job(
     config: "ScraperConfig",
     trigger: str,
     request: Request,
+    idempotency_key: str | None = None,
 ) -> "Job":
     """Enforce the run gates, create a pending Job for `config`, commit, then
     enqueue the Celery scrape task. POST /jobs is its only caller; the scheduler
@@ -364,6 +486,7 @@ async def enqueue_scrape_job(
     GET /scrapers reports, so Run now cannot disagree with this gate. In order:
       * 409 run_in_flight: a config with an active job, or one cancelled mid-run
         whose worker has not stopped yet (see Job.holds_run_slot);
+      * 422 when no active connector serves the scraper's record type (D1);
       * 402 entitlement (structured), when the plan does not include this
         record type or county — audit-logged only while ENTITLEMENT_ENFORCEMENT
         is off. An existing config can outlive a downgrade, so this re-validates
@@ -390,6 +513,11 @@ async def enqueue_scrape_job(
                 "message": eligibility.message,
             },
         )
+    if eligibility.code == "config_inactive":
+        # Reached only for an ACTIVE scraper whose record type no connector serves
+        # (an inactive one is a 404 above): not a payment problem, so not a 402 (D1).
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=eligibility.message)
     # Raises the structured 402 when enforcing; audit-logs otherwise.
     enforce_runnable_http(eligibility.violation, user=current_user, context="create_job")
     if not eligibility.can_run:
@@ -403,6 +531,7 @@ async def enqueue_scrape_job(
         scraper_config_id=config.id,
         status="pending",
         trigger=trigger,
+        idempotency_key=idempotency_key,
     )
     # Plain values, read BEFORE the flush: a rollback below expires every ORM
     # object in the session, and reading an expired attribute lazy-loads, which an
@@ -415,9 +544,12 @@ async def enqueue_scrape_job(
         # Only the one-active-run index means "already running"; any other
         # violation is a real error and must not be dressed up as a 409.
         fields = _integrity_error_fields(exc)
-        if fields.get("sqlstate") != "23505" or ONE_ACTIVE_JOB_INDEX not in (
-            fields.get("constraint_name") or ""
-        ):
+        constraint = fields.get("constraint_name") or ""
+        if fields.get("sqlstate") == "23505" and IDEMPOTENCY_KEY_INDEX in constraint:
+            # Same key, a concurrent create committed first: the caller replays it.
+            await db.rollback()
+            raise IdempotencyRaceError() from None
+        if fields.get("sqlstate") != "23505" or ONE_ACTIVE_JOB_INDEX not in constraint:
             raise
         # A concurrent request won the race between our pre-check and insert.
         # Roll back first (the session is unusable until then; the RLS GUC is
@@ -446,8 +578,9 @@ async def enqueue_scrape_job(
     from src.workers.tasks import run_scrape_job
 
     queue = scrape_queue_for_plan(current_user.plan)
+    job_id = job.id
     try:
-        run_scrape_job.apply_async(args=[job.id], queue=queue)
+        await publish(lambda: run_scrape_job.apply_async(args=[job_id], queue=queue))
     except Exception:
         # Broker publish failed (e.g. Redis blip). The job is already durably
         # committed 'pending', so we do NOT 500: a 500 here would tell the client
@@ -466,11 +599,175 @@ async def enqueue_scrape_job(
     return job
 
 
+def _canonical_uuid(value: str) -> str:
+    """A UUID string in canonical form, or the value unchanged if it is not one."""
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        return value
+
+
+async def _keyed_replay(
+    db: AsyncSession, user_id: str, config_id: str, trigger: str, key: str
+) -> tuple[Job, ScraperConfig | None] | None:
+    """The job this user already created with idempotency ``key`` and its scraper, as
+    a replay answers it; None when there is none.
+
+    Owner-scoped on every read (RLS is the belt). The original job comes back
+    whatever happened since: finished, failed or cancelled, and even after the
+    plan, quota or connector changed or the scraper was deactivated, because the
+    request it answers was already accepted. A different request under the same
+    key (another scraper or trigger) is a client bug: 422, never a silent replay.
+    Keys are one namespace per account: the dashboard (manual/test) and the public
+    API (api) never replay each other's runs.
+    """
+    job = (await db.execute(
+        select(Job).where(Job.user_id == user_id, Job.idempotency_key == key)
+    )).scalar_one_or_none()
+    if job is None:
+        return None
+    if (
+        _canonical_uuid(str(job.scraper_config_id)) != _canonical_uuid(config_id)
+        or job.trigger != trigger
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "idempotency_key_reused",
+                "message": "This idempotency key was already used for a different run request.",
+            },
+        )
+    config = (await db.execute(
+        select(ScraperConfig).where(
+            ScraperConfig.id == job.scraper_config_id,
+            ScraperConfig.user_id == user_id,  # active or not: the job exists either way
+        )
+    )).scalar_one_or_none()
+    return job, config
+
+
+async def start_run(
+    db: AsyncSession,
+    current_user,
+    config_id: str,
+    trigger: str,
+    request: Request,
+    idempotency_key: str | None = None,
+    require=None,
+    still_allowed=None,
+) -> tuple[Job, ScraperConfig | None, bool]:
+    """Start a run of one of the user's active scrapers: (job, its scraper, replayed).
+
+    The one run-start path of POST /jobs (dashboard) and POST /api/v1/scrapers/{id}/runs.
+    ``require(config)`` is the caller's own refusal for a scraper it may not run (the API
+    raises for one with side effects); it runs after the replay, so a request already
+    accepted always gets its run back. ``still_allowed()`` is awaited last before the run
+    is made, in its transaction: a key revoked while the request waited starts nothing.
+    Raises the dashboard's HTTPExceptions; the API maps
+    them. After a refusal or race the session was rolled back: callers read ``user_id``
+    and the returned objects, never ORM objects they held before (they are expired).
+    """
+    user_id = str(current_user.id)
+    key = idempotency_key
+
+    async def replay() -> tuple[Job, ScraperConfig | None, bool] | None:
+        found = await _keyed_replay(db, user_id, config_id, trigger, key)
+        if found is None:
+            return None
+        audit_log(request, "job_create_replayed", user_id, f"job_id={found[0].id}")
+        return found[0], found[1], True
+
+    # Auth ran SQL, so a transaction is open. End it before every wait on Redis;
+    # the after_begin listener re-binds RLS on the next one.
+    await db.commit()
+    # Every request, replays included, spends the per-user request budget; only
+    # a create spends `jobs` below.
+    await rate_limit(request, zone="job_requests", identifier=user_id)
+
+    # Idempotent replay (migration 181) BEFORE the create limit and every gate: a
+    # client retrying a create whose response was lost gets the job it already
+    # has, even at the create limit or after its run finished.
+    if key:
+        if (found := await replay()) is not None:
+            return found
+        await db.commit()
+    try:
+        await rate_limit(request, zone="jobs", identifier=user_id)
+    except HTTPException as exc:
+        # The same request's twin may have committed while this one waited: a 429
+        # must not hide the job this key already has.
+        if key and exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            if (found := await replay()) is not None:
+                return found
+        raise
+
+    # Verify scraper config belongs to user AND is active (a manual "Run now"
+    # only targets a real, non-soft-deleted scraper).
+    config_result = await db.execute(
+        select(ScraperConfig).where(
+            ScraperConfig.id == config_id,
+            ScraperConfig.user_id == user_id,
+            ScraperConfig.active,
+        )
+    )
+    config = config_result.scalar_one_or_none()
+    if config is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scraper not found")
+    if require is not None:
+        require(config)
+    if still_allowed is not None:
+        await still_allowed()
+
+    try:
+        job = await enqueue_scrape_job(
+            db, current_user, config, trigger, request, idempotency_key=key
+        )
+    except IdempotencyRaceError:
+        # A concurrent create with this key won the insert: replay it.
+        found = await replay()
+        if found is None:
+            raise RuntimeError("idempotency key index fired but no keyed job is visible") from None
+        return found
+    except HTTPException as exc:
+        # The run-in-flight refusal can be this same request's concurrent twin
+        # having committed between the replay read above and the run gate: with a
+        # key, check again and replay it rather than refuse it.
+        if (
+            key
+            and exc.status_code == status.HTTP_409_CONFLICT
+            and isinstance(exc.detail, dict)
+            and exc.detail.get("code") == "run_in_flight"
+        ):
+            await db.rollback()
+            if (found := await replay()) is not None:
+                return found
+        raise
+    return job, config, False
+
+
 @router.post(
     "",
     response_model=JobResponse,
     status_code=status.HTTP_201_CREATED,
-    responses=RUN_START_402_RESPONSES,
+    responses={
+        **RUN_START_402_RESPONSES,
+        422: {
+            "model": (
+                RequestValidationErrorResponse | IdempotencyKeyReusedResponse | PlainRefusalResponse
+            ),
+            "description": (
+                "A malformed body (validation list); the idempotency key already used "
+                "for a different run request (`idempotency_key_reused`); or a sentence "
+                "when no connector serves the scraper's record type."
+            ),
+        },
+    },
+    description=(
+        "Start a run. With `idempotency_key`, a repeat of the same request (same "
+        "scraper and trigger) returns the job it already created, in its current "
+        "status, and starts nothing; keys are scoped to the account for the life "
+        "of the job."
+    ),
 )
 async def create_job(
     body: JobCreate,
@@ -478,22 +775,8 @@ async def create_job(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_rls_db),
 ) -> JobResponse:
-    await rate_limit(request, zone="jobs", identifier=current_user.id)
-
-    # Verify scraper config belongs to user AND is active (a manual "Run now"
-    # only targets a real, non-soft-deleted scraper).
-    config_result = await db.execute(
-        select(ScraperConfig).where(
-            ScraperConfig.id == body.scraper_config_id,
-            ScraperConfig.user_id == current_user.id,
-            ScraperConfig.active,
-        )
-    )
-    config = config_result.scalar_one_or_none()
-    if config is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scraper not found")
-
-    job = await enqueue_scrape_job(db, current_user, config, body.trigger, request)
+    job, config, _replayed = await start_run(
+        db, current_user, body.scraper_config_id, body.trigger, request, body.idempotency_key)
     return _job_response(job, config)
 
 
@@ -713,8 +996,10 @@ async def get_results(
         )
         rows = rows_result.scalars().all()
         items = [ResultRow.model_validate(r) for r in rows]
+        _king = config is not None and is_king_run(config.county, config.state)
         for row, item in zip(rows, items, strict=True):
             item.delivered_late_at = _delivered_late_at(row.enrichment_data)
+            item.owner_name_basis = owner_name_basis(item.party_name, row.enrichment_data, king=_king)
         # Why a code violation was or was not delivered, read off the row as it is now.
         # Not on already-delivered copies: they were never enriched, so their reasons
         # would describe the copy rather than the lead the earlier run delivered.
@@ -873,22 +1158,29 @@ async def get_results(
         # The no_address tab number: the list's own predicate before view filters,
         # tax cap included like already_delivered_count. Its own statement because
         # counts_row is scoped to actionable rows, which this set never is (Codex P1).
-        no_address_count, not_qualified_count, late_delivered_count = (await db.execute(
-            select(
-                func.count().filter(list_condition("no_address")),
-                func.count().filter(list_condition("not_qualified")),
-                # Late leads on the New list NOW (the frontend moves exactly these from New back
-                # to Held when it compares the lists with the run's frozen counts; Codex C2 P2),
-                # with an object stamp only: a JSON null is not SQL NULL and must not count.
-                func.count().filter(
-                    list_condition("new"), shown_condition(),
-                    func.json_typeof(Result.enrichment_data.op("->")(LATE_DELIVERY_KEY)) == "object"),
-            ).where(
-                Result.job_id == job_id,
-                Result.user_id == current_user.id,
-                tax_cap_condition(today),
-            )
-        )).one()
+        # The three lists list nothing until the run delivered (N-03 above), so their tab
+        # numbers say nothing either (a strict row is stamped while saving, before the run
+        # decides it; Codex 2c): until then they are 0 and the query is not run at all.
+        no_address_count = not_qualified_count = late_delivered_count = 0
+        if _run_delivered(job):
+            no_address_count, not_qualified_count, late_delivered_count = (await db.execute(
+                select(
+                    func.count().filter(list_condition("no_address")),
+                    func.count().filter(list_condition("not_qualified")),
+                    # Late leads on the New list NOW (the frontend moves exactly these from New
+                    # back to Held when it compares the lists with the run's frozen counts;
+                    # Codex C2 P2), with an object stamp only: a JSON null is not SQL NULL and
+                    # must not count.
+                    func.count().filter(
+                        list_condition("new"), shown_condition(),
+                        func.json_typeof(Result.enrichment_data.op("->")(LATE_DELIVERY_KEY))
+                        == "object"),
+                ).where(
+                    Result.job_id == job_id,
+                    Result.user_id == current_user.id,
+                    tax_cap_condition(today),
+                )
+            )).one()
         delivered_buckets = {
             bucket: getattr(counts_row, f"delivered_{bucket}") for bucket, _ in _CONTACT_BUCKETS
         }
@@ -1146,7 +1438,7 @@ _REASON_CODES = frozenset(get_args(QualificationReason))
 
 
 def _shown_reasons(row: Result) -> list[str]:
-    """Why a code violation is not delivered. For a row this run held, the reasons the
+    """Why a lead under a qualification policy is not delivered. For a row this run held, the reasons the
     hold step froze with the mark (#547): why it WAS held, even after a later sweep or
     run changed the row. State stays live, so a row completed since reads "qualified"
     with the reasons it was held for. Live reasons instead when there is no usable
@@ -1154,7 +1446,9 @@ def _shown_reasons(row: Result) -> list[str]:
     (Codex). Only known codes are echoed, so a malformed record can never fail the page."""
     ed = row.enrichment_data
     hold = ed.get(HOLD_KEY) if isinstance(ed, dict) and ed.get(DELIVERY_EXCLUDED_KEY) == NOT_QUALIFIED else None
-    if isinstance(hold, dict) and hold.get("policy") == POLICY_CODE_VIOLATION:
+    # Only a record frozen under the row's own policy (any of lead_qualification.POLICIES).
+    policy = policy_of(ed)
+    if policy is not None and isinstance(hold, dict) and hold.get("policy") == policy:
         frozen = hold.get("reasons")
         known = [r for r in frozen if isinstance(r, str) and r in _REASON_CODES] if isinstance(frozen, list) else []
         if known:
@@ -1745,8 +2039,17 @@ async def confirm_contact_lookups(
         raw = await _bounded(r.get, key)
     except Exception:  # noqa: BLE001 - any Redis failure is the same 503
         raise _lookups_unavailable() from None
-    if raw is None:
+    async def bought_or_expired():
+        # A concurrent confirm of this quote (a double click) may have bought it since the
+        # replay check above, and removed it or let a newer quote replace it: answer with
+        # that purchase, not "expired".
+        winner = await _action_for_quote(db, body.quote_id, user_id)
+        if winner is not None:
+            return _replayed(winner, job_id, body.category)
         raise _quote_expired()
+
+    if raw is None:
+        return await bought_or_expired()
     try:
         quote = json.loads(raw)
     except (ValueError, RecursionError):  # unreadable, or nested past Python's stack
@@ -1758,14 +2061,14 @@ async def confirm_contact_lookups(
                                "This quote cannot be confirmed. Please get a new quote.")
     if (quote.get("quote_id") != body.quote_id or quote.get("user_id") != user_id
             or quote.get("job_id") != job_id or quote.get("category") != body.category):
-        raise _quote_expired()  # superseded by a newer quote of this tab
+        return await bought_or_expired()  # superseded by a newer quote of this tab
     valid = _valid_quote_payload(quote)
     if valid is None:
         raise _confirm_refusal(status.HTTP_409_CONFLICT, "quote_unsupported",
                                "This quote cannot be confirmed. Please get a new quote.")
     expires_at, ids, truncated = valid
     if expires_at <= now:
-        raise _quote_expired()
+        return await bought_or_expired()
     if not ids:
         raise _confirm_refusal(status.HTTP_409_CONFLICT, "nothing_to_look_up",
                                "This quote offered no leads to look up.")
@@ -2134,6 +2437,9 @@ async def stream_logs(
     # Canonical, so the ownership read cannot 500 and the subscription below is the
     # `job_logs:{id}` channel the worker publishes on.
     job_id = _canonical_job_id(job_id)
+    # Starts are bounded before the ownership read, live or replayed; the lease store
+    # separately bounds how many stay open.
+    await rate_limit(request, zone="sse_start", identifier=current_user.id, bound=0.5)
     # Verify ownership
     result = await db.execute(
         select(Job).where(Job.id == job_id, Job.user_id == current_user.id)
@@ -2146,20 +2452,31 @@ async def stream_logs(
 
     if job.status in _SSE_TERMINAL_STATUSES:
         # No lease bounds a replay, so the request budget does (audit #3 S3-09):
-        # each call reads and ships every stored log line.
+        # each call reads and ships every stored log line, a page at a time.
         await rate_limit(request, zone="general", identifier=current_user.id)
         # A finished job streams nothing live, so it takes no slot. The query
         # filters on user_id itself (C7, see _job_logs_select), so swapping
         # get_rls_db for get_db here would not read across tenants.
-        replay = [_sse_log_line(log) for log in (await db.execute(_job_logs_select(job_id, user_id))).scalars()]
+        # The first page is read here, so a database failure is still a clean error.
+        first_page = await _stored_log_page(db, job_id, user_id, None)
         await db.commit()
 
+        opened = time.monotonic()
+
         async def replay_only() -> AsyncGenerator[str, None]:
-            for line in replay:
+            async for line in _stored_log_lines(job_id, user_id, first_page=first_page):
+                # However steadily a slow client reads, no longer than a live stream.
+                left = opened + _SSE_MAX_DURATION_SECONDS - time.monotonic()
+                response.extend(min(_REPLAY_STEP_SECONDS, left))
                 yield line
             yield "data: {\"type\": \"done\"}\n\n"
 
-        return StreamingResponse(replay_only(), media_type="text/event-stream", headers=_SSE_HEADERS)
+        body = replay_only()
+        response = ClosingStreamingResponse(
+            body, on_close=body.aclose, seconds=_REPLAY_STEP_SECONDS,
+            media_type="text/event-stream", headers=_SSE_HEADERS,
+        )
+        return response
 
     # End the read transaction before streaming. The async engine is NullPool,
     # so an open transaction pins a real Postgres connection "idle in
@@ -2167,7 +2484,18 @@ async def stream_logs(
     # 2026-09-13). The stream does its own reads on short-lived sessions.
     await db.commit()
 
-    admission = await sse_leases.acquire(user_id)
+    leased_at = time.monotonic()
+    try:
+        async with asyncio.timeout(_SSE_ADMISSION_SECONDS):
+            admission = await sse_leases.acquire(user_id)
+    except (TimeoutError, _redis_exceptions.RedisError) as exc:
+        # A slot granted but never seen here expires on its own.
+        _logger.warning("sse admission unavailable job=%s: %s", job_id, type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Live logs are unavailable right now. The job is still running.",
+            headers={"Retry-After": "5"},
+        ) from None
     if not admission.admitted:
         _logger.info(
             "sse rejected user=%s job=%s active=%d cap=%d retry_after=%ds",
@@ -2185,10 +2513,30 @@ async def stream_logs(
     lease_id = admission.lease_id
     _logger.info("sse opened user=%s job=%s active=%d", user_id, job_id, admission.active)
 
+    opened = time.monotonic()
+    end_reason = "client_disconnect"  # or cut: the response's deadline passed
+
     async def event_stream() -> AsyncGenerator[str, None]:
-        opened = time.monotonic()
-        end_reason = "client_disconnect"
+        nonlocal end_reason
+        next_renew = leased_at + sse_leases.LEASE_HEARTBEAT_SECONDS
         pubsub = None
+
+        async def must_end() -> str | None:
+            """Renew the lease when due. Why the stream must stop now, or None."""
+            nonlocal next_renew
+            now = time.monotonic()
+            if now - opened > _SSE_MAX_DURATION_SECONDS:
+                return "max_duration"
+            if now >= next_renew:
+                next_renew = now + sse_leases.LEASE_HEARTBEAT_SECONDS
+                if not await sse_leases.renew(user_id, lease_id):
+                    # The slot was reclaimed (renewals stalled past the TTL).
+                    # Holding the stream would exceed the cap; the client
+                    # reconnects through admission instead.
+                    return "lease_lost"
+                response.extend(now + sse_leases.LEASE_HOLD_SECONDS - time.monotonic())
+            return None
+
         try:
             pubsub = sse_leases.get_redis().pubsub()
             # Subscribe BEFORE reading stored lines. The worker commits a line
@@ -2196,38 +2544,39 @@ async def stream_logs(
             # this read or published after the subscription. A line in both
             # carries the same id and is dropped by the client.
             await pubsub.subscribe(f"job_logs:{job_id}")
-            for line in await _stream_stored_log_lines(job_id, user_id):
+            if await pubsub.get_message(timeout=5) is None:  # Redis's confirmation
+                end_reason = "not_subscribed"
+                yield _SSE_TIMEOUT_EVENT
+                return
+            async for line in _stored_log_lines(job_id, user_id):
+                if stop := await must_end():
+                    end_reason = stop
+                    yield _SSE_TIMEOUT_EVENT
+                    return
                 yield line
 
-            next_renew = opened + sse_leases.LEASE_HEARTBEAT_SECONDS
             next_status_check = opened  # first pass: catch a job that ended before we subscribed
+            ended, ends_at = None, math.inf  # the job's final status, once the check finds it
             next_keepalive = opened + _SSE_KEEPALIVE_SECONDS
             while True:
-                now = time.monotonic()
-                if now - opened > _SSE_MAX_DURATION_SECONDS:
-                    end_reason = "max_duration"
-                    yield "data: {\"type\": \"timeout\"}\n\n"
+                if stop := await must_end():
+                    end_reason = stop
+                    yield _SSE_TIMEOUT_EVENT
                     break
-                if now >= next_renew:
-                    next_renew = now + sse_leases.LEASE_HEARTBEAT_SECONDS
-                    if not await sse_leases.renew(user_id, lease_id):
-                        # The slot was reclaimed (renewals stalled past the TTL).
-                        # Holding the stream would exceed the cap; the client
-                        # reconnects through admission instead.
-                        end_reason = "lease_lost"
-                        yield "data: {\"type\": \"timeout\"}\n\n"
-                        break
+                now = time.monotonic()
                 if now >= next_status_check:
                     # Cancellation and some recovery paths terminalize a job
                     # without publishing an event; without this the stream would
                     # hold its slot for the full 30 minutes.
                     next_status_check = now + _SSE_STATUS_CHECK_SECONDS
                     current = await _stream_job_status(job_id, user_id)
-                    if current is None or current in _SSE_TERMINAL_STATUSES:
+                    if current is None:
                         end_reason = "job_terminal"
-                        if current is not None:
-                            yield f"data: {{\"type\": \"{current}\"}}\n\n"
                         break
+                    if current in _SSE_TERMINAL_STATUSES and ended is None:
+                        # Lines may still wait unread in the subscription, or come yet.
+                        ended = current
+                        ends_at = time.monotonic() + _SSE_END_GRACE_SECONDS
 
                 if now >= next_keepalive:
                     next_keepalive = now + _SSE_KEEPALIVE_SECONDS
@@ -2240,9 +2589,15 @@ async def stream_logs(
                 # at the top of the loop, so a quiet stream cannot outlive it.
                 wait = max(
                     0.0,
-                    min(next_renew, next_status_check, next_keepalive) - time.monotonic(),
+                    min(next_renew, next_status_check, next_keepalive, ends_at) - time.monotonic(),
                 )
+                if ended:
+                    wait = max(wait, 0.05)  # never skip a message that is already here
                 message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=wait)
+                if message is None and time.monotonic() >= ends_at:
+                    end_reason = "job_terminal"
+                    yield f"data: {{\"type\": \"{ended}\"}}\n\n"
+                    break
                 if message and message.get("type") == "message":
                     yield f"data: {message['data']}\n\n"
                     try:
@@ -2257,19 +2612,31 @@ async def stream_logs(
             _logger.exception("sse stream error user=%s job=%s", user_id, job_id)
             raise
         finally:
-            # Both are shielded and time-bounded: on client disconnect this
-            # task is cancelled, and an unshielded await here is cancelled too
-            # (that is how the old counter leaked). Neither raises, so the
-            # release always runs; the lease expires even if it fails.
             if pubsub is not None:
                 await sse_leases.close_pubsub(pubsub, job_id)
+
+    body = event_stream()
+
+    async def close_stream() -> None:
+        # Run by the response, not the generator: one that never started has no
+        # `finally`. Both cleanups are shielded and time-bounded: on client disconnect
+        # this task is cancelled, and an unshielded await here is cancelled too (that is
+        # how the old counter leaked). The lease expires even if its release fails.
+        try:
+            await body.aclose()
+        finally:
             await sse_leases.release(user_id, lease_id)
             _logger.info(
                 "sse closed user=%s job=%s reason=%s lifetime=%.1fs",
                 user_id, job_id, end_reason, time.monotonic() - opened,
             )
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
+    response = ClosingStreamingResponse(
+        body, on_close=close_stream,
+        seconds=leased_at + sse_leases.LEASE_HOLD_SECONDS - time.monotonic(),
+        media_type="text/event-stream", headers=_SSE_HEADERS,
+    )
+    return response
 
 
 def _job_logs_select(job_id: str, user_id: str):
@@ -2284,7 +2651,7 @@ def _job_logs_select(job_id: str, user_id: str):
         select(JobLog)
         .join(Job, JobLog.job_id == Job.id)
         .where(JobLog.job_id == job_id, Job.user_id == user_id)
-        .order_by(JobLog.created_at.asc())
+        .order_by(JobLog.created_at.asc(), JobLog.id.asc())
     )
 
 
@@ -2314,10 +2681,34 @@ async def _stream_job_status(job_id: str, user_id: str) -> str | None:
         return result.scalar_one_or_none()
 
 
-async def _stream_stored_log_lines(job_id: str, user_id: str) -> list[str]:
-    """Every stored log line of the streamed job, as SSE events."""
-    async with _stream_session(user_id) as session:
-        return [_sse_log_line(log) for log in (await session.execute(_job_logs_select(job_id, user_id))).scalars()]
+async def _stored_log_page(session: AsyncSession, job_id: str, user_id: str, after: tuple | None) -> list[tuple]:
+    """The next _LOG_PAGE_ROWS stored lines past `after`, each (SSE event, its position).
+
+    shortcut: job_logs is indexed on job_id alone, so each page sorts the job's lines
+    again; add (job_id, created_at, id) if one job ever stores hundreds of thousands.
+    """
+    query = _job_logs_select(job_id, user_id).limit(_LOG_PAGE_ROWS)
+    if after is not None:
+        query = query.where(tuple_(JobLog.created_at, JobLog.id) > after)
+    return [(_sse_log_line(log), (log.created_at, log.id))
+            for log in (await session.execute(query)).scalars()]
+
+
+async def _stored_log_lines(
+    job_id: str, user_id: str, *, first_page: list[tuple] | None = None,
+) -> AsyncGenerator[str, None]:
+    """Every stored line, oldest first, holding one page and no connection while a line
+    is sent."""
+    page, after = first_page, None
+    while True:
+        if page is None:
+            async with _stream_session(user_id) as session:
+                page = await _stored_log_page(session, job_id, user_id, after)
+        for line, _ in page:
+            yield line
+        if len(page) < _LOG_PAGE_ROWS:
+            return
+        page, after = None, page[-1][1]
 
 
 # ─── Export URL (presigned R2 download) ──────────────────────────────────────
@@ -2379,7 +2770,9 @@ async def get_export_url(
         # purpose/aud/iss/jti/iat/exp. iat lets the logout-all revocation check
         # compare the token's age against the user's most recent /auth/logout-all.
         from src.api.download_tokens import mint_download_token
-        download_token = mint_download_token(str(user.id), job_id, ttl_seconds=60)
+        download_token = mint_download_token(
+            str(user.id), job_id, ttl_seconds=60, cg=user.credential_generation
+        )
 
         # Append any active tax filters so the download matches the filtered view.
         from urllib.parse import urlencode
@@ -2404,7 +2797,9 @@ async def get_export_url(
         return {"url": f"/jobs/{job_id}/download?{urlencode(query)}"}
 
 
-async def _user_from_download_token(token: str, job_id: str, db: AsyncSession) -> User:
+async def _user_from_download_token(
+    token: str, job_id: str, db: AsyncSession, request: Request,
+) -> User:
     """Resolve the owner of a ``purpose=download`` token, or refuse.
 
     Strict decode against the download audience only, so a session JWT (audience
@@ -2444,21 +2839,27 @@ async def _user_from_download_token(token: str, job_id: str, db: AsyncSession) -
     if claim_id != job_id:
         raise HTTPException(status_code=403, detail="Token not valid for this job")
 
-    # A token minted before the iat claim existed: its lifetime is fixed at
-    # issue, so exp - 60 is its issue time (the 60 s /export-url token; the 48 h
-    # emailed links always carry iat).
-    issued_at = payload.get("iat")
-    if issued_at is None:
-        issued_at = max(0, int(payload["exp"]) - 60)
+    from src.api.auth import token_generation
 
+    # Every link carries the owner's credential generation and is judged by it
+    # alone; a link without one (minted before links carried it) would rest on
+    # cross-host clock order, so it is refused: the owner downloads again (Codex).
+    try:
+        if "cg" not in payload:
+            raise ValueError("no generation")
+        link_cg = token_generation(payload)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Token revoked")
     try:
         jti = payload.get("jti", "")
         if jti and await TokenBlacklist.is_blacklisted(jti):
             raise HTTPException(status_code=401, detail="Token revoked")
-        if await TokenBlacklist.is_revoked_by_user_logout_all(user_id, issued_at):
-            raise HTTPException(status_code=401, detail="Token revoked")
     except _redis_exceptions.RedisError:
         raise revocation_unavailable_503()
+
+    # The owner's per-minute budget, before the first SQL (R1a), as for a bearer.
+    from src.api.auth import charge_account, remember_revoked
+    await charge_account(request, user_id)
 
     # is_active (audit 2026-09-25, D-1): an emailed link lives 48h, and a
     # deactivated account must not keep downloading through one.
@@ -2471,6 +2872,10 @@ async def _user_from_download_token(token: str, job_id: str, db: AsyncSession) -
     ).scalar_one_or_none()
     if user is None:
         raise HTTPException(status_code=401, detail="User not found")
+    if link_cg != user.credential_generation:
+        # Mark the link revoked, so its replays are refused before the owner's budget.
+        await remember_revoked(payload)
+        raise HTTPException(status_code=401, detail="Token revoked")
     return user
 
 
@@ -2503,7 +2908,7 @@ def _html_errors_for_download_links(route):
                 return HTMLResponse(
                     _DOWNLOAD_LINK_ERROR_HTML.replace("{home}", html.escape(settings.FRONTEND_URL)),
                     status_code=exc.status_code,
-                    headers={"Cache-Control": "no-store"},
+                    headers={**(exc.headers or {}), "Cache-Control": "no-store"},
                 )
             raise
 
@@ -2514,9 +2919,11 @@ def _html_errors_for_download_links(route):
 @_html_errors_for_download_links
 async def download_export(
     job_id: str,
+    request: Request,
     token: str = Query(default=""),
-    request: Request = None,
-    db: AsyncSession = Depends(get_db),
+    # Function scope: the pooled connection goes back before the first byte is sent, so a
+    # slow client holds a temporary file, never a database connection.
+    db: AsyncSession = Depends(get_db, scope="function"),
     # Phase 4: same tax view-filters as get_results so the export matches the
     # filtered view exactly. Optional; absent = full export (unchanged behavior).
     min_amount: float | None = Query(None, ge=0, le=100_000_000),
@@ -2556,14 +2963,15 @@ async def download_export(
         # same 404 with or without a token or a bearer, never a 401 / 403 / 500 (follow-up A, AW2).
         job_id = _canonical_job_id(job_id)
         if token:
-            user = await _user_from_download_token(token, job_id, db)
+            user = await _user_from_download_token(token, job_id, db, request)
         else:
-            header = request.headers.get("authorization", "") if request else ""
+            header = request.headers.get("authorization", "")
             scheme, _, credentials = header.partition(" ")
             if scheme.lower() != "bearer" or not credentials.strip():
                 raise HTTPException(status_code=401, detail="Authentication required")
             ctx = await get_auth_context(
-                HTTPAuthorizationCredentials(scheme="Bearer", credentials=credentials.strip()), db
+                HTTPAuthorizationCredentials(scheme="Bearer", credentials=credentials.strip()), db,
+                request=request,
             )
             user = ctx.user
 
@@ -2699,47 +3107,38 @@ async def download_export(
                 )).one_or_none()
             export_options = config_export_options(cfg)
 
-            # The CSV streams from a server-side cursor in partitions, so the API
-            # never holds the whole export (an Agency job is unbounded). It stays on
-            # THIS session and transaction: the RLS GUC above is transaction-local,
-            # and a cursor survives the Supabase transaction pooler only inside one
-            # transaction. Each FETCH is bounded. There is deliberately no
-            # idle-in-transaction timeout: a slow but reading client leaves the
-            # transaction idle between FETCHes, and that must not cut its download.
+            # The CSV is built from a server-side cursor in partitions, so the API never
+            # holds the whole export in memory (an Agency job is unbounded), into a
+            # temporary file that is sent once the database is done with. Any failure while
+            # building is a clean error, never a 200 with a cut-off file. It stays on THIS
+            # session and transaction: the RLS GUC above is transaction-local, and a cursor
+            # survives the Supabase transaction pooler only inside one transaction.
             await db.execute(text("SET LOCAL statement_timeout = '120s'"))
-            stream = await db.stream_scalars(
-                dl_query.execution_options(yield_per=_DOWNLOAD_STREAM_ROWS)
-            )
-            partitions = stream.partitions()
-            try:
-                # The FIRST partition is fetched here, before any byte is sent, so a
-                # failing query or first FETCH is still the clean 500 below instead
-                # of a 200 with a cut-off body. Later failures can only truncate.
-                first_partition = await anext(partitions, None)
-            except BaseException:
-                await stream.close()
-                raise
             export_now = datetime.now(UTC)  # one "today" for every partition
+            spool = DownloadSpool()
 
-            async def csv_chunks():
+            def write_rows(rows, header: bool) -> None:
+                buf = io.StringIO()
+                write_lead_csv(rows, buf, write_header=header, now=export_now, **export_options)
+                spool.write(buf.getvalue().encode("utf-8"))
+
+            try:
+                stream = await db.stream_scalars(
+                    dl_query.execution_options(yield_per=_DOWNLOAD_STREAM_ROWS)
+                )
                 try:
-                    buf = io.StringIO()
-                    # A header-only file when no row ships (rows exist, none deliverable).
-                    write_lead_csv(first_partition or [], buf, now=export_now, **export_options)
-                    yield buf.getvalue().encode("utf-8")
-                    async for partition in partitions:
-                        buf = io.StringIO()
-                        write_lead_csv(
-                            partition, buf, write_header=False, now=export_now, **export_options
-                        )
-                        yield buf.getvalue().encode("utf-8")
-                except Exception:
-                    # Headers are already out: the client sees a cut-off download,
-                    # never a 500. Log it; the cursor still closes below.
-                    _logger.exception("Download stream failed for job %s", job_id)
-                    raise
+                    header = True
+                    async for partition in stream.partitions():
+                        await run_in_threadpool(write_rows, partition, header)
+                        header = False
+                    if header:  # rows exist, none deliverable: a header-only file
+                        await run_in_threadpool(write_rows, [], True)
                 finally:
                     await stream.close()
+                spool.file.seek(0)
+            except BaseException:
+                spool.close()
+                raise
 
             # The two files must not be confused once they sit in a downloads folder.
             filename = (
@@ -2752,18 +3151,8 @@ async def download_export(
 
             from src.api.download_tracking import mark_leads_downloaded
 
-            return _ClosingStreamingResponse(
-                csv_chunks(),
-                on_close=stream.close,
-                media_type="text/csv",
-                headers={
-                    "Content-Disposition": f'attachment; filename="{filename}"',
-                    # no-store: the file is built LIVE (skip-trace phones, the scraper's
-                    # CSV layout). A cached copy served a stale file for an hour, e.g. the
-                    # old headers after a layout switch (local browser check, 2026-09-15),
-                    # and owner PII should not sit in a shared browser cache anyway.
-                    "Cache-Control": "no-store",
-                },
+            return spooled_csv(
+                spool, filename,
                 # Activation signal, recorded AFTER the bytes go out. As a background
                 # task it cannot turn a bookkeeping failure into a failed download,
                 # and it cannot be reached by the `except Exception -> 500` below.
@@ -2777,6 +3166,8 @@ async def download_export(
             )
         except HTTPException:
             raise
-        except Exception:
+        except Exception as exc:
+            if is_database_lock_contention(exc) or is_database_unavailable(exc):
+                raise  # the middleware's 503 with Retry-After, not a 500
             _logger.exception("Download error for job %s", job_id)
             raise HTTPException(status_code=500, detail="Download temporarily unavailable")

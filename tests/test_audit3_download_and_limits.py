@@ -110,14 +110,32 @@ async def test_a_download_token_still_works_in_the_query_string(client, db):
     assert url.status_code == 200
     dl = await client.get(url.json()["url"])
     assert dl.status_code == 200 and "S307 OWNER" in dl.text
-    minted = mint_download_token(user_id, job_id, ttl_seconds=60)
+    minted = mint_download_token(user_id, job_id, ttl_seconds=60, cg=0)
     assert (await client.get(f"/jobs/{job_id}/download", params={"token": minted})).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_download_link_without_a_generation_is_refused(client, db):
+    """Generation-0 owner, no revocation cutoff: the same link with cg=0 downloads,
+    and with the claim removed (re-signed) it is refused, not read as 0."""
+    import jwt
+
+    from src.config import settings
+
+    session, user_id, job_id = await _session_with_a_done_run(client, db)
+    good = mint_download_token(user_id, job_id, ttl_seconds=60, cg=0)
+    assert (await client.get(f"/jobs/{job_id}/download", params={"token": good})).status_code == 200
+    claims = jwt.decode(good, options={"verify_signature": False})
+    claims.pop("cg")
+    bare = jwt.encode(claims, settings.SECRET_KEY, algorithm="HS256")
+    dl = await client.get(f"/jobs/{job_id}/download", params={"token": bare})
+    assert dl.status_code == 401 and "S307 OWNER" not in dl.text
 
 
 @pytest.mark.asyncio
 async def test_a_download_token_for_another_job_is_refused(client, db):
     session, user_id, job_id = await _session_with_a_done_run(client, db)
-    other = mint_download_token(user_id, str(uuid.uuid4()), ttl_seconds=60)
+    other = mint_download_token(user_id, str(uuid.uuid4()), ttl_seconds=60, cg=0)
     dl = await client.get(f"/jobs/{job_id}/download", params={"token": other})
     assert dl.status_code in (401, 403) and "S307 OWNER" not in dl.text
 
@@ -130,7 +148,7 @@ async def test_a_refused_link_opened_in_a_browser_gets_a_page_back_to_the_app(cl
     # The Download button and the emailed links NAVIGATE here, so a refusal is
     # the page the user lands on: same status, plain HTML with a way back.
     session, user_id, job_id = await _session_with_a_done_run(client, db)
-    other = mint_download_token(user_id, str(uuid.uuid4()), ttl_seconds=60)
+    other = mint_download_token(user_id, str(uuid.uuid4()), ttl_seconds=60, cg=0)
     page = await client.get(f"/jobs/{job_id}/download", params={"token": other}, headers=_BROWSER)
     api = await client.get(f"/jobs/{job_id}/download", params={"token": other})
     assert page.status_code == api.status_code
@@ -143,7 +161,7 @@ async def test_a_refused_link_opened_in_a_browser_gets_a_page_back_to_the_app(cl
 @pytest.mark.asyncio
 async def test_a_malformed_job_id_link_gets_the_same_page(client, db):
     session, user_id, job_id = await _session_with_a_done_run(client, db)
-    token = mint_download_token(user_id, job_id, ttl_seconds=60)
+    token = mint_download_token(user_id, job_id, ttl_seconds=60, cg=0)
     page = await client.get("/jobs/not-a-uuid/download", params={"token": token}, headers=_BROWSER)
     assert page.status_code == 404 and "Back to BridgeLeads" in page.text
 
@@ -151,7 +169,7 @@ async def test_a_malformed_job_id_link_gets_the_same_page(client, db):
 @pytest.mark.asyncio
 async def test_a_good_link_opened_in_a_browser_still_downloads_the_csv(client, db):
     session, user_id, job_id = await _session_with_a_done_run(client, db)
-    token = mint_download_token(user_id, job_id, ttl_seconds=60)
+    token = mint_download_token(user_id, job_id, ttl_seconds=60, cg=0)
     dl = await client.get(f"/jobs/{job_id}/download", params={"token": token}, headers=_BROWSER)
     assert dl.status_code == 200 and "S307 OWNER" in dl.text
     assert "attachment" in dl.headers["content-disposition"]

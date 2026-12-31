@@ -238,7 +238,10 @@ class TestDiscoveryStatuses:
             snoho._discover_pdf_url()
 
     def test_a_pdf_download_timeout_is_retryable(self, monkeypatch):
-        monkeypatch.setattr(snoho, "safe_get_following", lambda *a, **k: _Page(404, _LEGALS_LINK))
+        # A current issue: an old one is refused before any download is attempted.
+        d = auction_reference_date()
+        current = _LEGALS_LINK.replace("9-9-26", f"{d.month}-{d.day}-{d.year % 100:02d}")
+        monkeypatch.setattr(snoho, "safe_get_following", lambda *a, **k: _Page(404, current))
 
         def _timeout(*_a, **_k):
             raise requests.Timeout("simulated")

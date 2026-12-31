@@ -180,3 +180,9 @@ scripts/audit_out_ui/
 
 # Local schema-regen venv (pinned deps for export_openapi.py)
 .venv-schema/
+
+# raw load-test rows (tens of MB per tier run); summaries.json + verdict.txt are committed
+docs/loadtest/tiers-*/traffic-*.json
+docs/loadtest/scaling/*/calib-k*/traffic-*.json
+docs/loadtest/isolation/*/isolation-*.json
+docs/loadtest/failures/*/fault-*.json

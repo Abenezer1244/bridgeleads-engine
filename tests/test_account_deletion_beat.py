@@ -312,6 +312,9 @@ def test_the_whole_deletion_from_claim_to_completion(made) -> None:
     from src.utils.crypto import decrypt_field
 
     uid, did, email, ids, r2 = _seeded(made)
+    with sync_engine.begin() as c:  # verified from an emailed link (migration 189)
+        c.execute(text("UPDATE users SET verified_from_pending_id = gen_random_uuid() WHERE id = :u"),
+                  {"u": uid})
     try:
         finals: list = []
         result = _run(r2=r2, send_final=finals.append)
@@ -325,6 +328,7 @@ def test_the_whole_deletion_from_claim_to_completion(made) -> None:
         assert decrypt_field(user.email) == placeholder
         assert user.email_hmac == blind_index(placeholder)
         assert (user.is_active, user.deletion_state, user.first_name) == (False, "purging", None)
+        assert user.verified_from_pending_id is None
         with sync_engine.connect() as c:
             # The original address is free to register again.
             assert c.execute(text("SELECT count(*) FROM users WHERE email_hmac = :h"),

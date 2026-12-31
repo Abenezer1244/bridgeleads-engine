@@ -308,7 +308,7 @@ def test_fetch_helpers_bind_the_cap_param():
 
 
 def test_combined_pairs_binds_the_cap_param():
-    src = inspect.getsource(batch_export._combined_pairs)
+    src = inspect.getsource(batch_export._iter_combined_pairs)
     assert "TAX_CAP_BIND: tax_cap_min_year(" in src
 
 

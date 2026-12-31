@@ -53,7 +53,7 @@ def test_the_api_vocabulary_is_the_policy_vocabulary():
     assert set(QualificationReason.__args__) == {
         lq.MISSING_OWNER, lq.OWNER_CONFLICT, lq.PARCEL_UNRESOLVED, lq.ADDRESS_AMBIGUOUS,
         lq.MISSING_PROPERTY_ADDRESS, lq.MAILING_UNRESOLVED, lq.INVALID_CASE_DATA,
-        lq.UNSUPPORTED_SOURCE}
+        lq.UNSUPPORTED_SOURCE, lq.OWNER_PENDING, lq.OWNER_NOT_ON_RECORD}
 
 
 @pytest.mark.asyncio
@@ -212,7 +212,7 @@ async def test_an_unenriched_copy_shows_the_original_owner_and_mailing(
         "SELECT party_name, mailing_address, parcel_id FROM results WHERE id = :i"),
         {"i": copy})).one()
     assert tuple(stored) == (None, "   ", None)
-    token = mint_download_token(str(business_user.id), second, ttl_seconds=60)
+    token = mint_download_token(str(business_user.id), second, ttl_seconds=60, cg=0)
     dl = await client.get(f"/jobs/{second}/download",
                           params={"token": token, "category": "already_delivered"})
     assert dl.status_code == 200, dl.text

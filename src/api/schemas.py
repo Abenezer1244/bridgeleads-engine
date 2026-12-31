@@ -3,21 +3,49 @@ import re
 import unicodedata
 import zoneinfo
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from src.config.constants import (
     HEARTBEAT_STALE_MINUTES,
     LEGAL_DOCUMENT_VERSIONS,
     STUCK_CHECK_STATUSES,
     STUCK_STARTED_AT_FALLBACK_MINUTES,
+    WEBHOOK_EVENT_TYPES,
     ZOMBIE_UNSTARTED_MINUTES,
     BatchRunStatus,
     JobStatus,
     NotificationType,
 )
+from src.scrapers.king_tax_state import SOURCE as KING_TAX_SOURCE
+
+# enrichment_data keys that are internal bookkeeping, never part of a customer response.
+# owner_evidence: Snohomish shadow owner-of-record evidence (src/workers/
+# snohomish_owner_evidence.py), measured before strict qualification is switched on.
+INTERNAL_ENRICHMENT_KEYS = frozenset({"owner_evidence", "filing_rule", "king_lookup_waiting_since"})
+
+
+def _public_enrichment(value: Any, *, tax_judged: bool = True) -> Any:
+    """``value`` without internal keys (a new dict; anything else unchanged)."""
+    if not isinstance(value, dict):
+        return value
+    # A King tax balance's payment status and stage are stored as of its scrape; the tax_*
+    # response fields say what still holds today, so the stored ones are not shown beside them.
+    hidden = INTERNAL_ENRICHMENT_KEYS | (
+        {"payment_status", "tax_state"} if tax_judged and value.get("source") == KING_TAX_SOURCE else frozenset())
+    if hidden & value.keys():
+        return {k: v for k, v in value.items() if k not in hidden}
+    return value
 
 # ─── Auth ─────────────────────────────────────────────────────────────────────
 
@@ -583,6 +611,160 @@ class ApiKeyResponse(BaseModel):
     api_key: str  # Raw key — shown once, then lost
 
 
+# ─── Scoped API keys (src/api/routes/api_keys.py) ────────────────────────────
+# Bounds are the wire limits, checked before the password is; the business rules
+# (allowed scopes, printable name, future expiry) live in src/api/public_keys.py.
+
+class ApiKeyCreateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    name: str = Field(min_length=1, max_length=64)
+    scopes: list[str] = Field(min_length=1, max_length=16)
+    expires_at: datetime | None = None
+    current_password: str = Field(min_length=1, max_length=72)
+
+    @field_validator("scopes")
+    @classmethod
+    def _short_scopes(cls, v: list[str]) -> list[str]:
+        if any(len(x) > 32 for x in v):
+            raise ValueError("unknown scope")
+        return v
+
+
+class ApiKeyItem(BaseModel):
+    id: str
+    name: str
+    prefix: str          # blk_live_<key_id>: enough to recognise a key, useless without the secret
+    scopes: list[str]
+    status: Literal["active", "revoked", "superseded", "expired"]
+    created_at: datetime
+    last_used_at: datetime | None
+    expires_at: datetime | None
+    revoked_at: datetime | None
+
+
+class ApiKeyListResponse(BaseModel):
+    data: list[ApiKeyItem]
+    has_more: bool
+    next_cursor: str | None
+    # False when the plan does not include API access: active keys are then refused.
+    api_access_enabled: bool
+
+
+class ApiKeyIssuedResponse(BaseModel):
+    key: ApiKeyItem
+    token: str  # the whole key, shown once, never stored
+
+
+# ─── Webhook endpoints (src/api/routes/webhook_endpoints.py) ─────────────────
+
+WebhookEventType = Literal[WEBHOOK_EVENT_TYPES]
+WebhookEventTypes = Annotated[
+    list[WebhookEventType], Field(min_length=1, max_length=len(WEBHOOK_EVENT_TYPES)),
+    AfterValidator(lambda v: sorted(set(v)))]
+
+
+def _clean_description(v: str | None) -> str | None:
+    v = " ".join((v or "").split())
+    if not v.isprintable():
+        raise ValueError("must be printable text")
+    return v or None
+
+
+WebhookDescription = Annotated[str | None, Field(max_length=120), AfterValidator(_clean_description)]
+
+
+class WebhookEndpointFields(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    url: str = Field(min_length=1, max_length=2000)
+    event_types: WebhookEventTypes
+    description: WebhookDescription = None
+
+
+class WebhookEndpointCreateRequest(WebhookEndpointFields):
+    current_password: str = Field(min_length=1, max_length=72)
+
+
+class WebhookEndpointUpdateRequest(BaseModel):
+    """Only what is sent changes."""
+    model_config = {"extra": "forbid"}
+
+    event_types: WebhookEventTypes | None = None
+    description: WebhookDescription = None
+    enabled: bool | None = None
+
+    @model_validator(mode="after")
+    def _something_to_change(self):
+        if not self.model_fields_set:
+            raise ValueError("send at least one field")
+        if any(f in self.model_fields_set and getattr(self, f) is None for f in ("event_types", "enabled")):
+            raise ValueError("event_types and enabled cannot be null")
+        return self
+
+
+class WebhookEndpointVerifyRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    code: str = Field(min_length=1, max_length=64)
+
+
+class WebhookEndpointItem(BaseModel):
+    id: str
+    # Scheme and host only: the path can hold a credential. Null if it cannot be read.
+    url_origin: str | None
+    description: str | None
+    event_types: list[str]
+    enabled: bool
+    disabled_reason: str | None  # unverified | user | gone (answered 410) | failing (3 days of failures)
+    verified_at: datetime | None  # null: only tests are sent, and it cannot be switched on
+    failing_since: datetime | None
+    previous_secret_expires_at: datetime | None  # until then both secrets sign
+    created_at: datetime
+
+
+class WebhookEndpointListResponse(BaseModel):
+    data: list[WebhookEndpointItem]
+    max_endpoints: int
+    webhooks_enabled: bool  # false: nothing is sent, and none can be added
+
+
+class WebhookEndpointIssuedResponse(BaseModel):
+    endpoint: WebhookEndpointItem
+    secret: str  # shown once
+
+
+WebhookDeliveryStatus = Literal["pending", "sending", "delivered", "exhausted", "cancelled"]
+
+
+class WebhookDeliveryItem(BaseModel):
+    id: str
+    event_id: str  # the webhook-id header: the same on every attempt
+    event_type: str
+    # sending: being attempted now. exhausted: no attempt left, or answered 410.
+    status: WebhookDeliveryStatus
+    attempts: int  # since the manual retry, if there was one
+    last_status_code: int | None
+    last_error: str | None  # a short code, never the receiver's text
+    next_attempt_at: datetime | None  # pending only
+    delivered_at: datetime | None
+    retried_at: datetime | None  # when it was retried by hand: once per delivery
+    created_at: datetime
+
+
+class WebhookDeliveryListResponse(BaseModel):
+    """Newest first. Kept 30 days, or until the endpoint is deleted."""
+    data: list[WebhookDeliveryItem]
+    has_more: bool
+    next_cursor: str | None
+
+
+class WebhookDeliveryDetail(WebhookDeliveryItem):
+    # What its requests carry, except a test's verification_code, which is never shown. A
+    # cancelled delivery may have sent none.
+    body: str
+
+
 # ─── Scraper Configs ──────────────────────────────────────────────────────────
 
 class ScheduleConfig(BaseModel):
@@ -1025,6 +1207,24 @@ class PlainRefusalResponse(BaseModel):
     detail: str
 
 
+class RequestValidationErrorResponse(BaseModel):
+    """FastAPI's own 422 for a malformed request: a list of field errors."""
+
+    detail: list[dict[str, Any]]
+
+
+class IdempotencyKeyReusedDetail(BaseModel):
+    code: Literal["idempotency_key_reused"]
+    message: str
+
+
+class IdempotencyKeyReusedResponse(BaseModel):
+    """422 from POST /jobs or POST /batches: the idempotency key was already used
+    by this account for a different request."""
+
+    detail: IdempotencyKeyReusedDetail
+
+
 # The 402 declaration shared by the routes that start runs.
 RUN_START_402_RESPONSES: dict[int | str, dict[str, Any]] = {
     402: {
@@ -1264,6 +1464,11 @@ class BatchCreateRequest(BaseModel):
     # single scrapes. Existing batches (created before this field) stay
     # 'everything' via the DB default; the route persists this value explicitly.
     delivery_mode: Literal["overlaps_only", "everything"] = "overlaps_only"
+    # Optional idempotency key (migration 187), as JobCreate's: one per intended
+    # batch (a UUID), reused when retrying a create whose response was lost.
+    idempotency_key: str | None = Field(
+        default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
 
     @field_validator("state")
     @classmethod
@@ -1488,6 +1693,22 @@ class BatchLeadRow(BaseModel):
             "(tax, code violation, NTS auction) replaced by that group's source row's own."
         ),
     )
+
+    @field_validator("enrichment_data", mode="before")
+    @classmethod
+    def _strip_internal_enrichment(cls, v: Any) -> Any:
+        return _public_enrichment(v)
+
+    # King tax only (king_tax_state.shown_fields): what the balance is worth today. A
+    # balance is owed now only when tax_balance_status is "Current".
+    tax_balance_as_of: date | None = None
+    tax_balance_status: str | None = None
+    tax_payment_status: str | None = None
+    tax_state: str | None = None
+    tax_sale_date: date | None = None
+    # King only (src/utils/owner_basis.py): the taxpayer on the county account, or a name in
+    # the recorded filing. Never the legal owner of record, which no source gives.
+    owner_name_basis: str | None = None
     delinquent_amount: float | None = None
     delinquent_bill_year: int | None = None
     auction_date: date | None = None
@@ -1579,6 +1800,13 @@ class BatchLeadsPage(BaseModel):
 class JobCreate(BaseModel):
     scraper_config_id: str = Field(max_length=64)  # UUID string
     trigger: str = Field(default="manual", max_length=16)  # manual | test
+    # Optional idempotency key (migration 181). Send one per intended run (a UUID)
+    # and reuse it when retrying a create whose response was lost: the original
+    # job comes back instead of a second run. A body field, not a header: the
+    # dashboard's same-origin proxy forwards only content-type and accept.
+    idempotency_key: str | None = Field(
+        default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
 
     @field_validator("trigger")
     @classmethod
@@ -1724,6 +1952,19 @@ class RunBreakdown(BaseModel):
 # as the bill. "live": the same partition read now, for a finished run with no
 # snapshot; post-completion backfills move it.
 BreakdownBasis = Literal["snapshot", "live"]
+
+
+class JobCompletedCount(BaseModel):
+    """How many of the caller's runs finished successfully in [start, end)."""
+
+    count: int
+
+
+class JobCompletedCountRefused(BaseModel):
+    """The window was missing, unparseable, without an offset, empty, inverted or
+    longer than 26 hours. A fixed sentence; the rejected input is never echoed."""
+
+    detail: str
 
 
 class JobResponse(BaseModel):
@@ -2103,6 +2344,7 @@ QualificationState = Literal["qualified", "enrichment_pending", "needs_review", 
 QualificationReason = Literal[
     "missing_owner", "owner_conflict", "parcel_unresolved", "address_ambiguous",
     "missing_property_address", "mailing_unresolved", "invalid_case_data", "unsupported_source",
+    "owner_pending", "owner_not_on_record",
 ]
 # Fields an already-delivered copy may show from the lead its earlier run delivered.
 OriginalField = Literal["party_name", "parcel_id", "property_address", "mailing_address"]
@@ -2119,6 +2361,12 @@ class ResultRow(BaseModel):
     property_address: str | None
     mailing_address: str | None
     enrichment_data: dict[str, Any] | None
+
+    @field_validator("enrichment_data", mode="before")
+    @classmethod
+    def _strip_internal_enrichment(cls, v: Any) -> Any:
+        return _public_enrichment(v, tax_judged=False)   # model_post_init reads the stored tax facts
+
     # Sprint 4: skip trace fields (populated asynchronously via the
     # dispatcher + Tracerfy webhook ingest path)
     phone: str | None = None
@@ -2157,6 +2405,16 @@ class ResultRow(BaseModel):
     # elsewhere). Surfaced so the results view can show + filter by them.
     delinquent_amount: float | None = None
     delinquent_bill_year: int | None = None
+    # King tax only (king_tax_state.shown_fields): what the balance is worth today. A
+    # balance is owed now only when tax_balance_status is "Current".
+    tax_balance_as_of: date | None = None
+    tax_balance_status: str | None = None
+    tax_payment_status: str | None = None
+    tax_state: str | None = None
+    tax_sale_date: date | None = None
+    # King only (src/utils/owner_basis.py): the taxpayer on the county account, or a name in
+    # the recorded filing. Never the legal owner of record, which no source gives.
+    owner_name_basis: str | None = None
     # Tier 0 (migration 057): owner-location flags, straight passthrough from the
     # stored columns (tri-state True/False/None=unknown).
     property_state: str | None = None
@@ -2278,6 +2536,10 @@ class ResultRow(BaseModel):
         object.__setattr__(self, "freshness_days", sig["freshness_days"])
         object.__setattr__(self, "contactability_score", sig["contactability_score"])
         object.__setattr__(self, "days_to_auction", sig["days_to_auction"])
+        from src.scrapers.king_tax_state import shown_fields
+        for field, value in shown_fields(self.enrichment_data, auction_reference_date(_now)).items():
+            object.__setattr__(self, field, value)
+        object.__setattr__(self, "enrichment_data", _public_enrichment(self.enrichment_data))
         if self.located_parcel_id is None and not self.parcel_id:
             from src.utils.located_parcel import located_parcel_id, located_parcel_match
             object.__setattr__(self, "located_parcel_id",
@@ -2986,6 +3248,8 @@ class UsageResponse(BaseModel):
 class TrendPoint(BaseModel):
     date: str  # ISO date (YYYY-MM-DD) in ANALYTICS_TIMEZONE
     leads: int
+    # Of `leads`, those from a scraper's first productive run (see FirstRun).
+    first_run_leads: int = 0
 
 
 class RecordTypeCount(BaseModel):
@@ -2997,6 +3261,49 @@ class CountyCount(BaseModel):
     county: str  # lowercased county, or 'other' / 'unknown'
     state: str | None  # uppercased 2-letter, None for 'other'/'unknown' buckets
     leads: int
+
+
+class FirstRunDay(BaseModel):
+    date: str  # ISO local date inside the window
+    leads: int  # this entry's first-run leads on that day (always > 0)
+
+
+class FirstRun(BaseModel):
+    """Leads in the window from a scraper's FIRST PRODUCTIVE RUN: the scraper's
+    earliest-created DONE job with at least one qualifying lead, all time. Such a
+    run usually loads a backlog, so the dashboard can tell it from the steady flow.
+    Recomputed on every read from the leads that qualify now. One entry per
+    county + state + record type (two scrapers with the same three are merged)."""
+    county: str | None  # lowercased; None when the scraper's county is missing
+    state: str | None  # uppercased
+    record_type: str  # 'unknown' when missing
+    first_day: str  # ISO local date of the run's first lead INSIDE the window
+    leads: int  # the run's leads inside the window
+    # The same leads by local day, ascending, days with none left out. A day's
+    # entries across first_runs add up to that day's trend first_run_leads, so the
+    # chart can name what a day's first-run leads came from. first_day is the first
+    # entry's date and leads their sum; merged scrapers' first runs can fall on
+    # different days, and one run can span midnight.
+    days: list[FirstRunDay] = Field(default_factory=list)
+
+
+class PeriodTotals(BaseModel):
+    start: str  # ISO local date, inclusive
+    end: str  # ISO local date, inclusive
+    leads: int
+    first_run_leads: int  # of `leads`, those from scrapers' first productive runs
+
+
+class OngoingComparison(BaseModel):
+    """Leads NOT from first runs ("ongoing") in the window's last complete days
+    against the same number of days before them. `current` ends yesterday, so a
+    day still filling never reads as a drop; the window's headline figures still
+    include today. history_complete: the account's earliest first productive run
+    (of a scraper with leads in either period) was queued on or before
+    previous.start, so a scraper was delivering for the whole baseline."""
+    current: PeriodTotals
+    previous: PeriodTotals
+    history_complete: bool
 
 
 class SkipTraceStats(BaseModel):
@@ -3013,3 +3320,6 @@ class AnalyticsSummary(BaseModel):
     by_record_type: list[RecordTypeCount]
     by_county: list[CountyCount]
     skip_trace: SkipTraceStats
+    # first_day asc, then leads desc, then county/state/type (missing last)
+    first_runs: list[FirstRun] = Field(default_factory=list)
+    ongoing_comparison: OngoingComparison | None = None

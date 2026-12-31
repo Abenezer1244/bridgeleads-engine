@@ -13,7 +13,8 @@ Per SAVED row of the job, first match wins (``PARTITION_CASE``):
                      else is true: a withheld row is in no other bucket, so no
                      customer-visible number can describe it. Stored on its own;
                      customer_view folds it into dropped_before_save for display.
-  no_address         no usable property or mailing address, whatever else is true, or
+  no_address         no usable property or mailing address, whatever else is true (except
+                     an already-delivered row this run did not look up on purpose), or
                      held because it had none when the run delivered (a sweep may have
                      found one since; it is not this run's lead until a charge delivers it)
   same_run_merged    combined into another row of this same run
@@ -47,12 +48,13 @@ from sqlalchemy import text
 from src.api.lead_actionability import (
     actionable_sql,
     address_actionable_sql,
+    delivered_unlooked_sql,
     no_address_held_sql,
     not_privacy_suppressed_sql,
     not_qualified_excluded_sql,
     quota_excluded_sql,
 )
-from src.api.lead_qualification import qualified_sql
+from src.api.lead_qualification import POLICY_KEY, POLICY_SNOHOMISH, qualified_sql
 from src.api.results_category import already_delivered_sql
 
 # The customer-facing order, which is also the order of the frozen columns.
@@ -81,10 +83,18 @@ def partition_case(alias: str) -> str:
     return (
         "CASE"
         f" WHEN NOT {not_privacy_suppressed_sql(alias)} THEN 'privacy_withheld'"
-        f" WHEN NOT {address_actionable_sql(alias)} OR {no_address_held_sql(alias)}"
+        f" WHEN NOT ({address_actionable_sql(alias)} OR {delivered_unlooked_sql(alias)})"
+        f"  OR {no_address_held_sql(alias)}"
         " THEN 'no_address'"
         f" WHEN {alias}.is_duplicate IS TRUE AND {alias}.duplicate_reason = 'same_run'"
         "  THEN 'same_run_merged'"
+        # Held back, not delivered: a King tax prior-run copy the hold step held because
+        # the lead it repeats is itself still held (plan_cap._hold_copies_of_held_sql), or
+        # an unqualified snohomish_v1 copy (not shown as already delivered, shown_condition).
+        f" WHEN {already_delivered_sql(alias)} AND ({not_qualified_excluded_sql(alias)}"
+        f"  OR (COALESCE({alias}.enrichment_data->>'{POLICY_KEY}', '') = '{POLICY_SNOHOMISH}'"
+        f"      AND NOT {qualified_sql(alias)}))"
+        "  THEN 'not_qualified'"
         f" WHEN {already_delivered_sql(alias)} THEN 'already_delivered'"
         f" WHEN {alias}.is_duplicate = false AND ({not_qualified_excluded_sql(alias)}"
         f"  OR NOT {qualified_sql(alias)}) THEN 'not_qualified'"
@@ -244,6 +254,26 @@ def decide_snapshot(
     )
 
 
+def not_reconciled(partition: RowPartition, *, expected_rows: int, present: int,
+                   records_found: int | None, retried: bool) -> str | None:
+    """Why a run's totals do not add up, or None when they do.
+
+    ``expected_rows``: the distinct records this attempt handed to the insert, which skips
+    only a repeat of one already saved; ``present``: how many of those very records the run
+    holds. A first attempt must hold exactly those rows; a retried run also keeps an earlier
+    attempt's, so it may hold more, and one of those never stands in for a lost one."""
+    saved = partition.persisted
+    if partition.unclassified:
+        return f"{partition.unclassified} saved row(s) fit no count"
+    if records_found is None or records_found < expected_rows:
+        return f"{expected_rows} to save but {records_found} recorded as found"
+    if present != expected_rows:
+        return f"{present} of {expected_rows} collected record(s) saved"
+    if saved > expected_rows and not retried:
+        return f"{saved} saved but {expected_rows} expected"
+    return None
+
+
 def _invalid(values: dict[str, int | None], records_found: int) -> str | None:
     if any(v is None or v < 0 for v in values.values()):
         return "a bucket is missing or negative"
@@ -334,7 +364,7 @@ _LOG_PHRASES = (
     ("already_delivered", "already delivered"),
     ("same_run_merged", "combined in this run"),
     ("no_address", "without an address"),
-    ("not_qualified", "held back without a confirmed owner"),
+    ("not_qualified", "held back by the lead check"),
     ("over_quota", "over your plan limit"),
     ("dropped_before_save", "not saved"),
 )

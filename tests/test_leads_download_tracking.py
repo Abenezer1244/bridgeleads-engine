@@ -450,8 +450,6 @@ async def test_row_count_is_the_number_of_rows_actually_written(monkeypatch):
         def __exit__(self, *a):
             return False
 
-        def rollback(self):
-            pass
 
     monkeypatch.setattr(db_session, "system_sync_session", lambda: _FakeSession())
 
@@ -474,20 +472,21 @@ async def test_row_count_is_the_number_of_rows_actually_written(monkeypatch):
         ]
 
     for n in (0, 1, 3):
-        monkeypatch.setattr(batch_export, "_combined_pairs_all", lambda *a, n=n, **k: _pairs(n))
-        rendered = batch_export.render_combined_csv("user-1", ["job-1"])
+        monkeypatch.setattr(
+            batch_export, "_iter_combined_pairs", lambda *a, n=n, **k: (p for p in _pairs(n)))
+        written = io.BytesIO()
 
-        assert rendered.row_count == n
+        assert batch_export.render_combined_csv("user-1", ["job-1"], written.write) == n
         # Count CSV RECORDS, not lines: the party names above span lines.
-        reader = csv.reader(io.StringIO(rendered.data.decode("utf-8")))
+        reader = csv.reader(io.StringIO(written.getvalue().decode("utf-8")))
         records = [r for r in reader if r]
         assert len(records) == n + 1, f"expected header + {n} rows"
 
 
 async def test_the_batch_download_tracks_only_when_it_carried_rows(monkeypatch):
-    """The route's gate, not the NamedTuple's truthiness.
+    """The route's gate, not the count's truthiness.
 
-    Asserting on RenderedCsv alone would pass with the route's condition inverted
+    Asserting on the renderer alone would pass with the route's condition inverted
     or deleted, which is the whole failure mode this is here to catch.
     """
     from src.api.download_tracking import mark_leads_downloaded
@@ -505,7 +504,7 @@ async def test_the_batch_download_tracks_only_when_it_carried_rows(monkeypatch):
         monkeypatch.setattr(
             batch_export,
             "render_combined_csv",
-            lambda *a, **k: batch_export.RenderedCsv(b"party_name\nDOE\n", count),
+            lambda _uid, _jobs, write, *a, **k: (write(b"party_name\nDOE\n"), count)[1],
         )
         return await _stream_run_csv(str(uuid.uuid4()), run, None, "everything")
 

@@ -127,7 +127,7 @@ async def request_export(
     return _response(row)
 
 
-async def download_url(db: AsyncSession, user_id: str, export_id: str) -> str:
+async def download_url(db: AsyncSession, user_id: str, export_id: str, cg: int) -> str:
     from src.api.download_tokens import mint_account_export_token
 
     ready = (await db.execute(text(
@@ -135,7 +135,7 @@ async def download_url(db: AsyncSession, user_id: str, export_id: str) -> str:
         "AND status = 'ready' AND expires_at > now()"), {"i": export_id, "u": user_id})).first()
     if ready is None:
         raise _NOT_FOUND
-    token = mint_account_export_token(user_id, export_id, ttl_seconds=_URL_TTL)
+    token = mint_account_export_token(user_id, export_id, ttl_seconds=_URL_TTL, cg=cg)
     return f"/auth/export/{export_id}/download?token={token}"
 
 
@@ -145,7 +145,10 @@ async def resolve_download(db: AsyncSession, token: str, export_id: str) -> tupl
     import jwt
     from jwt.exceptions import InvalidTokenError
 
-    from src.api.middleware.auth_hardening import TokenBlacklist, revocation_unavailable_503
+    from src.api.middleware.auth_hardening import (
+        TokenBlacklist,
+        revocation_unavailable_503,
+    )
 
     try:
         payload = jwt.decode(
@@ -168,18 +171,26 @@ async def resolve_download(db: AsyncSession, token: str, export_id: str) -> tupl
         claim_id = None
     if claim_id != export_id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Link not valid for this export")
+    from src.api.auth import token_generation
+
+    # Judged by generation alone; a link without one is refused (Codex): the owner
+    # requests the link again.
+    try:
+        if "cg" not in payload:
+            raise ValueError("no generation")
+        link_cg = token_generation(payload)
+    except ValueError:
+        raise _BAD_LINK from None
     try:
         if await TokenBlacklist.is_blacklisted(payload["jti"]):
-            raise _BAD_LINK
-        if await TokenBlacklist.is_revoked_by_user_logout_all(user_id, payload["iat"]):
             raise _BAD_LINK
     except _redis_exceptions.RedisError:
         raise revocation_unavailable_503() from None
 
     owner = (await db.execute(text(
-        "SELECT 1 FROM users WHERE id = CAST(:u AS uuid) AND is_active "
-        "AND deletion_state IS NULL"), {"u": user_id})).first()
-    if owner is None:
+        "SELECT credential_generation FROM users WHERE id = CAST(:u AS uuid) "
+        "AND is_active AND deletion_state IS NULL"), {"u": user_id})).first()
+    if owner is None or owner.credential_generation != link_cg:
         raise _BAD_LINK
     # RLS belt for the export read, as the job download does for its rows.
     db.sync_session.info["rls_user_id"] = user_id

@@ -194,6 +194,12 @@ def is_frozen(user, now: datetime | None = None) -> bool:
     return False
 
 
+def has_ended(user, now: datetime | None = None) -> bool:
+    """True once paid access is over, in the gap before the downgrade that records it."""
+    ends_at = getattr(user, "entitlement_ends_at", None)
+    return ends_at is not None and as_utc(now or datetime.now(UTC)) >= as_utc(ends_at)
+
+
 def should_roll(user, now: datetime | None = None) -> bool:
     """True when this user's entitlement window has ended and may be advanced.
 
@@ -220,6 +226,16 @@ def should_roll(user, now: datetime | None = None) -> bool:
     if ends_at is not None and as_utc(end) >= as_utc(ends_at):
         return False
     return True
+
+
+def effective_plan(user, now: datetime | None = None) -> str:
+    """The plan in force at ``now``, normalized: a pending downgrade counts once its
+    window has ended, even before the lazy rollover writes it (as usage_view reports)."""
+    from src.config.constants import normalize_plan
+
+    pending = getattr(user, "pending_plan", None)
+    plan = pending if pending is not None and should_roll(user, now) else user.plan
+    return normalize_plan(plan)
 
 
 def effective_window(user, now: datetime | None = None) -> tuple[datetime, datetime]:
@@ -366,8 +382,8 @@ def reservation_is_current_sql(
     has already renamed them, one through a correlated UPDATE ... FROM.
     """
     return (
-        f"(CASE WHEN {job_window} IS NOT NULL "
-        f"      THEN {job_window} = {user_window} AND NOT {rolling} "
+        f"(NOT {rolling} AND CASE WHEN {job_window} IS NOT NULL "
+        f"      THEN {job_window} = {user_window} "
         f"      ELSE date_trunc('month', {user_records_period_start} AT TIME ZONE 'UTC') "
         f"           = date_trunc('month', {job_reserved_at} AT TIME ZONE 'UTC') "
         f" END)"

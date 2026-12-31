@@ -1,0 +1,112 @@
+# LOCAL LOAD-TEST STACK ONLY. Never points at production.
+#
+#   docker compose -p bl-loadtest -f scripts/loadtest/docker-compose.loadtest.yml up -d --build
+#
+# One API container, by default capped at 1 CPU (the shape of one Railway replica, one
+# uvicorn process, no --reload). No worker or beat: a load test must never call
+# county websites or paid services, so jobs are only admitted and enqueued.
+# Mail, skip trace, captcha, Regrid and retention purge are off. Both databases
+# use throwaway local credentials and listen on 127.0.0.1 only.
+#
+# LOADTEST_SECRET_KEY and LOADTEST_BFF_SECRET come from the shell that runs
+# compose (generate fresh ones per scripts/loadtest/README.md); nothing is committed.
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql+asyncpg://bl:bl_loadtest_only@postgres/bl_loadtest
+  DATABASE_URL_SYNC: postgresql+psycopg2://bl:bl_loadtest_only@postgres/bl_loadtest
+  DATABASE_URL_MIGRATE: postgresql+psycopg2://bl:bl_loadtest_only@postgres/bl_loadtest
+  REDIS_URL: redis://:bl_loadtest_only@redis:6379/0
+  ENVIRONMENT: development
+  SECRET_KEY: ${LOADTEST_SECRET_KEY:?set LOADTEST_SECRET_KEY}
+  BFF_SHARED_SECRET: ${LOADTEST_BFF_SECRET:?set LOADTEST_BFF_SECRET}
+  FRONTEND_URL: http://localhost:3000
+  API_BASE_URL: http://localhost:8100
+  ALLOWED_ORIGINS: http://localhost:3000
+  FIELD_ENCRYPTION_KEY: ""
+  BLIND_INDEX_KEY: ""
+  PII_ENCRYPTION_STRICT: "false"
+  TRACERFY_WEBHOOK_SECRET: ""
+  SKIP_TRACE_ENABLED: "false"
+  TRACERFY_API_TOKEN: ""
+  CAPTCHA_ENABLED: "false"
+  REGRID_ENABLED: "false"
+  RETENTION_PURGE_ENABLED: "false"
+  RETENTION_PURGE_DRY_RUN: "true"
+  RESEND_API_KEY: ""
+  STRIPE_SECRET_KEY: ""
+  SENTRY_DSN: ""
+  OPS_ALERT_WEBHOOK_URL: ""
+  OPS_ALERT_EMAIL: ""
+  OPS_HEARTBEAT_URL: ""
+  # 0 = unbounded NullPool (production today); N = bounded pool per API process
+  API_DB_CONNECTIONS_PER_PROCESS: ${LOADTEST_API_DB_CONNS:-0}
+  # 0 = off; unset = the app default (2000), to A/B the lock bound
+  API_DB_LOCK_TIMEOUT_MS: ${LOADTEST_API_LOCK_MS:-2000}
+
+services:
+  postgres:
+    # Debian image: ships a self-signed cert, so the stack speaks TLS like Supabase
+    # and every NullPool connect pays the real handshake.
+    image: postgres:16
+    environment:
+      POSTGRES_DB: bl_loadtest
+      POSTGRES_USER: bl
+      POSTGRES_PASSWORD: bl_loadtest_only
+    # LOADTEST_PG_MAX_CONNECTIONS=90 mirrors production (Supabase Small) for the exhaustion test
+    command: postgres -c max_connections=${LOADTEST_PG_MAX_CONNECTIONS:-500} -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+    ports:
+      - "127.0.0.1:55460:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bl -d bl_loadtest"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --requirepass bl_loadtest_only
+    ports:
+      - "127.0.0.1:56380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "bl_loadtest_only", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: ../..
+    command: python scripts/migrate.py
+    environment: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: ../..
+    # LOADTEST_API_WORKERS uvicorn processes (default 1 = one Railway replica's shape), with
+    # LOADTEST_API_CPUS CPUs between them; the harness reads both back from the container
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --workers ${LOADTEST_API_WORKERS:-1}
+    environment:
+      <<: *app-env
+      LOADTEST_API_WORKERS: ${LOADTEST_API_WORKERS:-1}
+      # Default: the table owner (RLS bypassed). For the isolation scenario, as in
+      # production: LOADTEST_API_DB_USER=bridgeleads_app + its local password and
+      # LOADTEST_RLS_ENFORCE=true (roles from scripts/loadtest/README.md). Migrate
+      # always runs as the owner.
+      DATABASE_URL: postgresql+asyncpg://${LOADTEST_API_DB_USER:-bl}:${LOADTEST_API_DB_PW:-bl_loadtest_only}@postgres/bl_loadtest
+      DATABASE_URL_SYNC: postgresql+psycopg2://${LOADTEST_API_DB_USER:-bl}:${LOADTEST_API_DB_PW:-bl_loadtest_only}@postgres/bl_loadtest
+      RLS_ENFORCE: ${LOADTEST_RLS_ENFORCE:-false}
+    cpus: ${LOADTEST_API_CPUS:-1.0}
+    mem_limit: ${LOADTEST_API_MEM:-1g}
+    # the image's /app/logs is not writable by the bridge user on a local build
+    tmpfs:
+      - /app/logs:uid=1000,gid=1000,mode=0755
+    ports:
+      - "127.0.0.1:8100:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully

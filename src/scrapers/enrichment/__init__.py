@@ -1,3 +1,1 @@
-from .parcel import enrich_parcel
-
-__all__ = ["enrich_parcel"]
+"""Parcel and owner enrichment sources (county GIS, assessors, recorders)."""

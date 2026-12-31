@@ -256,6 +256,24 @@ def match_job_inline(db, job_id: str) -> int:
     return _match_and_write(db, [dict(r._mapping) for r in rows], county=county, commit=True)
 
 
+def past_sale_can_describe(recorded, auction_date) -> bool:
+    """Can a sale that already ran belong to a lead filed on `recorded`?
+
+    Not if the lead was filed after the sale day: that filing is a later event on the
+    same property (a lis pendens after a postponed sale, a new notice for a new sale), and
+    stamping it with the old sale's date and amount presents another event's figures as
+    its own (a Pierce lis pendens filed in November showed a September sale). An unknown
+    filing date keeps the old behaviour: the scorer decides.
+    """
+    if recorded is None or auction_date is None:
+        return True
+    if isinstance(recorded, datetime):
+        recorded = recorded.date()
+    if isinstance(auction_date, datetime):
+        auction_date = auction_date.date()
+    return recorded <= auction_date
+
+
 def _match_and_write(
     db, result_dicts: list[dict[str, Any]], *, county: str, commit: bool = True
 ) -> int:
@@ -282,6 +300,7 @@ def _match_and_write(
     # construction independent of how the scorer is tuned.
     from src.scrapers.sources.nts_matcher import parcel_index_keys
     cands = [result_match_candidate(r) for r in result_dicts]
+    recorded = {r.get("id"): r.get("date_recorded_parsed") for r in result_dicts}
     by_addr: dict[str, list[dict]] = {}
     by_parcel: dict[str, list[dict]] = {}
     for c in cands:
@@ -358,6 +377,10 @@ def _match_and_write(
                 pool[c["id"]] = c
         # Don't let one Result be claimed by two notices in the same pass.
         candidates = [c for c in pool.values() if c["id"] not in used_result_ids]
+        is_live = nm["id"] in live_ids
+        if not is_live:
+            candidates = [c for c in candidates
+                          if past_sale_can_describe(recorded.get(c["id"]), nm["auction_date"])]
         if not candidates:
             continue
         # Attach the PUBLIC auction data to EVERY Result for the same property —
@@ -365,7 +388,6 @@ def _match_and_write(
         # all get it (best_match's single-winner bail silently dropped that case).
         # best_match_group still returns [] on a different-property tie (ambiguous).
         group = best_match_group(nm, candidates, county=county)
-        is_live = nm["id"] in live_ids
         for rid, conf in group:
             used_result_ids.add(rid)
             # Count only an actual write — the guard in _write_match means a row a

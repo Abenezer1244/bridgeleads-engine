@@ -24,18 +24,20 @@ file contains.
 from datetime import date
 from typing import Literal
 
-from sqlalchemy import and_, func, not_, or_, select
+from sqlalchemy import and_, case, false, func, not_, or_, select
 
 from src.api.lead_actionability import (
     DELIVERY_EXCLUDED_KEY,
     NOT_QUALIFIED,
     already_delivered_condition,
     already_delivered_sql,
+    delivered_unlooked_condition,
     has_address_condition,
     no_address_held_condition,
     not_privacy_suppressed_condition,
     shown_condition,
 )
+from src.api.lead_qualification import POLICY_KEY, POLICY_SNOHOMISH, qualified_condition
 from src.api.tax_filters import tax_cap_condition
 from src.db.models import Result
 
@@ -53,8 +55,10 @@ ResultsListCategory = Literal["new", "already_delivered", "no_address", "not_qua
 def no_address_condition():
     """Exactly the run breakdown's no_address branch: every row of the job with neither
     address, or held because it had none when the run delivered, whatever else is true
-    of it. No duplicate or superseded exclusion, because the breakdown applies none either."""
-    return or_(not_(has_address_condition()), no_address_held_condition())
+    of it. The one exception, as in the breakdown: an already-delivered row whose address
+    this run did not look up on purpose."""
+    return or_(not_(or_(has_address_condition(), delivered_unlooked_condition())),
+               no_address_held_condition())
 
 
 # already_delivered_condition / already_delivered_sql live in lead_actionability
@@ -71,12 +75,31 @@ def not_qualified_condition():
     listed here and its duplicate_source_job_id names that later run. Same-run siblings
     carry the mark too but are another filing of a listed row, so they stay out, as in
     the run breakdown. A held row with no address is in the no_address list instead.
+
+    A snohomish_v1 prior-run copy that does not qualify is listed here too: it is not
+    shown as already delivered (shown_condition) and the run breakdown counts it as not
+    qualified, so the tab and that count agree. The hold step never marks a copy, so it
+    is judged live; its evidence is written only by its own run (Codex 2c).
     Only meaningful once the run delivered (the route gates every list on that)."""
-    return and_(
-        has_address_condition(),
+    held = and_(
         func.coalesce(Result.enrichment_data.op("->>")(DELIVERY_EXCLUDED_KEY), "") == NOT_QUALIFIED,
-        or_(Result.is_duplicate.is_(False), Result.duplicate_reason == "superseded"),
+        # A prior-run copy carries the mark only when the lead it repeats was itself
+        # still held (King tax, plan_cap._hold_copies_of_held_sql), as the breakdown counts it.
+        or_(Result.is_duplicate.is_(False),
+            func.coalesce(Result.duplicate_reason, "prior_run").in_(("superseded", "prior_run"))),
     )
+    # The policy evaluator runs only on a snohomish_v1 prior-run copy without a no_address
+    # hold (CASE: Postgres does not order AND operands), so the tab count of any other run
+    # pays nothing for it; a no_address hold keeps the row in that list alone, as in the
+    # breakdown (Codex 2c).
+    strict_copy = case(
+        (and_(already_delivered_condition(),
+              func.coalesce(Result.enrichment_data.op("->>")(POLICY_KEY), "") == POLICY_SNOHOMISH,
+              not_(no_address_held_condition())),
+         not_(qualified_condition())),
+        else_=false(),
+    )
+    return and_(has_address_condition(), or_(held, strict_copy))
 
 
 def list_condition(category: ResultsListCategory):

@@ -35,6 +35,9 @@ _logger = logging.getLogger("api.sse_leases")
 # two missed renewals before a dead stream's slot is reclaimed.
 LEASE_HEARTBEAT_SECONDS = 20
 LEASE_TTL_SECONDS = 60
+# A stream is cut this long after it last took or renewed its lease, blocked or not, so it
+# never outlives its slot. The gap to the TTL covers the Redis round trips.
+LEASE_HOLD_SECONDS = 50
 
 _redis_client: aioredis.Redis | None = None
 

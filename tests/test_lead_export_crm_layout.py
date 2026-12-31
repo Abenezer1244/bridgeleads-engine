@@ -76,7 +76,7 @@ class TestHeaderOrder:
         header, _, _ = _export([], "pre_foreclosure")
         assert header == CORE_HEADER + [
             "Auction Date", "Days To Auction", "Principal Owing", "Trustee", "TS Number",
-        ] + REFERENCE_HEADER + ["Amount Type"]  # added later: after, so nothing moves
+        ] + REFERENCE_HEADER + ["Amount Type", "Auction Status"]  # added later: after, so nothing moves
 
     def test_trustee_sale_shares_auction_block(self):
         assert _export([], "trustee_sale")[0] == _export([], "pre_foreclosure")[0]
@@ -87,14 +87,16 @@ class TestHeaderOrder:
             "Tax Balance Owed", "Oldest Tax Year", "Months Delinquent",
             "WA Foreclosure Eligible", "Tax Billed Amount", "Tax Paid Amount",
             "Tax Account Status",
-        ] + REFERENCE_HEADER + ["Foreclosure Minimum Bid"]   # added later: after reference
+        ] + REFERENCE_HEADER + ["Foreclosure Minimum Bid",
+            "Tax Balance As Of", "Tax Balance Status", "Tax Payment Status", "Tax Stage", "Tax Sale Date",
+            "Owner Name Source"]   # added later: after reference
 
     def test_code_violation_header_exact(self):
         header, _, _ = _export([], "code_violation")
         assert header == CORE_HEADER + [
             "Case ID", "Violation Type", "Violation Status", "Violation Description",
             "Last Inspection", "Parcel Source",
-        ] + REFERENCE_HEADER
+        ] + REFERENCE_HEADER + ["Owner Name Source"]
 
     def test_probate_and_death_certificate_headers(self):
         assert _export([], "probate")[0] == CORE_HEADER + [

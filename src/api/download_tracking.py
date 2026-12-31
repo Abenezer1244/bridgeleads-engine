@@ -45,10 +45,9 @@ async def mark_leads_downloaded(user_id: str) -> None:
     earliest recorded one rather than racing to overwrite it, and a user's tenth
     download does not move the timestamp.
 
-    Opens its own session rather than reusing the request's: FastAPI holds the
-    request's dependency scope open across the background task, so writing through
-    it would put `get_db` through rollback on any failure here, and the response is
-    already gone by then.
+    Opens its own session: the request's is already closed when a background task runs
+    (every download route takes get_db with scope="function"), so this never needs a
+    second pooled connection while the request still holds one.
     """
     try:
         async with AsyncSessionLocal() as session:

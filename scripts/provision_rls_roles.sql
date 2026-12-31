@@ -135,6 +135,20 @@ GRANT SELECT, INSERT, DELETE ON pending_registrations TO bridgeleads_app;
 -- checks and records handled event ids in its own transaction. Not tenant data.
 -- Append-only: no UPDATE, no DELETE.
 GRANT SELECT, INSERT ON stripe_webhook_events TO bridgeleads_app;
+-- mfa_challenge_claims (184): MFA / break-glass redeem claims a challenge jti
+-- (INSERT ... RETURNING) in the transaction that spends the factor. Not tenant
+-- data. Append-only for the app: no UPDATE, no DELETE (the beat purges).
+GRANT SELECT, INSERT ON mfa_challenge_claims TO bridgeleads_app;
+
+-- api_keys (192): public API keys. SELECT/INSERT/UPDATE are tenant-bound by
+-- policy; the one pre-tenant lookup is api_key_for_auth(key_id) (SECURITY DEFINER).
+-- Column UPDATE only: revoking and the last-used stamp, never owner/hash/scopes.
+-- The table-wide REVOKE comes first: it would also strip the column grant.
+REVOKE UPDATE ON api_keys FROM bridgeleads_app;
+GRANT SELECT, INSERT ON api_keys TO bridgeleads_app;
+GRANT UPDATE (last_used_at, revoked_at) ON api_keys TO bridgeleads_app;
+REVOKE ALL ON FUNCTION public.api_key_for_auth(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.api_key_for_auth(text) TO bridgeleads_app;
 
 -- contact_lookup_* (migration 101): the "look up contacts" action ledger.
 -- The API creates an action and its quoted set at confirm time and reads the
@@ -200,6 +214,21 @@ REVOKE INSERT, DELETE ON dialer_deliveries FROM bridgeleads_app;
 REVOKE INSERT, DELETE ON notifications FROM bridgeleads_app;
 -- stripe_webhook_events (095): append-only ledger.
 REVOKE UPDATE, DELETE ON stripe_webhook_events FROM bridgeleads_app;
+REVOKE UPDATE, DELETE ON mfa_challenge_claims FROM bridgeleads_app;
+REVOKE DELETE ON api_keys FROM bridgeleads_app;
+-- webhook_* (196, 199): the app manages its own endpoints, reads its own history (never a
+-- lease) and keeps its retry records (200). After this REVOKE, which would strip column
+-- grants made earlier.
+REVOKE ALL ON webhook_endpoints, webhook_events, webhook_deliveries, webhook_requests FROM bridgeleads_app;
+GRANT SELECT, DELETE ON webhook_endpoints TO bridgeleads_app;
+GRANT INSERT (id, user_id, url, description, event_types, secret) ON webhook_endpoints TO bridgeleads_app;
+GRANT UPDATE (description, event_types, enabled, disabled_reason, failing_since, secret, prev_secret, prev_secret_expires_at, verified_at) ON webhook_endpoints TO bridgeleads_app;
+GRANT SELECT (id, user_id, type, data, created_at) ON webhook_events TO bridgeleads_app;
+GRANT SELECT (id, user_id, event_id, endpoint_id, status, attempts, next_attempt_at, last_status_code, last_error, created_at, delivered_at, retried_at) ON webhook_deliveries TO bridgeleads_app;
+GRANT SELECT, INSERT ON webhook_requests TO bridgeleads_app;
+-- Test sends and the one manual retry (201): these functions, never a write of its own.
+REVOKE ALL ON FUNCTION public.create_webhook_test(uuid), public.retry_webhook_delivery(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.create_webhook_test(uuid), public.retry_webhook_delivery(uuid, uuid) TO bridgeleads_app;
 -- contact_lookup_* (101): no DELETE anywhere; no UPDATE on verdicts or
 -- events. The action's table-wide UPDATE revoke is NOT here: it has to run
 -- before the column grant, so it lives with the grants above.
@@ -209,7 +238,7 @@ REVOKE UPDATE, DELETE ON contact_lookup_action_events FROM bridgeleads_app;
 
 -- Hard-fail if the app role still holds any DELETE (allowlisted exceptions:
 -- mfa_backup_codes — H1 grant block; pending_registrations — verify drops the
--- address's sibling staging rows), or any write on the read-only / no-app
+-- address's sibling staging rows; webhook_endpoints — the owner deletes one), or any write on the read-only / no-app
 -- tables — so a stale over-grant cannot survive a rerun.
 DO $verify$
 DECLARE bad int;
@@ -218,7 +247,8 @@ BEGIN
     WHERE grantee = 'bridgeleads_app'
       AND (
         (privilege_type = 'DELETE'
-            AND table_name NOT IN ('mfa_backup_codes', 'pending_registrations'))
+            AND table_name NOT IN ('mfa_backup_codes', 'pending_registrations',
+                                   'webhook_endpoints'))
         OR (privilege_type IN ('INSERT', 'UPDATE')
             AND table_name IN ('results', 'job_logs', 'referral_events',
                                'property_list_membership'))
@@ -318,6 +348,7 @@ $verify_sys$;
 GRANT USAGE ON SCHEMA public TO bridgeleads_system;
 GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO bridgeleads_system;
 GRANT DELETE ON county_records TO bridgeleads_system;   -- scheduler_helpers/county.py retention only
+GRANT DELETE ON shared_scrapes TO bridgeleads_system;  -- 186: a day's copy, dropped once expired
 GRANT DELETE ON property_list_membership TO bridgeleads_system;  -- overlap rollup retention prune
 -- tasks.py releases THIS job's cross-job dedup claims when the export upload to
 -- R2 fails (no deliverable produced) so the never-delivered, unbilled leads
@@ -331,6 +362,31 @@ GRANT DELETE ON mfa_backup_codes, mfa_break_glass_codes TO bridgeleads_system;
 -- (outbox send) and the hourly purge DELETEs expired rows. SELECT/UPDATE come
 -- from the ALL TABLES grant above; DELETE is granted explicitly here.
 GRANT DELETE ON pending_registrations TO bridgeleads_system;
+-- mfa_challenge_claims (184): the hourly beat deletes expired claims.
+GRANT SELECT ON mfa_challenge_claims TO bridgeleads_system;
+GRANT DELETE ON mfa_challenge_claims TO bridgeleads_system;
+-- ...and nothing the ALL TABLES grant above handed it: the claims are the API's.
+REVOKE INSERT, UPDATE ON mfa_challenge_claims FROM bridgeleads_system;
+-- api_keys (192): revocation sweeps read keys and stamp revoked_at only.
+REVOKE INSERT, UPDATE, DELETE ON api_keys FROM bridgeleads_system;
+GRANT SELECT ON api_keys TO bridgeleads_system;
+GRANT UPDATE (revoked_at) ON api_keys TO bridgeleads_system;
+-- webhook_* (196): fan-out, delivery and retention only. The system role never creates an
+-- endpoint or an event (publish_webhook_event, 197, does), the app only manages its
+-- own endpoints (above).
+REVOKE ALL ON webhook_endpoints, webhook_events, webhook_deliveries, webhook_requests FROM bridgeleads_system;
+GRANT SELECT ON webhook_endpoints, webhook_events, webhook_deliveries TO bridgeleads_system;
+GRANT UPDATE (enabled, disabled_reason, failing_since, slow_until, last_failed_at) ON webhook_endpoints TO bridgeleads_system;
+GRANT UPDATE (fanned_out_at) ON webhook_events TO bridgeleads_system;
+GRANT DELETE ON webhook_events TO bridgeleads_system;
+GRANT SELECT ON webhook_requests TO bridgeleads_system;
+GRANT DELETE ON webhook_requests TO bridgeleads_system;  -- 200: 30-day expiry
+GRANT INSERT, UPDATE (status, attempts, next_attempt_at, claimed_at, claim_token,
+      last_status_code, last_error, delivered_at) ON webhook_deliveries TO bridgeleads_system;
+-- audit_events (209): the workers delete old rows through this function only; they hold no
+-- DELETE on the table, and the function never touches the last 90 days.
+REVOKE ALL ON FUNCTION public.purge_audit_events(integer, integer) FROM PUBLIC, bridgeleads_app;
+GRANT EXECUTE ON FUNCTION public.purge_audit_events(integer, integer) TO bridgeleads_system;
 -- pending_email_changes (111): the beat drainer SELECTs + UPDATEs the confirmed
 -- rows' outbox state. Explicit because the ALL TABLES grant above does not cover
 -- a table created after it ran. Nothing on user_avatars / user_sessions.
@@ -401,6 +457,9 @@ BEGIN
         GRANT USAGE ON SCHEMA public TO bridgeleads_purge;
         GRANT SELECT (id, is_active, deletion_state) ON users TO bridgeleads_purge;
         GRANT UPDATE (deletion_state) ON users TO bridgeleads_purge;
+        -- claim_account_deletion bumps the credential version (184).
+        GRANT SELECT (credential_generation), UPDATE (credential_generation)
+              ON users TO bridgeleads_purge;
         GRANT SELECT, INSERT, UPDATE ON account_deletions TO bridgeleads_purge;
         GRANT SELECT, INSERT ON consumed_trial_emails TO bridgeleads_purge;
         GRANT EXECUTE ON FUNCTION request_account_deletion(),
@@ -422,6 +481,8 @@ BEGIN
               password_history, mfa_backup_codes, mfa_break_glass_codes, notifications,
               property_list_membership, dialer_deliveries, batch_runs,
               job_logs, skip_trace_cache, pending_registrations TO bridgeleads_purge;
+        GRANT SELECT, DELETE ON api_keys TO bridgeleads_purge;  -- 193
+        GRANT SELECT, DELETE ON webhook_endpoints, webhook_events, webhook_requests TO bridgeleads_purge;  -- 196, 200
         GRANT SELECT ON results, pending_skip_trace_rows, skip_trace_queues, jobs,
               scraper_configs, scraper_batches, audit_events, delivered_records
               TO bridgeleads_purge;
@@ -432,16 +493,18 @@ BEGIN
         GRANT UPDATE (first_name, last_name, mail_address, mail_city, mail_state, mail_zip,
               status) ON pending_skip_trace_rows TO bridgeleads_purge;
         GRANT UPDATE (download_url, error_message) ON skip_trace_queues TO bridgeleads_purge;
-        GRANT UPDATE (export_key, error_message) ON jobs TO bridgeleads_purge;
+        GRANT UPDATE (export_key, error_message, idempotency_key) ON jobs TO bridgeleads_purge;
         GRANT UPDATE (name, fields, enrichment, schedule, deliver, doc_types,
-              include_living_owner_tod, active) ON scraper_configs TO bridgeleads_purge;
-        GRANT UPDATE (name, fields, enrichment, schedule, deliver, delivery_mode, status)
-              ON scraper_batches TO bridgeleads_purge;
+              include_living_owner_tod, active, idempotency_key, request_fingerprint)
+              ON scraper_configs TO bridgeleads_purge;
+        GRANT UPDATE (name, fields, enrichment, schedule, deliver, delivery_mode, status,
+              idempotency_key, request_fingerprint) ON scraper_batches TO bridgeleads_purge;
         GRANT UPDATE (detail) ON audit_events TO bridgeleads_purge;
         GRANT SELECT (email_hmac, trial_consumed_at) ON users TO bridgeleads_purge;
         GRANT UPDATE (is_active) ON users TO bridgeleads_purge;
         GRANT SELECT (is_admin, mfa_enabled, name, first_name, last_name, timezone,
-              api_key_hash, mfa_secret_encrypted, referral_code, notification_prefs)
+              api_key_hash, mfa_secret_encrypted, referral_code, notification_prefs,
+              verified_from_pending_id)
               ON users TO bridgeleads_purge;
         GRANT UPDATE (expires_at) ON consumed_trial_emails TO bridgeleads_purge;
         -- Only the beat worker drives the purge; every writer of a fenced table calls
@@ -639,7 +702,7 @@ BEGIN
             REVOKE ALL ON job_degradations FROM service_role;
         END IF;
         GRANT SELECT, INSERT ON job_degradations TO bridgeleads_system;
-        GRANT UPDATE (repair_status, attempts, next_attempt_at, last_error_type)
+        GRANT UPDATE (repair_status, attempts, next_attempt_at, last_error_type, detail)
               ON job_degradations TO bridgeleads_system;
         DROP POLICY IF EXISTS job_degradations_system ON job_degradations;
         CREATE POLICY job_degradations_system ON job_degradations
@@ -662,6 +725,24 @@ BEGIN
         GRANT SELECT, INSERT, UPDATE ON king_parcel_owners TO bridgeleads_system;
         DROP POLICY IF EXISTS king_parcel_owners_system ON king_parcel_owners;
         CREATE POLICY king_parcel_owners_system ON king_parcel_owners
+            FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
+    END IF;
+    -- King filing ledger (206): which filings an account was charged for. Worker-only,
+    -- append-only (no UPDATE, no DELETE). Must stay AFTER the system ALL TABLES grant.
+    IF to_regclass('public.king_filing_deliveries') IS NOT NULL THEN
+        REVOKE ALL ON king_filing_deliveries FROM PUBLIC, bridgeleads_app, bridgeleads_system;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+            REVOKE ALL ON king_filing_deliveries FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+            REVOKE ALL ON king_filing_deliveries FROM authenticated;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+            REVOKE ALL ON king_filing_deliveries FROM service_role;
+        END IF;
+        GRANT SELECT, INSERT ON king_filing_deliveries TO bridgeleads_system;
+        DROP POLICY IF EXISTS king_filing_deliveries_system ON king_filing_deliveries;
+        CREATE POLICY king_filing_deliveries_system ON king_filing_deliveries
             FOR ALL TO bridgeleads_system USING (true) WITH CHECK (true);
     END IF;
     -- users CASCADEs into account_deletions: only the owner may delete/truncate it.

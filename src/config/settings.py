@@ -1,7 +1,8 @@
+import uuid
 from pathlib import Path
 from typing import ClassVar, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,6 +39,17 @@ class Settings(BaseSettings):
     # non-publicly-trusted cert. "none" disables MITM protection — avoid.
     REDIS_SSL_CERT_REQS: str = "required"
     REDIS_SSL_CA_CERTS: str = ""  # optional explicit CA bundle path
+    # Socket connect/read timeout of the request-path Redis clients (rate limiter,
+    # auth hardening): a stalled Redis fails in seconds instead of hanging every
+    # request. Kept ABOVE the 2 s deadlines those clients run under a users row
+    # lock, so the deadline's 503 still wins there (see the validator).
+    REDIS_REQUEST_TIMEOUT_S: float = 3.0
+    # After a failed connect to Redis, the request-path clients fail fast for this many
+    # seconds instead of reconnecting per call (src/utils/redis_breaker.py).
+    REDIS_BREAKER_OPEN_S: float = 5.0
+    # Socket timeout of Celery's broker and result-backend connections (workers,
+    # beat, and every API publish).
+    BROKER_SOCKET_TIMEOUT_S: float = 10.0
 
     # ─── Security ─────────────────────────────────────────────────────────────
     SECRET_KEY: str
@@ -94,6 +106,24 @@ class Settings(BaseSettings):
     #   python -c "import secrets; print(secrets.token_urlsafe(32))"
     PRIVACY_HMAC_KEYS: str = ""
     PRIVACY_HMAC_CURRENT_VERSION: str = "v1"
+    # Public API keys (src/api/public_keys.py). Server-side pepper for the HMAC each
+    # key is stored as, so a leaked api_keys table cannot be checked offline.
+    # VERSIONED like PRIVACY_HMAC_KEYS: "v1:<secret>[,v2:<secret>...]"; new keys use
+    # the current version, every listed version still verifies (rotate by adding v2,
+    # switching the current version, and dropping v1 once v1 keys are revoked).
+    # Blank = derived from SECRET_KEY, allowed only in development/test without
+    # PII_ENCRYPTION_STRICT; anywhere else key minting and key checks fail closed.
+    # Generate: python -c "import secrets; print(secrets.token_urlsafe(32))"
+    API_KEY_PEPPERS: str = Field(default="", repr=False)
+    API_KEY_PEPPER_CURRENT_VERSION: str = "v1"
+    # The public API (/api/v1). Off: every /api/v1 path answers 404 before any auth or
+    # SQL. On: the boot refuses to start without a valid API key pepper keyring. Stays
+    # off until the rollout prerequisites are met.
+    PUBLIC_API_ENABLED: bool = False
+    # Who may use it, of the accounts whose plan has it: user ids, comma-separated, or "*"
+    # for all of them. Needed while the switch is on: a service missing it would drop
+    # customers' webhooks as not entitled, so it refuses to start instead.
+    PUBLIC_API_ALLOWED_ACCOUNTS: str = ""
     # The operator half of the privacy-suppression activation guard (Phase 6 design,
     # section 8; src/privacy/activation.py). A rule can be activated only when this
     # AND the enforcement version the code implements both reach the required
@@ -287,9 +317,9 @@ class Settings(BaseSettings):
     RLS_ENFORCE: bool = False
     FRONTEND_URL: str = "https://bridgeleads.io"
     # Public base URL of THIS API (the host serving /jobs/{id}/download).
-    # When set, delivery emails/webhooks send a revocable app download-token
-    # link instead of a raw 48h R2 presigned URL. Empty = fall back to the
-    # presigned URL (so delivery keeps working until this is configured).
+    # Delivery emails/webhooks send a revocable app download-token link built on
+    # it. Empty = no delivery link at all (the delivery fails loudly); there is no
+    # raw storage-presign fallback, which no sign-out could revoke.
     API_BASE_URL: str = ""
     ALLOWED_ORIGINS: str = "https://bridgeleads.io,https://app.bridgeleads.io,https://bridgeleads-web.vercel.app"
     # Number of trusted reverse-proxy hops in front of the API (each appends one
@@ -301,6 +331,15 @@ class Settings(BaseSettings):
     # both sides; >= 32 chars. "new,old" accepts both during a rotation. Empty =
     # no assertion is ever trusted.
     BFF_SHARED_SECRET: str = ""
+    # Value the Cloudflare Transform Rule sets in X-BL-Edge-Secret for the API
+    # hostname (rate_limit._edge_client_ip, K1). With a match, CF-Connecting-IP is
+    # the client IP. Server-only; >= 32 chars; "new,old" during a rotation;
+    # independent of BFF_SHARED_SECRET. Empty = Cloudflare's header never trusted.
+    EDGE_SHARED_SECRET: str = ""
+    # What the API does with a request that lacks that secret
+    # (src/api/middleware/edge_only.py). off: nothing. report: answers it and logs it, at
+    # most once a minute. enforce: 403. /health and /ready always answer.
+    EDGE_ONLY_MODE: Literal["off", "report", "enforce"] = "off"
 
     # ─── Analytics (Phase 3) ──────────────────────────────────────────────────
     # Day-grouping timezone for the dashboard charts. Postgres groups
@@ -310,7 +349,39 @@ class Settings(BaseSettings):
     ANALYTICS_TIMEZONE: str = "America/Los_Angeles"
 
     # ─── Worker scaling ──────────────────────────────────────────────────────
+    # bcrypt (cost 12, ~0.2 s CPU each) runs off the event loop on this many
+    # threads per kind (signup, login) per API process. Size to the replica's CPUs.
+    PASSWORD_HASH_WORKERS: int = 1
+    # Signups / logins (and every other password check) admitted at once per process; the
+    # next gets a fast 503 +
+    # Retry-After. Worst wait ~ slots x 0.2 s / PASSWORD_HASH_WORKERS.
+    SIGNUP_HASH_SLOTS: int = 10
+    LOGIN_HASH_SLOTS: int = 10
     WORKER_CONCURRENCY: int = 2
+    # API processes across ALL API replicas (replicas x uvicorn processes each; start.sh
+    # runs one per replica). While Redis is down, each process enforces this share of the
+    # per-account ceilings (rate_limit _SHARED_FALLBACK_ZONES), so together they allow about
+    # the ceiling. shortcut: set by hand, so it must follow every API scale change.
+    API_PROCESS_COUNT: int = 2
+    # API database connections per process (D4). 0 = unbounded (one per session,
+    # the old behaviour). N: replicas x 2 (deploy overlap) x (N + 1 for /ready) must fit the
+    # Supavisor session pool size (dashboard), with headroom. Past N a request
+    # waits API_DB_CONNECT_WAIT_S for one, then gets a 503.
+    API_DB_CONNECTIONS_PER_PROCESS: int = 0
+    API_DB_CONNECT_WAIT_S: float = 5.0
+    # Max wait per database lock acquisition by an API statement, in ms. Past it the
+    # statement fails (55P03) and the request answers 503 + Retry-After, so a locked
+    # table cannot hold a pool slot or a connection indefinitely. 0 = leave the
+    # connection's own lock_timeout unchanged (the old behaviour). Must be below
+    # API_DB_CONNECT_WAIT_S (in ms). It applies to each lock separately, so it bounds
+    # neither a statement's total time nor how long a request holds its pool slot.
+    API_DB_LOCK_TIMEOUT_MS: int = 2000
+    # Scrape slots across ALL worker services (replicas x WORKER_CONCURRENCY). One
+    # account runs at most half of them; the rest of its jobs wait (owner, 2026-12-12).
+    # 0 = no cap (default): turn it on only once every worker runs this code, and
+    # set it to the deployed capacity. shortcut: set by hand, so it must follow every
+    # worker scale change.
+    SCRAPE_SLOTS_TOTAL: int = 0
     # start.sh reads WORKER_QUEUES from the environment; this mirrors its default.
     WORKER_QUEUES: str = "celery,scrape-priority,scrape,enrichment"
 
@@ -365,6 +436,39 @@ class Settings(BaseSettings):
     # (src/workers/owner_recovery.py). Kill switch: False stops it before any
     # eRealProperty request, e.g. while King is rate-limiting us.
     OWNER_RECOVERY_ENABLED: bool = True
+    # Snohomish strict qualification (src/api/lead_qualification.py snohomish_v1,
+    # tasks/snohomish-wa-seven.md phase 2b): pre-foreclosure, auction and tax leads are
+    # delivered and billed only with a verified owner of record, parcel, addresses and
+    # event; the rest are held. OFF until the readers (2c) and late release (2d) exist.
+    # Turning it off later keeps rows already stamped under the policy.
+    SNOHOMISH_STRICT_QUALIFICATION: bool = False
+    # King filing rules (src/workers/tasks_helpers/king_filings.py), both billing changes that
+    # wait for the owner. ONE_CLAIM: a recorder filing charged as probate is never charged
+    # again as a death certificate, nor the other way round. FILING_ID: a later filing on a
+    # property already delivered is a new lead, told apart by its filing number.
+    KING_DEATH_FILING_ONE_CLAIM: bool = False
+    KING_FILING_ID_DEDUP: bool = False
+    # Snohomish (same module; owner, 2026-12-30): an auction notice charged as pre-foreclosure
+    # is never charged again as a trustee sale, nor the other way round. Read by the worker.
+    SNOHOMISH_NOTICE_ONE_CHARGE: bool = False
+    # King strict qualification (src/workers/king_owner_evidence.py king_strict_v1): a King
+    # probate, death-certificate, foreclosure or tax lead is delivered and billed only with an
+    # owner verified for its parcel, a property address and a mailing address; the rest are
+    # held. A billing change that waits for the owner.
+    # LATE_DELIVERY delivers and bills a held row once it completes. Switched off later, rows
+    # already stamped stay under the policy.
+    KING_STRICT_QUALIFICATION: bool = False
+    KING_STRICT_LATE_DELIVERY_ENABLED: bool = False
+    # Reads King's Certificate of Delinquency (kingcounty.gov) to label a tax lead as in
+    # foreclosure. OFF until the county permits it: its website terms bar commercial use
+    # without written permission.
+    KING_TAX_FORECLOSURE_LIST_ENABLED: bool = False
+    # Adds Sammamish to King code violations. OFF until the city agrees: its layer states no
+    # licence.
+    KING_CV_SAMMAMISH_ENABLED: bool = False
+    # Comma-separated STATE:county:record_type whose daily scrape may be reused by another
+    # run asking the same question (src/workers/shared_scrape.py). Empty = off.
+    SHARED_SCRAPE_TYPES: str = ""
     # Background delivery of held code violations that became complete after their run
     # (src/workers/cv_late_delivery.py): each is delivered and billed once, against the
     # quota window it is delivered in. Kill switch: False delivers and bills nothing.
@@ -373,6 +477,15 @@ class Settings(BaseSettings):
     # (plan_cap.mark_no_address_rows) is delivered and billed once when a sweep gives it a
     # property or mailing address (owner, 2026-11-15). Kill switch: False delivers and bills none.
     NO_ADDRESS_LATE_DELIVERY_ENABLED: bool = True
+    # Same module, third hold: a King tax lead its run held (not_qualified) until its owner
+    # is named (owner, 2026-11-30) is delivered and billed once the owner sweep names it.
+    # Kill switch for that hold only: a King tax lead held for having no address is
+    # governed by NO_ADDRESS_LATE_DELIVERY_ENABLED (and still waits for its owner).
+    KING_TAX_LATE_DELIVERY_ENABLED: bool = True
+    # Same module, third hold: a Snohomish row snohomish_v1 held is delivered and billed once
+    # it qualifies (tasks/snohomish-wa-seven.md, phase 2d). OFF until the owner switches it
+    # on. Kill switch: False delivers and bills none.
+    SNOHOMISH_LATE_DELIVERY_ENABLED: bool = False
     # Background sweep that fills King property addresses a job could not look up
     # (src/workers/property_recovery.py): condo extract first, then eRealProperty under the
     # shared lease. Kill switch: False stops it before any request.
@@ -458,6 +571,27 @@ class Settings(BaseSettings):
         return v
 
     @model_validator(mode="after")
+    def _public_api_names_its_accounts(self) -> "Settings":
+        if self.PUBLIC_API_ENABLED and self.PUBLIC_API_ALLOWED_ACCOUNTS.strip() != "*":
+            try:
+                listed = [str(uuid.UUID(a.strip())) for a in self.PUBLIC_API_ALLOWED_ACCOUNTS.split(",")]
+            except ValueError:
+                raise ValueError("PUBLIC_API_ALLOWED_ACCOUNTS must be '*' or comma-separated user ids "
+                                 "while PUBLIC_API_ENABLED is true") from None
+            # As users.id reads, however it was typed: the check compares text.
+            object.__setattr__(self, "PUBLIC_API_ALLOWED_ACCOUNTS", ",".join(listed))
+        return self
+
+    @model_validator(mode="after")
+    def _edge_enforcement_needs_a_secret(self) -> "Settings":
+        # Without one, every request would be refused: fail the deploy, not the customers.
+        if self.EDGE_ONLY_MODE == "enforce" and not any(
+            len(s.strip()) >= 32 for s in self.EDGE_SHARED_SECRET.split(",")
+        ):
+            raise ValueError("EDGE_ONLY_MODE=enforce needs EDGE_SHARED_SECRET (32+ characters)")
+        return self
+
+    @model_validator(mode="after")
     def _entitlement_enforcement_fails_closed_in_production(self) -> "Settings":
         if (
             self.ENVIRONMENT.strip().lower() == "production"
@@ -479,6 +613,62 @@ class Settings(BaseSettings):
     def low_balance_threshold_is_not_negative(cls, v: int) -> int:
         if v < 0:
             raise ValueError("TRACERFY_LOW_BALANCE_CREDITS must be 0 (off) or more")
+        return v
+
+    @field_validator("REDIS_URL")
+    @classmethod
+    def redis_url_sets_no_socket_timeout(cls, v: str) -> str:
+        """redis-py and Celery's result backend let URL query options override the
+        keyword timeouts, which would bypass REDIS_REQUEST_TIMEOUT_S (and its bound)."""
+        from urllib.parse import parse_qs, urlsplit
+        given = {k.lower() for k in parse_qs(urlsplit(v).query)}
+        if given & {"socket_timeout", "socket_connect_timeout"}:
+            raise ValueError(
+                "REDIS_URL must not set socket_timeout or socket_connect_timeout; use "
+                "REDIS_REQUEST_TIMEOUT_S and BROKER_SOCKET_TIMEOUT_S"
+            )
+        return v
+
+    @field_validator("REDIS_REQUEST_TIMEOUT_S")
+    @classmethod
+    def request_redis_timeout_outlasts_the_lock_deadlines(cls, v: float) -> float:
+        """At or under the 2 s row-lock deadlines, a socket timeout can fire first and be
+        swallowed as a Redis error inside a locked call that must answer 503 instead."""
+        if not 2 < v <= 30:
+            raise ValueError("REDIS_REQUEST_TIMEOUT_S must be above 2 and at most 30")
+        return v
+
+    @field_validator("API_DB_LOCK_TIMEOUT_MS")
+    @classmethod
+    def api_lock_timeout_fits_the_pool_wait(cls, v: int, info: ValidationInfo) -> int:
+        if v < 0:
+            raise ValueError("API_DB_LOCK_TIMEOUT_MS must be 0 (off) or positive")
+        wait_s = info.data.get("API_DB_CONNECT_WAIT_S")
+        if v and wait_s is not None and v >= wait_s * 1000:
+            raise ValueError("API_DB_LOCK_TIMEOUT_MS must be below API_DB_CONNECT_WAIT_S")
+        return v
+
+    @field_validator("API_PROCESS_COUNT")
+    @classmethod
+    def api_process_count_is_positive(cls, v: int) -> int:
+        """At least one process serves the API; 0 would divide the fallback ceilings by zero."""
+        if v < 1:
+            raise ValueError("API_PROCESS_COUNT must be at least 1")
+        return v
+
+    @field_validator("REDIS_BREAKER_OPEN_S")
+    @classmethod
+    def redis_breaker_window_is_short(cls, v: float) -> float:
+        """Long enough to stop a reconnect storm, short enough that recovery is quick."""
+        if not 1 <= v <= 60:
+            raise ValueError("REDIS_BREAKER_OPEN_S must be between 1 and 60")
+        return v
+
+    @field_validator("BROKER_SOCKET_TIMEOUT_S")
+    @classmethod
+    def broker_socket_timeout_is_bounded(cls, v: float) -> float:
+        if not 1 <= v <= 60:
+            raise ValueError("BROKER_SOCKET_TIMEOUT_S must be 1..60")
         return v
 
     @field_validator("SKIP_TRACE_DISPATCH_INTERVAL_SECONDS")
@@ -570,6 +760,18 @@ class Settings(BaseSettings):
     # theirs until the PII retention window itself expires.
     SKIP_TRACE_LINK_RETENTION_DAYS: int = 30
     RETENTION_PURGE_BATCH: int = 1000
+    # Days the security log (audit_events: sign-ins, key and webhook changes, ops alerts) is
+    # kept; the daily purge_security_log deletes what is older, for good. 0 = off, nothing is
+    # ever deleted: the period is the owner's to choose. At least 90, here and in the database (209).
+    SECURITY_LOG_RETENTION_DAYS: int = 0
+
+    @field_validator("SECURITY_LOG_RETENTION_DAYS")
+    @classmethod
+    def security_log_retention_is_off_or_long(cls, v: int) -> int:
+        """A typo must not wipe the evidence of last week's break-in."""
+        if v != 0 and not 90 <= v <= 3650:
+            raise ValueError("SECURITY_LOG_RETENTION_DAYS must be 0 (off) or 90 to 3650.")
+        return v
 
     # ─── Logging ──────────────────────────────────────────────────────────────
     LOG_LEVEL: str = "INFO"
@@ -665,6 +867,15 @@ class Settings(BaseSettings):
                 if ca:
                     kwargs["ssl_ca_certs"] = ca
         return kwargs
+
+    def redis_request_kwargs(self) -> dict:
+        """redis_kwargs() plus the request-path socket timeouts. Only for clients that
+        run short commands: a blocking read or a long pubsub wait would time out."""
+        return {
+            **self.redis_kwargs(),
+            "socket_timeout": self.REDIS_REQUEST_TIMEOUT_S,
+            "socket_connect_timeout": self.REDIS_REQUEST_TIMEOUT_S,
+        }
 
     def ensure_dirs(self) -> None:
         self.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)

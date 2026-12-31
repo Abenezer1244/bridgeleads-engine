@@ -43,8 +43,12 @@ REQUIRED_DELETE_TABLES = (
     "mfa_backup_codes",
     "mfa_break_glass_codes",
     "pending_registrations",
+    "mfa_challenge_claims",  # 184: hourly expired-claim purge
     "skip_trace_cache",
     "pending_skip_trace_rows",  # O-D: the claim's lost-race withdrawal
+    "webhook_events",  # 196: 30-day webhook history purge
+    "webhook_requests",  # 200: the same purge
+    "shared_scrapes",  # 186: expired county scrapes
 )
 ROLE = "bridgeleads_system"
 

@@ -55,6 +55,16 @@ _CANCELLATION_ADMIN: tuple[str, ...] = (
 )
 
 
+# Abbreviated spellings of the same releases, each seen live on a recorder's own type list
+# (2026-12-29): "Rel/lis Pendens" and "Part Rel/lis Pe" (Grant), "Rel Lis Pendens"
+# (Whitman), "Release Of Lis-pend" (Skagit), "Disc Tstee Sale" (Grant), "Notice Of
+# Discon. Of Trustees Sale" (Island). Whole words only, so "LAUREL LIS PENDENS" is kept.
+_ABBREVIATED_RELEASE = re.compile(
+    r"\bREL(?:EASE)?\b[\s./]*(?:OF\s+)?LIS[\s-]+PE"
+    r"|\bDISC(?:ON)?\b[\s.]*(?:OF\s+)?(?:TRU|T)STEE"
+)
+
+
 def is_cancellation_or_admin(doc_type: str | None) -> bool:
     """True if ``doc_type`` is a cancelled/cured foreclosure or pure trustee admin.
 
@@ -64,7 +74,7 @@ def is_cancellation_or_admin(doc_type: str | None) -> bool:
     if not doc_type:
         return False
     up = doc_type.upper()
-    return any(tok in up for tok in _CANCELLATION_ADMIN)
+    return any(tok in up for tok in _CANCELLATION_ADMIN) or bool(_ABBREVIATED_RELEASE.search(up))
 
 
 # Organization-name tokens for the person-vs-company heuristic. Superset of the

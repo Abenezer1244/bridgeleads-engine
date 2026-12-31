@@ -164,8 +164,13 @@ async def _run_scraper(
     record_type: str | None = None,
     doc_types: list | None = None,
     on_stage: "Callable[[str], None] | None" = None,
+    outcome: dict | None = None,
 ):
-    """Run the async scraper and stream progress logs back to Redis."""
+    """Run the async scraper and stream progress logs back to Redis.
+
+    ``outcome`` (optional out-param): ``complete`` is True only when the scraper proved its
+    result whole and gave no warning.
+    """
     # Pass record_type / doc_types ONLY to scrapers whose constructor accepts
     # them (template/partial scrapers may not). doc_types=None means legacy
     # behavior. An EXPLICIT selection (including the degenerate [] of a stale
@@ -197,8 +202,14 @@ async def _run_scraper(
 
         # A connector that merges several sources ships what succeeded when one source
         # fails, and says so here (e.g. King code violations). Customer-facing copy.
-        for warning in getattr(scraper, "scrape_warnings", None) or ():
+        warnings = getattr(scraper, "scrape_warnings", None) or ()
+        for warning in warnings:
             _publish_log(r, job_id, "warning", warning)
+        if outcome is not None:
+            if missing := getattr(scraper, "missing_sources", None):
+                outcome["missing_sources"] = list(missing)
+            outcome["complete"] = scraper.scrape_complete is True and not warnings
+            outcome["covered_to"] = getattr(scraper, "covered_to", None)
 
     return records
 
@@ -274,6 +285,37 @@ def _hidden_duplicate_ids(db, rows, user_id, job_id: str) -> set:
     return {res.id for res in prior if res.dedup_hash in settled}
 
 
+def _mark_unlooked_duplicates(db, rows, job_id: str, user_id) -> set:
+    """Mark the rows whose address this run will not look up because an earlier run
+    delivered them, so no count calls them "no address". Returns their ids; commits.
+
+    One statement (a King re-run has ~12,000 of them). The loaded objects are given the
+    stored value too, or a later pass writing enrichment_data would drop the mark."""
+    import json
+
+    from sqlalchemy import text as sa_text
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    from src.api.lead_actionability import ADDRESS_LOOKUP_KEY, LOOKUP_SKIPPED_DELIVERED, has_address
+
+    bare = [res for res in rows if not has_address(res)]
+    if not bare:
+        return set()
+    mark = {ADDRESS_LOOKUP_KEY: LOOKUP_SKIPPED_DELIVERED}
+    db.execute(
+        sa_text("UPDATE results SET enrichment_data = ((CASE WHEN jsonb_typeof(enrichment_data::jsonb) = 'object' "
+                "THEN enrichment_data::jsonb ELSE '{}'::jsonb END) || CAST(:mark AS jsonb))::json "
+                "WHERE job_id = CAST(:jid AS uuid) AND user_id = CAST(:uid AS uuid) "
+                "AND id = ANY(CAST(:ids AS uuid[]))"),
+        {"mark": json.dumps(mark), "jid": job_id, "uid": str(user_id), "ids": [str(res.id) for res in bare]},
+    )
+    db.commit()
+    for res in bare:
+        ed = res.enrichment_data
+        set_committed_value(res, "enrichment_data", {**(ed if isinstance(ed, dict) else {}), **mark})
+    return {res.id for res in bare}
+
+
 def _reuse_enrichment_for_duplicates(db, job, job_id: str) -> int:
     """Copy enrichment + settled skip-trace from the originally-delivered Result
     onto THIS job's is_duplicate rows, so a re-scrape of already-seen leads does
@@ -308,6 +350,7 @@ def _reuse_enrichment_for_duplicates(db, job, job_id: str) -> int:
 
     from src.db.models import Result
     from src.workers.property_identity import normalize_address, normalize_parcel
+    from src.workers.tasks_helpers import claim_scope
 
     uid = str(job.user_id)
 
@@ -470,6 +513,9 @@ def _reuse_enrichment_for_duplicates(db, job, job_id: str) -> int:
           AND rn.user_id = CAST(:uid AS uuid)
           AND dr.user_id = CAST(:uid AS uuid)
           AND dr.dedup_hash = rn.dedup_hash
+          -- Scoped by record type, only the claim of exactly this run's type donates
+          -- (claim_scope): one donor, and no amount or address crosses types.
+          AND {claim_scope.same_type_sql('dr', claim_scope.run_type_sql('CAST(:jid AS uuid)'))}
           AND rn.id <> dr.first_result_id
           AND s.id = rn.id
         RETURNING rn.id
@@ -482,7 +528,7 @@ def _reuse_enrichment_for_duplicates(db, job, job_id: str) -> int:
     from src.scrapers.enrichment.pierce_atip_owner import OWNER_SOURCE as _PIERCE_OWNER_SOURCE
 
     params = {
-        "ids": strong_ids, "uid": uid, "ttl": ttl,
+        "ids": strong_ids, "uid": uid, "ttl": ttl, "jid": job_id,
         "subj_ids": subj_ids, "subj_hashes": subj_hashes,
         "atip_blocked": not settings.PIERCE_CV_OWNER_SKIP_TRACE_ENABLED,
         "atip_source": _PIERCE_OWNER_SOURCE,
@@ -1257,9 +1303,12 @@ def _run_inline_enrichment(
     # this once up front cannot hide a row this run later delivers. On failure: the
     # empty set, i.e. every row is looked up as before.
     hidden_ids: set = set()
+    unlooked_ids: set = set()   # the hidden rows left without an address, marked as such
     if is_king and config.record_type == "tax_delinquent":
         try:
             hidden_ids = _hidden_duplicate_ids(db, all_results, job.user_id, job_id)
+            unlooked_ids = _mark_unlooked_duplicates(
+                db, [res for res in all_results if res.id in hidden_ids], job_id, job.user_id)
         except Exception as exc:  # noqa: BLE001 -- fall back to looking up every row
             if type(exc).__name__ in ("SoftTimeLimitExceeded", "TimeLimitExceeded"):
                 raise
@@ -2632,6 +2681,7 @@ def _run_inline_enrichment(
         res for res in fresh
         if not (res.property_address and res.property_address != "(enrichment unavailable)")
         and not res.mailing_address
+        and res.id not in unlooked_ids  # already delivered: not looked up, not a gap
         # The job log is customer-visible: a privacy-withheld row is not described there.
         and res.privacy_suppressed_at is None
     ]
@@ -2693,7 +2743,8 @@ def _run_inline_enrichment(
         # earlier attempt's over-quota marker, which is not a missing address (Codex).
         try:
             from src.api.lead_actionability import has_address
-            summary["no_address"] = sum(1 for res in all_results if not has_address(res))
+            summary["no_address"] = sum(
+                1 for res in all_results if res.id not in unlooked_ids and not has_address(res))
         except Exception as exc:  # noqa: BLE001 -- a report must never fail the job
             _logger.warning("no_address count skipped: %s", type(exc).__name__)
 
@@ -2902,7 +2953,31 @@ def settle_charged_unanswered(db, user_id, rows: list) -> tuple[list, int]:
     """
     from sqlalchemy import text as _sa_text
 
+    from src.workers.tasks_helpers import claim_scope
+    from src.workers.tasks_helpers.king_filings import NEW_FILING, RULE_KEY
+
     delivered_before = [rec for rec in rows if rec.is_duplicate and rec.dedup_hash]
+    fresh = [rec for rec in rows if not rec.is_duplicate and rec.dedup_hash]
+    if fresh:
+        # Scoped by record type, a lead whose property this account holds under ANOTHER
+        # concrete type arrives NEW, where it used to be a duplicate: it keeps that
+        # protection, so the unanswered lookup is not bought again. Only that case
+        # (Codex): a same-type lead whose earlier claim was released stays eligible, as
+        # it always was. Decided per result id.
+        crossed = {str(i) for i in db.execute(
+            _sa_text(
+                "SELECT r.id FROM results r "
+                "WHERE r.user_id = CAST(:uid AS uuid) AND r.id = ANY(CAST(:ids AS uuid[])) "
+                "  AND EXISTS (SELECT 1 FROM delivered_records d "
+                "              WHERE d.user_id = r.user_id AND d.dedup_hash = r.dedup_hash "
+                f"               AND d.record_type <> '{claim_scope.LEGACY_SCOPE}' "
+                f"               AND d.record_type <> {claim_scope.run_type_sql('r.job_id')})"
+            ),
+            {"uid": str(user_id), "ids": [str(rec.id) for rec in fresh]},
+        ).scalars()}
+        # A later King filing on a delivered property (king_filings) is the same case.
+        delivered_before += [rec for rec in fresh if str(rec.id) in crossed
+                             or (rec.enrichment_data or {}).get(RULE_KEY) == NEW_FILING]
     if not delivered_before:
         return rows, 0
     charged_unanswered = set(db.execute(
@@ -3077,6 +3152,7 @@ def _enqueue_skip_trace_rows(
     from sqlalchemy import select as sa_select
     from sqlalchemy import text as sa_text
 
+    from src.config.constants import API_TRIGGER
     from src.db.models import Result
     from src.scrapers.enrichment.skip_trace import (
         build_pending_row_payload,
@@ -3084,6 +3160,10 @@ def _enqueue_skip_trace_rows(
     )
     from src.utils.address_intel import street_is_placeholder
 
+    if getattr(job, "trigger", None) == API_TRIGGER:
+        # An API run never buys lookups automatically, whatever its scraper says
+        # (run completion, late delivery, degradation repair all come through here).
+        return "config_off"
     if not settings.SKIP_TRACE_ENABLED:
         return "disabled"
     if not settings.TRACERFY_API_TOKEN:

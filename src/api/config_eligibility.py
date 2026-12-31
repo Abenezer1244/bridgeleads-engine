@@ -38,8 +38,10 @@ from src.api.entitlements import (
     plan_limit_http,
 )
 from src.api.quota import run_eligibility
+from src.api.quota_window import effective_plan
 from src.config import settings
-from src.db.models import Job, ScraperConfig
+from src.db.models import CountyConnector, Job, ScraperConfig
+from src.scrapers.registry import unavailable_record_type
 
 RUN_IN_FLIGHT_MESSAGE = "This scraper is already running."
 RUN_STOPPING_MESSAGE = "This scraper is still stopping. Try again in a few minutes."
@@ -118,6 +120,11 @@ async def config_run_eligibility(
 
     # 3. The account rule, once.
     account = run_eligibility(user, now)
+    plan = effective_plan(user, now)  # a downgrade whose window has ended counts already
+    # county_connectors has no RLS and is small: one read covers every config.
+    connectors = (await db.execute(
+        select(CountyConnector).where(CountyConnector.active)
+    )).scalars().all()
 
     result: dict[str, ConfigRunEligibility] = {}
     for config in configs:
@@ -135,15 +142,22 @@ async def config_run_eligibility(
             config.created_at or now, True, None,
         )]
         violation = config_run_violation(
-            user.plan, config.state, config.county, config.record_type, rows
+            plan, config.state, config.county, config.record_type, rows
         )
 
+        # A record type no active connector serves can never run (D1). Reported as
+        # config_inactive ("this scraper cannot run as configured") so the API
+        # contract is unchanged; a run already holding the slot is still named first.
+        unavailable = unavailable_record_type(
+            connectors, config.county, config.state, config.record_type)
         if config.id in in_flight:
             job_id, stopping = in_flight[config.id]
             result[config.id] = ConfigRunEligibility(
                 False, "run_in_flight", run_in_flight_message(stopping),
                 job_id=job_id, violation=violation,
             )
+        elif unavailable:
+            result[config.id] = ConfigRunEligibility(False, "config_inactive", unavailable)
         elif violation is not None and settings.ENTITLEMENT_ENFORCEMENT:
             result[config.id] = ConfigRunEligibility(
                 False, "not_entitled", plan_limit_http(violation).detail["message"],

@@ -21,14 +21,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-import redis.exceptions as _redis_exceptions
 from fastapi import HTTPException, Request, status
 from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.middleware import MfaFailureGuard, audit_log
-from src.api.middleware.auth_hardening import TokenBlacklist, revocation_unavailable_503
+from src.api.middleware.auth_hardening import revoke_in_transaction, under_user_lock
 from src.db.models import ScraperConfig, User, UserSession
 from src.utils.crypto import blind_index
 
@@ -44,17 +43,26 @@ def _sqlstate(exc: DBAPIError) -> str | None:
     return getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
 
 
-async def lock_user(db: AsyncSession, user_id: str) -> User:
-    """The users row, locked for the rest of the transaction BEFORE the password and
-    second factor are checked, so neither can change between the check and the
-    lifecycle transition. FOR NO KEY UPDATE: the same lock the migration-112 functions
-    take (users row first, everywhere), and it does not wait on child-table inserts."""
-    return (
+async def lock_user(db: AsyncSession, user_id: str, authed: int) -> User:
+    """The users row, locked for the rest of the transaction before the second factor
+    is checked and the lifecycle transition made. The password is checked by the
+    caller just before, against the session's user: any change since (a password
+    change bumps the generation) is refused here. FOR NO KEY UPDATE: the same lock the migration-112 functions
+    take (users row first, everywhere), and it does not wait on child-table inserts.
+
+    `authed` is the generation the session was authenticated at (taken before any
+    await): a sign-out-everywhere, or the purge claim, that committed while this
+    request waited ends it here, before any factor is checked or spent (Codex)."""
+    user = (
         await db.execute(
             select(User).where(User.id == str(user_id)).with_for_update(key_share=True)
             .execution_options(populate_existing=True)
         )
-    ).scalar_one()
+    ).scalar_one_or_none()
+    if user is None or not user.is_active or user.credential_generation != authed:
+        await db.rollback()
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session revoked. Please sign in again.")
+    return user
 
 
 async def _second_factor(db: AsyncSession, user: User, mfa_code: str | None) -> None:
@@ -63,12 +71,12 @@ async def _second_factor(db: AsyncSession, user: User, mfa_code: str | None) -> 
     if not user.mfa_enabled:
         return
     user_id = str(user.id)
-    await MfaFailureGuard.ensure_not_locked(user_id)
+    await under_user_lock(MfaFailureGuard.ensure_not_locked(user_id))
     if not mfa_code or not await _consume_second_factor(db, user, mfa_code):
         await db.rollback()
-        await MfaFailureGuard.record_failure(user_id)
+        await under_user_lock(MfaFailureGuard.record_failure(user_id))
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid two-factor code.")
-    await MfaFailureGuard.clear(user_id)
+    await under_user_lock(MfaFailureGuard.clear(user_id))
 
 
 async def request_deletion(
@@ -114,23 +122,16 @@ async def request_deletion(
         )
         .values(active=False, paused_reason=PAUSED_REASON_ACCOUNT_DELETION)
     )
-    # Sign out everywhere, in THIS transaction (the users row is locked by it; a
-    # separate revoke_all_for_user connection would wait on it). The cutoff ends every
-    # access and download token, the session rows end every refresh, and the API key
-    # is cleared because its auth path never consults revoked_at.
-    await db.execute(
-        update(User).where(User.id == user_id).values(revoked_at=now, api_key_hash=None)
-    )
+    # Sign out everywhere, in THIS transaction (the users row is locked by it): the
+    # shared revoke moves the cutoff forward (never back), bumps the generation and
+    # clears the API key, whose auth path never consults revoked_at. The session rows
+    # end every refresh.
+    await revoke_in_transaction(db, user_id)
     await db.execute(
         update(UserSession)
         .where(UserSession.user_id == user_id, UserSession.revoked_at.is_(None))
         .values(revoked_at=now)
     )
-    try:
-        await TokenBlacklist.update_revoke_cache(user_id, now)
-    except _redis_exceptions.RedisError:
-        await db.rollback()
-        raise revocation_unavailable_503() from None
     await db.commit()
     audit_log(request, "account_deletion_requested", user_id)
     return row.purge_after

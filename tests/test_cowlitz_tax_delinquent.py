@@ -193,7 +193,7 @@ def test_the_export_puts_the_bid_in_its_own_column_never_under_balance_owed():
     assert "foreclosure_minimum_bid" in resolve_lead_export_columns("tax_delinquent")
     assert "foreclosure_minimum_bid" not in resolve_lead_export_columns("probate")
     crm = resolve_crm_export_columns("tax_delinquent")
-    assert crm[-1] == "foreclosure_minimum_bid" and CRM_V1_LABELS[crm[-1]] == "Foreclosure Minimum Bid"
+    assert crm[-7] == "foreclosure_minimum_bid" and CRM_V1_LABELS[crm[-7]] == "Foreclosure Minimum Bid"
     # Another record type never shows a bid, even if its enrichment happens to carry one.
     probate = build_lead_export_row({"record_type": "probate", "enrichment_data": {"foreclosure_minimum_bid": "1"}})
     assert probate["foreclosure_minimum_bid"] == ""

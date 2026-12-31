@@ -69,6 +69,10 @@ async def collect(date_from: str, date_to: str) -> Collected:
                 await scraper.page.wait_for_selector("#RecDateIDStart", timeout=15_000)
             await scraper._configure_search("pre_foreclosure", cf, ct)
             await scraper._submit_search()
+            if scraper.covered_to:
+                # Reconciling needs the whole window: a missing discontinuance would leave a
+                # cancelled sale active.
+                raise RuntimeError(f"benton NTS crawl: recordings published only through {scraper.covered_to}")
             await scraper._use_largest_page_size()
             rows: list[dict] = []
             body = await scraper.page.inner_text("body")

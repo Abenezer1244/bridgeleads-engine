@@ -1,3 +1,4 @@
+# DORMANT: not deployed; see the header of docker-compose.prod.yml.
 global:
   scrape_interval: 15s
   evaluation_interval: 15s

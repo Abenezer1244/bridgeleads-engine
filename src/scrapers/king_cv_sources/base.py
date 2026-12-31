@@ -183,8 +183,9 @@ def get_json_with_retries(url: str, params: dict, *, what: str, require_features
 
 
 def arcgis_query_all(url: str, params: dict, *, page_size: int, what: str,
-                     on_page=None) -> list[dict]:
-    """Every feature's attributes for one ArcGIS query, paged with resultOffset.
+                     on_page=None, geometry: bool = False) -> list[dict]:
+    """Every feature's attributes for one ArcGIS query, paged with resultOffset
+    (``geometry``: and its outline, under "geometry").
 
     ``params`` must carry an ``orderByFields`` that makes the order total, or offset
     paging can skip or repeat rows at page boundaries. Paging continues while the server
@@ -197,7 +198,8 @@ def arcgis_query_all(url: str, params: dict, *, page_size: int, what: str,
             url, {**params, "resultRecordCount": page_size, "resultOffset": offset, "f": "json"},
             what=f"{what} page {page_num + 1} (offset {offset})", require_features=True)
         features = data["features"]
-        rows.extend(f["attributes"] for f in features)
+        rows.extend({**f["attributes"], "geometry": f.get("geometry")} if geometry else f["attributes"]
+                    for f in features)
         if on_page is not None:
             on_page(page_num + 1, len(rows))
         if not features and data.get("exceededTransferLimit"):

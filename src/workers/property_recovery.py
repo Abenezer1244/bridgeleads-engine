@@ -93,7 +93,10 @@ _ELIGIBLE_ROW = f"""
   AND r.privacy_suppressed_at IS NULL
   -- held only for having had no address when its run delivered (lead_actionability
   -- NO_ADDRESS): still enriched, as before that hold existed; never delivered by this
-  AND coalesce(r.enrichment_data->>'delivery_excluded_reason', '') IN ('', 'no_address')
+  AND (coalesce(r.enrichment_data->>'delivery_excluded_reason', '') IN ('', 'no_address')
+  -- or held under king_strict_v1, which needs this address before it can be delivered
+       OR (r.enrichment_data->>'delivery_excluded_reason' = 'not_qualified'
+           AND r.enrichment_data->>'qualification_policy' = 'king_strict_v1'))
   AND coalesce(r.enrichment_data->>'{PROPERTY_DEFERRED_KEY}', '') = 'true'
   AND coalesce(btrim(r.property_address), '') IN ('', '(enrichment unavailable)')
   AND {_LOOKUP_PIN} ~ '^[0-9]{{10}}$'

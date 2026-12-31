@@ -33,7 +33,7 @@ import random
 import re
 import time
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import requests
@@ -41,15 +41,19 @@ import requests
 from src.api.middleware.security import add_scrape_domain
 from src.api.tax_filters import TAX_CAP_EXEMPT_SOURCES, tax_cap_min_year
 from src.config import settings
+from src.scrapers import king_tax_state as tax
 from src.scrapers.base_scraper import BridgeScraper, ScrapedRecord
+from src.scrapers.reliability import TransientScrapeError
 from src.utils.logger import setup_logger
 from src.utils.safe_http import safe_get
 
 _logger = setup_logger("scraper.king_wa_tax_delinquent")
 
 _API_URL = "https://data.kingcounty.gov/resource/dsv3-ct3e.json"
+# When the county last republished the rows: the only date the balances can carry.
+_META_URL = "https://data.kingcounty.gov/api/views/dsv3-ct3e.json"
 _HEADERS = {"User-Agent": "Mozilla/5.0 BridgeLeads/1.0"}
-_SOURCE = "king_county_delinquent_taxes"
+_SOURCE = tax.SOURCE
 
 add_scrape_domain("data.kingcounty.gov")
 
@@ -134,6 +138,9 @@ _CANARY_MIN_ROWS = 100
 # Per-page fetch retries for transient Socrata failures (read timeout / 429 /
 # 5xx). Backoff seconds, indexed by attempt; jittered to desync shared-IP retries.
 _RETRY_BACKOFF = (1, 3, 7)
+# Whole-scan budget, under the worker's 30-minute scrape timeout (tasks.py), which
+# cannot fire while a synchronous fetch blocks the event loop.
+_SCAN_BUDGET_S = 25 * 60
 _RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
@@ -156,7 +163,12 @@ def is_parse_break(stats: dict, n_emitted: int) -> bool:
         return False
     aggregated = stats.get("aggregated_parcels", 0)
     all_overflowed = aggregated > 0 and stats.get("overflow", 0) == aggregated
-    return aggregated == 0 or all_overflowed
+    # Nothing emitted while amounts were unreadable: a decode/format break that a
+    # business filter does not explain (X1).
+    unreadable = stats.get("quarantined_amount_parcels", 0) > 0
+    # Every charge in the window was read and is simply not due yet (a January run).
+    nothing_parsed = aggregated == 0 and not stats.get("not_yet_due_in_window", 0)
+    return nothing_parsed or all_overflowed or unreadable
 
 
 def _page_params(where: str, offset: int) -> dict:
@@ -211,7 +223,8 @@ def _parse_cents(raw) -> int | None:
 
 
 def aggregate_delinquent_rows(
-    rows, *, start_year: int, effective_end_year: int, cap_min_year: int | None = None
+    rows, *, start_year: int, effective_end_year: int, cap_min_year: int | None = None,
+    as_of: date | None = None, foreclosure=None,
 ) -> tuple[list[ScrapedRecord], dict]:
     """Aggregate raw Socrata rows into one ScrapedRecord per delinquent parcel.
 
@@ -239,8 +252,14 @@ def aggregate_delinquent_rows(
 
     Returns ``(records, stats)``. ``delinquent_amount`` for a parcel =
     SUM(billed - paid) over included charge types and ALL delinquent years,
-    floored at 0 at the PARCEL total (not per line). ``bill_year`` = true oldest
-    delinquent year (matches Snohomish).
+    floored at 0 at the PARCEL total (not per line). ``bill_year`` = the oldest year that
+    still owes money; a paid year never counts, however old its lines.
+
+    ``as_of``: the day the county published these rows. A charge not past its due date then
+    is not delinquent and stays out of the balance (king_tax_state.line_is_due). None (the
+    date could not be read) judges due dates by today and stores no date.
+    ``foreclosure``: the county's current action (ForeclosureAction), or None when it was
+    not read; only it can put a parcel in foreclosure.
     """
     agg: dict[str, dict] = {}
     stats = {
@@ -262,7 +281,16 @@ def aggregate_delinquent_rows(
         # window. Its rows were still read (they are what makes the totals of an
         # in-window parcel correct), it simply is not a lead for this job.
         "out_of_window": 0,
+        # Parcels with an included charge line whose amount could not be read: never
+        # emitted, since its balance would be short by that line (X1).
+        "quarantined_amount_parcels": 0,
+        "not_yet_due_rows": 0,
+        "not_yet_due_in_window": 0,
     }
+    due_on = as_of or datetime.now(tax.COUNTY_TZ).date()
+    not_due_cents: dict[str, int] = defaultdict(int)
+    bad_amount_parcels: set[str] = set()
+    bad_in_window: set[str] = set()  # ...with an unreadable line inside the window
 
     for item in rows:
         stats["total_rows"] += 1
@@ -293,6 +321,10 @@ def aggregate_delinquent_rows(
         paid = _parse_cents(item.get("paid_amount"))
         if billed is None or paid is None:
             stats["skipped_malformed_acct"] += 1
+            if rtype in _CHARGE_TYPES_INCLUDED:
+                bad_amount_parcels.add(acct[:_PARCEL_LEN])
+                if year >= start_year:
+                    bad_in_window.add(acct[:_PARCEL_LEN])
             continue
         owed_cents = billed - paid
 
@@ -307,11 +339,15 @@ def aggregate_delinquent_rows(
             continue  # fail-closed: unknown code never enters the sum
 
         parcel = acct[:_PARCEL_LEN]
+        if owed_cents > 0 and not tax.line_is_due(year, billed, paid, due_on):
+            stats["not_yet_due_rows"] += 1
+            stats["not_yet_due_in_window"] += year >= start_year
+            not_due_cents[parcel] += owed_cents
+            continue
         entry = agg.get(parcel)
         if entry is None:
             entry = {
                 "owed_cents": 0,
-                "years": set(),
                 "by_type_cents": defaultdict(int),
                 "by_year_cents": defaultdict(int),
                 "accounts": set(),
@@ -334,7 +370,6 @@ def aggregate_delinquent_rows(
             }
             agg[parcel] = entry
         entry["owed_cents"] += owed_cents
-        entry["years"].add(year)
         if year >= start_year:
             entry["in_window_cents"] += owed_cents
             entry["in_window_lines"] = True
@@ -354,11 +389,20 @@ def aggregate_delinquent_rows(
     )
 
     records: list[ScrapedRecord] = []
+    # Parcels whose ONLY included lines were unreadable never reached `agg`. One
+    # with an unreadable line inside the window may be a lead we cannot price, so it
+    # is quarantined; one whose unreadable lines all predate the window could never
+    # qualify and is ignored, so it cannot fail a legitimate empty scan.
+    stats["quarantined_amount_parcels"] = len(bad_in_window - agg.keys())
     for parcel, entry in agg.items():
         # SELECTION, in two steps, so the lead set is EXACTLY what it was before
         # the full-history change — only the reported balance and oldest year move.
         # 1. No in-window charge line at all: the parcel was read only so that an
         #    in-window parcel's total could be correct. Never a lead here.
+        # An unreadable IN-window line may be the very charge that selects it.
+        if parcel in bad_in_window:
+            stats["quarantined_amount_parcels"] += 1
+            continue
         if not entry["in_window_lines"]:
             stats["out_of_window"] += 1
             continue
@@ -368,6 +412,12 @@ def aggregate_delinquent_rows(
         #    window the user asked about.
         if entry["in_window_cents"] <= 0:
             stats["net_zero_parcels"] += 1
+            continue
+        # Selected by readable in-window charges, but an older line is unreadable:
+        # its balance would be short, so it is held back (after selection, so a
+        # parcel that is square for the window stays a legitimate empty).
+        if parcel in bad_amount_parcels:
+            stats["quarantined_amount_parcels"] += 1
             continue
         # Floor at the PARCEL total (not per line) — preserves partial-payment /
         # credit math within the parcel before clamping. Pre-window credits can
@@ -381,8 +431,9 @@ def aggregate_delinquent_rows(
             stats["overflow"] += 1
             continue  # quarantine absurd values rather than truncate
 
-        years_sorted = sorted(entry["years"])
-        bill_year = years_sorted[0]  # oldest delinquent year (matches Snoho)
+        # Never empty: the parcel's net is positive, so some year's is.
+        years_sorted = tax.unpaid_years(entry["by_year_cents"])
+        bill_year = years_sorted[0]
         # 18-month product cap: drop the whole parcel if its OLDEST unpaid year is
         # further back than the cap allows (opt-in via cap_min_year; None = no cap).
         if cap_min_year is not None and bill_year < cap_min_year:
@@ -427,12 +478,46 @@ def aggregate_delinquent_rows(
                 for y, c in sorted(entry["by_year_cents"].items())
             },
             "account_numbers": sorted(entry["accounts"]),
+            **tax.stored_fields(parcel, years_sorted, as_of=as_of, on=due_on, action=foreclosure),
+            **({"not_yet_due_amount": str((Decimal(not_due_cents[parcel]) / 100).quantize(Decimal("0.01")))}
+               if not_due_cents.get(parcel) else {}),
             "county": "king",
             "state": "WA",
         }
         records.append(rec)
 
     return records, stats
+
+
+def recheck_balances(accounts: dict[str, list[str]]) -> dict[str, dict | None]:
+    """What each parcel owes now, for a lead about to be delivered late: its fresh
+    enrichment fields, or None when the county no longer lists anything past due.
+
+    ``accounts``: parcel -> the tax accounts its balance was summed from. Raises when the
+    county cannot be read whole; a lead is then not delivered, never delivered unchecked."""
+    wanted = sorted({a for listed in accounts.values() for a in listed
+                     if len(a) == _ACCOUNT_LEN and a.isdigit()})
+    scraper = KingWATaxDelinquentScraper()
+    scraper.scrape_warnings = []
+    scraper._deadline = time.monotonic() + settings.DEFAULT_TIMEOUT * settings.MAX_RETRIES
+    as_of = scraper._balance_date()
+    if tax.balance_status(as_of, datetime.now(tax.COUNTY_TZ).date()) != tax.CURRENT:
+        raise RuntimeError("King tax: no current balance date, so nothing can be confirmed as owed now")
+    year = datetime.now(tax.COUNTY_TZ).year
+    action = scraper._foreclosure_action()
+    out: dict[str, dict | None] = dict.fromkeys(accounts)
+    rows: list[dict] = []                        # summed together: one parcel's accounts may span two pages
+    for i in range(0, len(wanted), 100):
+        listed = ",".join(f"'{a}'" for a in wanted[i:i + 100])  # digits only, checked above
+        rows.extend(scraper._iter_api_rows(f"account_number in ({listed}) AND bill_year<='{year}'"))
+    records, stats = aggregate_delinquent_rows(
+        rows, start_year=0, effective_end_year=year, as_of=as_of, foreclosure=action)
+    if stats["quarantined_amount_parcels"] or stats["overflow"] or stats["unknown_type_rows"]:
+        raise RuntimeError("King tax: a rechecked balance could not be read whole")
+    out.update({r.parcel_id: r.enrichment_data for r in records if r.parcel_id in out})
+    if wanted and not any(out.values()) and not scraper._fetch_page({"$limit": 1}, 0, 0):
+        raise RuntimeError("King tax: the dataset is empty, so nothing is known to be paid")
+    return out
 
 
 class KingWATaxDelinquentScraper(BridgeScraper):
@@ -457,6 +542,44 @@ class KingWATaxDelinquentScraper(BridgeScraper):
 
     def __init__(self, record_type: str = "tax_delinquent"):
         super().__init__()
+        # Monotonic deadline for the whole scan, set by scrape(). The fetches are
+        # synchronous, so the worker's asyncio.wait_for cannot interrupt them (X2).
+        self._deadline: float | None = None
+
+    def _balance_date(self) -> date | None:
+        """The county-local day the dataset was last republished, or None (warned)."""
+        try:
+            resp = safe_get(_META_URL, headers=_HEADERS, timeout=settings.DEFAULT_TIMEOUT,
+                            deadline=self._deadline)
+            resp.raise_for_status()
+            as_of = datetime.fromtimestamp(int(resp.json()["rowsUpdatedAt"]), tax.COUNTY_TZ).date()
+        except (requests.exceptions.RequestException, ValueError, KeyError, TypeError, OSError) as exc:
+            _logger.warning("King tax: balance date unreadable: %s", str(exc)[:120])
+            self.scrape_warnings.append(
+                "The county did not say when these tax balances were last updated, so they "
+                "carry no balance date.")
+            return None
+        today = datetime.now(tax.COUNTY_TZ).date()
+        if tax.balance_status(as_of, today) != tax.CURRENT:
+            self.scrape_warnings.append(
+                f"The county last updated these tax balances on {as_of:%B %d, %Y}. Some may "
+                "have been paid since.")
+        return as_of
+
+    def _foreclosure_action(self):
+        """The county's current foreclosure filing, or None when it is off or unreadable."""
+        if not settings.KING_TAX_FORECLOSURE_LIST_ENABLED:
+            return None
+        from src.scrapers.sources.king_tax_foreclosure import ForeclosureListError, fetch_action
+
+        try:
+            return fetch_action(deadline=self._deadline)
+        except (requests.exceptions.RequestException, ForeclosureListError, ValueError) as exc:
+            _logger.warning("King tax: foreclosure filing unreadable: %s", str(exc)[:160])
+            self.scrape_warnings.append(
+                "The county's tax foreclosure filing could not be read, so these results do "
+                "not say which properties are in foreclosure.")
+            return None
 
     def _fetch_page(self, params: dict, offset: int, page_num: int) -> list:
         """Fetch one Socrata page with bounded retries on transient failures.
@@ -469,12 +592,14 @@ class KingWATaxDelinquentScraper(BridgeScraper):
         """
         last_exc: Exception | None = None
         for attempt in range(1, settings.MAX_RETRIES + 1):
+            remaining = self._remaining(offset, page_num, last_exc)
             try:
                 # S4: safe_http (SSRF defense-in-depth) — re-validates the fixed
                 # HTTPS Socrata endpoint each attempt, disables ambient proxy,
                 # refuses redirect-to-internal.
                 resp = safe_get(_API_URL, params=params, headers=_HEADERS,
-                                timeout=settings.DEFAULT_TIMEOUT)
+                                timeout=min(settings.DEFAULT_TIMEOUT, remaining),
+                                deadline=self._deadline)
                 resp.raise_for_status()
                 return resp.json()
             except Exception as exc:
@@ -489,12 +614,39 @@ class KingWATaxDelinquentScraper(BridgeScraper):
                     offset, page_num + 1, attempt, settings.MAX_RETRIES,
                     str(exc)[:120], wait,
                 )
-                time.sleep(wait)
-        raise RuntimeError(
+                time.sleep(min(wait, self._remaining(offset, page_num, last_exc)))
+        msg = (
             f"King tax delinquent: API page fetch failed at offset {offset} "
-            f"(page {page_num + 1}) after {settings.MAX_RETRIES} attempt(s) — "
+            f"(page {page_num + 1}) after {attempt} attempt(s) — "
             f"aborting to avoid a truncated result: {str(last_exc)[:120]}"
-        ) from last_exc
+        )
+        if _is_retryable(last_exc):
+            # A Socrata outage (timeout / 429 / 502-504) usually clears within minutes:
+            # let the worker re-run the whole job (bounded), never ship a partial set.
+            raise TransientScrapeError(
+                "king", "socrata", msg, record_type="tax_delinquent") from last_exc
+        raise RuntimeError(msg) from last_exc
+
+    def _remaining(self, offset: int, page_num: int,
+                   last_exc: Exception | None = None) -> float:
+        """Seconds left in the scan budget; raises once it is spent. No deadline
+        (a direct call outside scrape) means the request timeout alone applies.
+        Spent while retrying a Socrata outage, it stays transient like the outage's
+        own final attempt; otherwise it is terminal."""
+        if self._deadline is None:
+            return float(settings.DEFAULT_TIMEOUT)
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            msg = (
+                f"King tax delinquent: scan exceeded its {_SCAN_BUDGET_S // 60}-minute "
+                f"budget at offset {offset} (page {page_num + 1}); aborting rather than "
+                "ship a partial parcel set"
+            )
+            if last_exc is not None and _is_retryable(last_exc):
+                raise TransientScrapeError(
+                    "king", "socrata", msg, record_type="tax_delinquent") from last_exc
+            raise RuntimeError(msg)
+        return left
 
     def _iter_api_rows(self, where: str):
         """Yield rows across all Socrata pages — a parcel's lines may span pages."""
@@ -517,6 +669,9 @@ class KingWATaxDelinquentScraper(BridgeScraper):
 
     async def scrape(self, date_from: str, date_to: str) -> list[ScrapedRecord]:
         self.report_stage("searching")
+        self._deadline = time.monotonic() + _SCAN_BUDGET_S
+        # Published by the worker as job-log warnings (enrich._run_scraper).
+        self.scrape_warnings: list[str] = []
         start_year = datetime.strptime(date_from, "%m/%d/%Y").year
         end_year = datetime.strptime(date_to, "%m/%d/%Y").year
 
@@ -572,6 +727,8 @@ class KingWATaxDelinquentScraper(BridgeScraper):
             start_year=start_year,
             effective_end_year=effective_end,
             cap_min_year=cap_min_year,
+            as_of=self._balance_date(),
+            foreclosure=self._foreclosure_action(),
         )
 
         _logger.info(
@@ -584,6 +741,19 @@ class KingWATaxDelinquentScraper(BridgeScraper):
             stats["capped_out"], cap_min_year,
         )
         # Alerts (not silent): these signal a possible parse/decode/source change.
+        if stats["quarantined_amount_parcels"]:
+            n = stats["quarantined_amount_parcels"]
+            self.scrape_warnings.append(
+                f"{n:,} {'property was' if n == 1 else 'properties were'} left out of "
+                "these results: the county's tax data for "
+                f"{'it' if n == 1 else 'them'} could not be read, so the balance "
+                "would have been wrong."
+            )
+            _logger.warning(
+                "King tax delinquent: %d parcel(s) held back: a charge line's amount "
+                "could not be read, so their balance would be short",
+                stats["quarantined_amount_parcels"],
+            )
         if stats["unknown_type_rows"]:
             _logger.warning(
                 "King tax delinquent: %d rows with UNKNOWN receivable_type %s were "
@@ -613,7 +783,8 @@ class KingWATaxDelinquentScraper(BridgeScraper):
             raise RuntimeError(
                 f"King tax delinquent scanned {stats['total_rows']} rows but "
                 f"produced {stats['aggregated_parcels']} candidate parcels "
-                f"(overflow={stats['overflow']}) — likely a parse/gate bug or "
+                f"(overflow={stats['overflow']}, unreadable amounts="
+                f"{stats['quarantined_amount_parcels']}) — likely a parse/gate bug or "
                 f"source-format change"
             )
         if not records and stats["total_rows"] >= _CANARY_MIN_ROWS:

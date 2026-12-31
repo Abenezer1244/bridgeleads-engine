@@ -88,31 +88,49 @@ _RESERVATION_STILL_HELD = reservation_is_current_sql(
     rolling="false",
 )
 
-# Delivery download links: prefer a revocable app download-token URL (honors
-# logout-all + the jti blacklist, scoped to user+job) over a raw 48h R2
-# presigned bearer URL sitting in an inbox. Falls back to the presigned URL
-# only until settings.API_BASE_URL is configured, so delivery never breaks.
+# Delivery download links: always a revocable app download-token URL bound to the
+# owner's credential generation (scoped to user+job, honors the jti blacklist),
+# never a raw storage presign. Requires settings.API_BASE_URL.
 _DELIVERY_TOKEN_TTL = 172800  # 48h — matches the prior presigned URL lifetime
 
 
-def _delivery_download_url(job_id: str, user_id, object_key: str, exporter) -> str:
-    if settings.API_BASE_URL:
-        from src.api.download_tokens import mint_download_token
-        token = mint_download_token(str(user_id), job_id, ttl_seconds=_DELIVERY_TOKEN_TTL)
-        return f"{settings.API_BASE_URL.rstrip('/')}/jobs/{job_id}/download?token={token}"
-    # API_BASE_URL unset: the only remaining path is the raw R2/S3 presign, which
-    # 401s in production (the R2 S3 presign keypair is broken — see BACKLOG §4).
-    # Fail the delivery LOUDLY instead of emailing the customer a dead link they
-    # only notice days later: a failed job is visible to ops (M6 alerting) and
-    # retryable, whereas a silent 401 link looks successful internally. This
-    # guard is naturally worker-scoped (only the worker mints delivery links).
-    if settings.ENVIRONMENT.strip().lower() == "production":
+def delivery_snapshot(db, config_id, user_id) -> tuple[dict, int, str]:
+    """A config's delivery destinations, its owner's credential generation and plan,
+    read together in ONE statement right before a channel is sent, so a destination
+    the owner removed and then signed out everywhere can never get a link carrying
+    the new generation, and a plan change is seen (Codex). Nothing to deliver ({})
+    if the config is gone or not the job owner's (`user_id`), or the owner is inactive or
+    being deleted."""
+    from sqlalchemy import select
+
+    from src.db.models import ScraperConfig, User
+
+    row = db.execute(
+        select(ScraperConfig.deliver, User.credential_generation, User.plan)
+        .join(User, User.id == ScraperConfig.user_id)
+        .where(ScraperConfig.id == config_id, ScraperConfig.user_id == user_id, User.is_active, User.deletion_state.is_(None))
+    ).first()
+    if row is None:
+        return {}, 0, "starter"
+    return (row.deliver or {}), row.credential_generation, (row.plan or "starter")
+
+
+def _delivery_download_url(job_id: str, user_id, cg: int) -> str:
+    """The app download link for a delivered job, bound to the owner's generation
+    `cg` from the same delivery_snapshot read as the destination: it dies with any
+    sign-out-everywhere after it, by version. Raises when API_BASE_URL is unset, in
+    every environment: the only alternative is a raw storage presign that no
+    revocation can reach (and that 401s in production) (Codex)."""
+    if not settings.API_BASE_URL:
         raise RuntimeError(
-            "API_BASE_URL is required in production to mint delivery download "
-            "links; the R2/S3 presign fallback is broken in prod (401). Set "
-            "API_BASE_URL on the Railway worker service."
+            "API_BASE_URL is required to mint delivery download links; there is no "
+            "storage-presign fallback (it cannot be revoked). Set API_BASE_URL on the "
+            "worker service."
         )
-    return exporter.get_download_url(object_key, expires_in=_DELIVERY_TOKEN_TTL)
+    from src.api.download_tokens import mint_download_token
+
+    token = mint_download_token(str(user_id), job_id, ttl_seconds=_DELIVERY_TOKEN_TTL, cg=cg)
+    return f"{settings.API_BASE_URL.rstrip('/')}/jobs/{job_id}/download?token={token}"
 
 
 class JobUpdateFields(TypedDict, total=False):
@@ -133,6 +151,8 @@ class JobUpdateFields(TypedDict, total=False):
     page_total: int
     error_message: str
     export_key: str
+    delivery_due_at: datetime | None
+    delivery_channels: list[str] | None
     # Migration 106, written only by the done-CAS. None is a real value here: a
     # refused snapshot writes every bucket NULL.
     breakdown_dropped_before_save: int | None
@@ -280,6 +300,7 @@ class JobProgressFields(TypedDict, total=False):
     a None to any of them.
     """
 
+    date_to: str  # the end of the window the county had really published
     stage: str
     stage_started_at: datetime
     records_found: int
@@ -459,6 +480,20 @@ def release_quota_reservation(db, job_id: str) -> int:
     keep the row in the beat sweep's result set forever.
     """
     try:
+        # Jobs, then users (every quota writer's order), BEFORE the window is judged: a
+        # rollover that committed while the refund waited for the users row would otherwise
+        # be refunded out of the new window's usage (Codex). NO KEY: the strength of the
+        # refund's own UPDATE, so inserts that reference the user do not wait.
+        held = db.execute(
+            text("SELECT user_id FROM jobs WHERE id = :jid AND reserved_at IS NOT NULL "
+                 "AND billing_applied_at IS NULL AND reserved_count > 0 FOR UPDATE"),
+            {"jid": job_id},
+        ).fetchone()
+        if held is None:
+            db.commit()
+            return 0
+        db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR NO KEY UPDATE"),
+                   {"uid": held.user_id})
         # Exclusive claim. reserved_count is deliberately NOT written here, so
         # RETURNING still yields the original grant.
         row = db.execute(
@@ -774,8 +809,175 @@ def claim_job_for_attempt(db, job_id: str):
     return token.started_at if token is not None else None
 
 
-def claim_attempt(db, job_id: str) -> AttemptToken | None:
+# A retry delivered up to this early still claims (worker/DB clock skew on the ETA).
+RETRY_CLAIM_GRACE_S = 30
+
+
+def retry_not_due(db, job_id: str) -> bool:
+    """After a missed claim: is the job a pending retry whose wait is not over?
+    Read from the row now, by the database clock and the claim's own grace."""
+    return bool(db.execute(text(
+        "SELECT 1 FROM jobs WHERE id = :j AND status = 'pending' "
+        "AND next_retry_at > now() + make_interval(secs => :g)"),
+        {"j": str(job_id), "g": RETRY_CLAIM_GRACE_S}).first())
+
+
+class AtShare(NamedTuple):
+    """claim_attempt's answer when the job is due but its account already runs its
+    share: nothing changed. ``retry_count`` is the generation seen under the lock."""
+
+    retry_count: int
+
+
+def retry_due_clause():
+    """SQL: a pending job's backed-off retry may start now (the claim's own rule).
+
+    A backed-off retry may not START before its wait is over: a duplicate or early
+    Celery delivery is a no-op, the countdown delivery claims on time, and the
+    stranded-retry watchdog re-enqueues it if that message is lost. The grace
+    absorbs worker-vs-DB clock skew on the countdown's ETA."""
+    from sqlalchemy import func, or_, text
+
+    from src.db.models import Job
+
+    return or_(Job.next_retry_at.is_(None),
+               Job.next_retry_at <= func.now() + text(f"interval '{RETRY_CLAIM_GRACE_S} seconds'"))
+
+
+def account_slot_cap() -> int | None:
+    """Most scrapes one account may run at once: half the slots, at least one."""
+    total = settings.SCRAPE_SLOTS_TOTAL
+    return max(1, total // 2) if total > 0 else None
+
+
+def account_slots_busy(db, user_id) -> int:
+    """Started runs of this account that still hold a worker (Job.holds_run_slot
+    minus the jobs that are only waiting)."""
+    from sqlalchemy import func, select
+
+    from src.db.models import Job
+
+    return db.execute(
+        select(func.count()).select_from(Job).where(
+            Job.user_id == str(user_id), Job.status != "pending", Job.holds_run_slot())
+    ).scalar_one()
+
+
+class Admitted(NamedTuple):
+    """admit_next_scrape's choice: the job this worker now runs, already claimed."""
+
+    job_id: str
+    token: AttemptToken
+
+
+def admit_next_scrape(db, delivered_id: str, cap: int,
+                      generation: int | None = None) -> Admitted | AtShare | None:
+    """Fair admission: a delivered run_scrape_job message is one free slot, filled by
+    the eligible job of the account running the fewest scrapes, not by whichever
+    message the broker handed this worker.
+
+    Eligible: pending, due, of an account below ``cap``, in the delivered job's queue
+    class (priority plans keep their own queue). Order: fewest running, then the
+    account admitted longest ago (its newest started_at: a durable rotation, so equal
+    accounts take turns and none waits forever while slots keep turning over), then
+    the oldest job. Selection and claim are one transaction under one lock shared by
+    every scrape worker, so two workers never both admit by a stale count; the chosen
+    row is claimed with the same compare-and-set writes as claim_attempt.
+
+    ``generation`` (a share wake-up's) is checked under the lock: a wake-up whose job
+    has moved to a newer retry since it was minted admits nothing, and never claims
+    that newer retry.
+
+    Returns Admitted (possibly another job than the delivered one: the caller runs it
+    and offers the delivered one again), AtShare when nothing is eligible and the
+    delivered job is due (its account is at the cap: deferred, as before), or None
+    (nothing to run and nothing to defer: not pending, not yet due, or being admitted
+    by another worker). Call with no transaction open; it commits or rolls back."""
+    from sqlalchemy import func, not_, select, update
+
+    from src.config.constants import PRIORITY_QUEUE_PLANS
+    from src.db.models import Job, User
+
+    def priority(plan_col):
+        return func.lower(func.trim(func.coalesce(plan_col, "starter"))).in_(
+            sorted(PRIORITY_QUEUE_PLANS))
+
+    delivered = db.execute(
+        select(Job.status, Job.retry_count, priority(User.plan).label("prio"),
+               retry_due_clause().label("due"))
+        .join(User, User.id == Job.user_id).where(Job.id == delivered_id)
+    ).first()
+    if delivered is None:
+        db.rollback()
+        return None
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext('scrape-admission'))"))
+    if generation is not None and db.execute(
+            select(Job.retry_count).where(Job.id == delivered_id)).scalar() != generation:
+        db.rollback()
+        return None  # a stale wake-up: the job's newer retry has its own message
+    in_class = priority(User.plan) if delivered.prio else not_(priority(User.plan))
+    for _ in range(5):
+        # Statements after the lock, so each sees every admission committed before it.
+        busy = (select(Job.user_id, func.count().label("n"))
+                .where(Job.status != "pending", Job.holds_run_slot())
+                .group_by(Job.user_id).cte("busy"))
+        oldest = (select(Job.id, Job.user_id, Job.retry_count, Job.created_at)
+                  .join(User, User.id == Job.user_id)
+                  .where(Job.status == "pending", retry_due_clause(), in_class)
+                  .distinct(Job.user_id).order_by(Job.user_id, Job.created_at, Job.id)
+                  .cte("oldest"))
+        n = func.coalesce(busy.c.n, 0)
+        last_admitted = (select(func.max(Job.started_at))
+                         .where(Job.user_id == oldest.c.user_id).scalar_subquery())
+        pick = db.execute(
+            select(oldest.c.id, oldest.c.user_id, oldest.c.retry_count)
+            .outerjoin(busy, busy.c.user_id == oldest.c.user_id)
+            .where(n < cap)
+            .order_by(n, last_admitted.asc().nulls_first(), oldest.c.created_at, oldest.c.id)
+            .limit(1)
+        ).first()
+        if pick is None:
+            break
+        if generation is not None and str(pick.id) == str(delivered_id) \
+                and pick.retry_count != generation:
+            db.rollback()
+            return None
+        # The per-account lock claim_attempt takes: a worker still on the previous
+        # release (account lock only) and this one cannot both count one free slot.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                   {"k": f"scrape-share:{pick.user_id}"})
+        if account_slots_busy(db, pick.user_id) >= cap:
+            continue
+        won = db.execute(
+            update(Job)
+            .where(Job.id == pick.id, Job.status == "pending",
+                   Job.retry_count == pick.retry_count, retry_due_clause())
+            # statement_timestamp(), not now(): the stamp is not aged by the lock wait
+            # (rotation order and the first heartbeat both read it).
+            .values(status="queued", started_at=func.statement_timestamp(),
+                    last_heartbeat_at=func.statement_timestamp(), next_retry_at=None)
+            .returning(Job.started_at, Job.retry_count)
+        ).first()
+        if won is None:  # changed since the pick (cancelled, or an older worker took it)
+            continue
+        db.commit()
+        return Admitted(str(pick.id), AttemptToken(won.started_at, int(won.retry_count)))
+    db.rollback()
+    if delivered.status == "pending" and delivered.due:
+        return AtShare(int(delivered.retry_count or 0))
+    return None
+
+
+def claim_attempt(db, job_id: str, *, user_id=None, cap: int | None = None,
+                  generation: int | None = None) -> AttemptToken | AtShare | None:
     """The claim above, returning the whole attempt token (see AttemptToken).
+
+    With ``cap``, the account's share is checked in the same transaction: an
+    advisory lock per account serializes its claims, then its busy runs are
+    counted (a separate statement, so the count sees a claim committed while this
+    one waited). At the cap, a job that is otherwise claimable gets AtShare and
+    nothing changes. With ``generation`` (a share wake-up's), only that retry
+    generation of the job can be claimed.
 
     ``started_at`` and ``retry_count`` both come from the claim UPDATE's own
     RETURNING, so they are the values of the row this attempt won, never a separate
@@ -783,13 +985,26 @@ def claim_attempt(db, job_id: str) -> AttemptToken | None:
     claim_job_for_attempt for why). run_scrape_job uses this;
     ``claim_job_for_attempt`` stays for older callers.
     """
-    from sqlalchemy import func, update
+    from sqlalchemy import func, text, update
 
     from src.db.models import Job
 
+    claimable = [Job.id == job_id, Job.status == "pending", retry_due_clause()]
+    if generation is not None:
+        claimable.append(Job.retry_count == generation)
+    if cap is not None:
+        claimable.append(Job.user_id == str(user_id))
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                   {"k": f"scrape-share:{user_id}"})
+        if account_slots_busy(db, user_id) >= cap:
+            from sqlalchemy import select
+
+            due = db.execute(select(Job.retry_count).where(*claimable)).first()
+            db.rollback()
+            return AtShare(int(due.retry_count or 0)) if due is not None else None
     won = db.execute(
         update(Job)
-        .where(Job.id == job_id, Job.status == "pending")
+        .where(*claimable)
         .values(
             status="queued",
             started_at=func.now(),
@@ -1107,6 +1322,13 @@ class HeartbeatThread:
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
+
+    def arm(self, started_at) -> "HeartbeatThread":
+        """Record the claimed attempt without beating yet, so __exit__ acknowledges
+        its exit even when the task returns before start() (fair admission claims
+        the job before the task body reaches the heartbeat)."""
+        self._started_at = started_at
+        return self
 
     def __enter__(self) -> "HeartbeatThread":
         # Does NOT start the thread — the caller starts it only after claiming the

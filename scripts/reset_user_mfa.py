@@ -14,16 +14,16 @@ Run on Railway against prod:
     railway run --service worker python scripts/reset_user_mfa.py \
         --email user@example.com --reason "lost device, verified by phone"
 
-Idempotent: re-running on an already-reset user just re-applies the same NULLs
-and re-revokes (harmless).
+Safe to re-run, but every run signs the user out everywhere again (it bumps the
+credential generation), including a retry after an uncertain commit: sessions
+created since the last run end too.
 """
 import argparse
-import asyncio
 import logging
 import sys
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, func, select, text, update
 
 from src.db.models import MfaBackupCode, MfaBreakGlassCode, User
 from src.db.session import SyncSessionLocal
@@ -35,55 +35,26 @@ _log = logging.getLogger("reset_user_mfa")
 
 
 def run(email: str, reason: str) -> int:
-    now = datetime.now(UTC)
-    # Resolve the user (no lock) just to confirm existence + get the id.
+    # ONE transaction, users row first (the lock every credential change takes):
+    # sign-out-everywhere (cutoff never backwards, generation bump), API-key clear,
+    # MFA teardown and every backup / break-glass code die together or not at all,
+    # so a failure can't leave the key or MFA alive after a partial revoke (Codex).
+    # Nothing goes to Redis: the cutoff is read from the committed row.
     with SyncSessionLocal() as db:
-        # H3: email is encrypted at rest — match on the blind index, not the value.
+        # H3: email is encrypted at rest — match on the blind index, in the lock.
         user_id = db.execute(
             select(User.id).where(User.email_hmac == blind_index(email))
+            .with_for_update(key_share=True)
         ).scalar_one_or_none()
-    if user_id is None:
-        _log.error("No user with email %s — nothing reset.", email)
-        return 2
-
-    # FAIL-SAFE ORDERING (mirrors change_password): revoke ALL sessions FIRST,
-    # before clearing MFA. revoke_all_for_user writes the durable users.revoked_at
-    # and fails CLOSED on a datastore error (incl. the Redis SETEX+DEL double
-    # failure, where a stale positive cache could otherwise mask the revocation —
-    # Codex P1). We therefore treat ANY failure as fatal: nothing has been
-    # cleared yet, so we exit non-zero with MFA + sessions UNCHANGED (safe). The
-    # operator re-runs once the datastore recovers; the whole script is
-    # idempotent. Doing this before any users-row mutation also keeps the
-    # revoke_all_for_user transaction from contending with our row lock.
-    from src.api.middleware.auth_hardening import TokenBlacklist
-    try:
-        asyncio.run(TokenBlacklist.revoke_all_for_user(user_id))
-    except Exception as exc:  # noqa: BLE001 — operator must see the reason
-        _log.error(
-            "Session revocation FAILED (%s) — nothing was changed. RE-RUN this "
-            "script once the datastore recovers (it is idempotent).", exc,
-        )
-        return 3
-
-    # Sessions are now revoked. Clear MFA + destroy codes in one atomic txn.
-    with SyncSessionLocal() as db:
-        # Lock the row so a concurrent generate/redeem can't race this reset.
-        locked = db.execute(
-            select(User.id).where(User.id == user_id).with_for_update()
-        ).scalar_one_or_none()
-        if locked is None:
-            # Deleted between the revoke and now — sessions are already revoked
-            # (and the row is gone), so there is nothing left to clear.
-            _log.warning("User %s vanished after revoke; sessions already revoked.", user_id)
-            return 0
-        # Forward-safe under an RLS-enforce cutover (advisory today): bind the
-        # tenant context before touching the per-user code tables.
+        if user_id is None:
+            _log.error("No user with email %s — nothing reset.", email)
+            return 2
+        now = datetime.now(UTC)  # sampled after the lock
+        # Bind the tenant before touching the per-user code tables (RLS-enforce safe).
         db.execute(
             text("SELECT set_config('app.current_user_id', :uid, true)"),
             {"uid": str(user_id)},
         )
-        # Targeted Core UPDATE (NOT ORM writeback) so we set only these columns
-        # and never clobber the revoked_at that revoke_all_for_user just wrote.
         db.execute(
             update(User)
             .where(User.id == user_id)
@@ -93,6 +64,8 @@ def run(email: str, reason: str) -> int:
                 mfa_last_totp_counter=None,
                 mfa_enrolled_at=None,
                 api_key_hash=None,
+                revoked_at=func.greatest(func.coalesce(User.revoked_at, now), now),
+                credential_generation=User.credential_generation + 1,
             )
         )
         db.execute(delete(MfaBackupCode).where(MfaBackupCode.user_id == user_id))

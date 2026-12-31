@@ -30,6 +30,23 @@ class JobStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+# jobs.trigger of a run started through the public API (/api/v1). Such a run only
+# scrapes: no worker path may email, webhook or dialer-push its leads or buy contact
+# lookups for them automatically, whatever its scraper's settings say then or later
+# (run completion, late delivery, the dialer sweep, skip-trace enqueue and backfill).
+# The owner can still act on the leads from the dashboard.
+API_TRIGGER = "api"
+
+# What a finished run sends out on its own (jobs.delivery_channels).
+DELIVERY_CHANNELS = ("email", "webhook")
+
+# What a webhook endpoint can subscribe to. Recorded by publish_webhook_event()
+# (migration 197); migration 196's CHECKs hold the same list plus "webhook.test".
+WEBHOOK_EVENT_TYPES = (
+    "run.completed", "run.failed", "run.cancelled", "batch.completed", "batch.failed",
+)
+
+
 class NotificationType(str, Enum):
     """In-app notification kinds (Phase 2b). Mirrors the notification_prefs
     allowlist keys so one preference toggle governs both email and in-app."""
@@ -557,3 +574,8 @@ LEGAL_DOCUMENT_VERSIONS: dict[str, str] = {
 # bump, move the old current value here and set the cutoff 14 days after publish.
 PREVIOUS_PRIVACY_VERSION: str = "2026-10-30"
 PREVIOUS_PRIVACY_ACCEPTED_UNTIL: date = date(2026, 11, 22)
+
+# Auction-notice sources that never print the amount owed: Douglas's recorder shows an
+# index page and sells the notice's image. A blank amount from one of these is the
+# source's limit, not a notice we failed to read.
+NTS_SOURCES_WITHOUT_AMOUNT = frozenset({"douglas_recorder"})

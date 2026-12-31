@@ -57,7 +57,7 @@ async def test_an_unenriched_copy_is_listed_and_counted(
     assert body["already_delivered_count"] == 1
     assert body["breakdown"]["already_delivered"] == 1
     # And the already-delivered file holds the row its tab lists.
-    token = mint_download_token(str(business_user.id), job, ttl_seconds=60)
+    token = mint_download_token(str(business_user.id), job, ttl_seconds=60, cg=0)
     dl = await client.get(f"/jobs/{job}/download",
                           params={"token": token, "category": "already_delivered"})
     assert dl.status_code == 200, dl.text

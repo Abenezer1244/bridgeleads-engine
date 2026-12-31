@@ -184,6 +184,9 @@ async def test_without_redis_the_form_refuses_rather_than_running_unlimited(
         async def execute(self):
             raise redis_exceptions.ConnectionError("down")
 
+        async def eval(self, *a, **k):
+            raise redis_exceptions.ConnectionError("down")
+
     monkeypatch.setattr(rl, "_get_redis", lambda: _Down())
     email = _email()
     try:

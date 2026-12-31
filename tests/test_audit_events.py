@@ -43,3 +43,36 @@ def test_persist_swallows_db_failure():
     asyncio.run(
         _persist_audit_event("e" * 999, "not-a-uuid", "ip" * 99, "/p" * 999, "d" * 9999)
     )
+
+
+async def test_a_backlog_of_audit_writes_is_bounded(monkeypatch):
+    """Past the limit nothing more waits in memory; the log line has already been written."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from starlette.requests import Request
+
+    from src.api.middleware import security
+
+    gate = asyncio.Event()
+
+    async def slow(*args):
+        await gate.wait()
+
+    warnings: list[tuple] = []
+    monkeypatch.setattr(security, "_audit_tasks", set())
+    monkeypatch.setattr(security, "_AUDIT_PENDING_MAX", 3)
+    monkeypatch.setattr(security, "_persist_audit_event", slow)
+    monkeypatch.setattr(security, "_logger", SimpleNamespace(
+        info=lambda *a: None, warning=lambda *a: warnings.append(a)))
+    request = Request({"type": "http", "method": "GET", "path": "/x", "headers": [],
+                       "client": ("127.0.0.1", 1), "server": ("test", 80), "scheme": "http",
+                       "query_string": b""})
+    for _ in range(5):
+        security.audit_log(request, "login_success")
+    assert (len(security._audit_tasks), len(warnings)) == (3, 2)
+    gate.set()
+    await asyncio.gather(*security._audit_tasks)
+    security.audit_log(request, "login_success")
+    assert len(security._audit_tasks) == 1
+    await asyncio.gather(*security._audit_tasks)

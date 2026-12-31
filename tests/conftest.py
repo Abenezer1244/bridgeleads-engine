@@ -20,7 +20,18 @@ from tests._db_safety import assert_engine_is_test, enforce_test_database
 
 enforce_test_database()
 
+# ─── TEST REDIS SAFETY GUARD (same rule: before ANY src.* / main import) ─────
+# The one Redis this suite may FLUSHDB. Kept as a constant so that no test which
+# repoints settings.REDIS_URL can change what gets flushed.
+from tests._redis_safety import enforce_test_redis
+
+TEST_REDIS_URL = enforce_test_redis()
+
+import json
+import os
 import uuid
+
+os.environ["PUBLIC_API_ALLOWED_ACCOUNTS"] = "*"  # the rollout list; its own tests narrow it
 
 import pytest
 import pytest_asyncio
@@ -52,6 +63,8 @@ def pytest_configure(config):
     its destructive teardown) runs. enforce_test_database() above already pinned
     the env; this catches any path that rebuilt the engine from another source."""
     assert_engine_is_test(str(_db_session.async_engine.url))
+    if settings.REDIS_URL != TEST_REDIS_URL:
+        raise SystemExit("settings.REDIS_URL is not the validated TEST_REDIS_URL")
 
 
 # ─── Event loop scope ─────────────────────────────────────────────────────────
@@ -78,40 +91,75 @@ async def _setup_test_engine():
     tests.
     """
     engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    # the production engine's lock bound, so every API test runs with it
+    _db_session.install_lock_timeout(engine, settings.API_DB_LOCK_TIMEOUT_MS)
     _db_session.async_engine = engine
+    # /ready's engine carries no bound in production either
+    readiness = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    _db_session.readiness_engine = readiness
     _db_session.AsyncSessionLocal = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False
     )
     yield
     await engine.dispose()
+    await readiness.dispose()
+
+
+@pytest_asyncio.fixture
+async def api_lock_timeout():
+    """Give the app's request sessions the API's per-connection lock_timeout.
+
+    The engine above carries the configured bound; this installs another
+    (src.db.session.install_lock_timeout, 0 = none) on an engine of its own for one
+    test: ``await api_lock_timeout(ms)``. Sessions opened through AsyncSessionLocal
+    afterwards, the app's and the test's, carry that session-level bound.
+    """
+    swapped = []
+
+    async def _use(ms: int) -> None:
+        engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+        _db_session.install_lock_timeout(engine, ms)
+        swapped.append((engine, _db_session.async_engine, _db_session.AsyncSessionLocal))
+        _db_session.async_engine = engine
+        _db_session.AsyncSessionLocal = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+    yield _use
+    for engine, old_engine, old_maker in reversed(swapped):
+        _db_session.async_engine = old_engine
+        _db_session.AsyncSessionLocal = old_maker
+        await engine.dispose()
 
 
 # ─── Redis isolation ──────────────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
 def _flush_redis():
-    """Clear the test Redis before every test (LOCALHOST ONLY — never a remote DB).
+    """Clear the dedicated test Redis (TEST_REDIS_URL) before every test.
 
     The full suite shares one Redis (rate-limit counters, brute-force lockout
     state). Without flushing, state accumulates across tests in a single CI run —
     the auth-zone rate limiter trips ("Too many requests") and stale lockout keys
     make MFA tests fail. Flushing at setup (before the test body) resets counters.
 
-    SAFETY (Codex P1): FLUSHDB is destructive, so it runs ONLY when REDIS_URL points
-    at localhost (CI's redis service + typical local dev). A shared/staging/prod
-    REDIS_URL (any non-local host) is never flushed — a misconfigured .env can't
-    wipe real rate-limit/lockout/Celery/session state.
+    SAFETY: FLUSHDB is destructive, so it only ever runs on the URL that
+    tests/_redis_safety.py validated, never on settings.REDIS_URL. A failed flush
+    fails the test: running on with stale counters is what this prevents.
     """
-    from urllib.parse import urlparse
+    with sync_redis.from_url(TEST_REDIS_URL) as r:
+        r.flushdb()
+    yield
 
-    host = (urlparse(settings.REDIS_URL).hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "::1"):
-        try:
-            r = sync_redis.from_url(settings.REDIS_URL)
-            r.flushdb()
-            r.close()
-        except Exception:
-            pass  # Redis optional for pure-unit tests; soft-fail
+
+# ─── Public-route cache: each test reads the database it set up ──────────────
+
+@pytest.fixture(autouse=True)
+def _fresh_public_cache():
+    """/scrapers/sample and /scrapers/connectors keep a 60 s per-process cache (R1b)."""
+    from src.api.routes import scrapers as _scrapers
+    _scrapers._public_cache.clear()
+    _scrapers._public_failed_until.clear()
     yield
 
 
@@ -136,7 +184,7 @@ def _no_king_extract_download(monkeypatch):
 # ─── Snohomish Assessor Roll: off unless a test opts in ──────────────────────
 
 @pytest.fixture(autouse=True)
-def _no_snohomish_roll_download(monkeypatch):
+def _no_snohomish_roll_download(monkeypatch, tmp_path_factory):
     """Snohomish mailing now consults a 33 MB county export before answering.
 
     Same contract as the King extract above: no test may reach the network for it,
@@ -150,9 +198,14 @@ def _no_snohomish_roll_download(monkeypatch):
     address". A test of the roll itself re-patches `_ensure_index` (the later patch
     wins).
     """
-    from src.scrapers.enrichment import snohomish_assessor_roll
+    from src.scrapers.enrichment import snohomish_assessor_roll, snohomish_owner_roll
 
     monkeypatch.setattr(snohomish_assessor_roll, "_ensure_index", lambda: None)
+    # The owner index downloads the same export on its own schedule: same contract.
+    monkeypatch.setattr(snohomish_owner_roll, "_ensure_index", lambda: None)
+    # Its retry reads the published index without _ensure_index: hide this machine's copy.
+    monkeypatch.setattr(snohomish_assessor_roll, "_CACHE_DIR",
+                        tmp_path_factory.getbasetemp() / "no-snohomish-roll")
     yield
 
 
@@ -225,7 +278,7 @@ async def client() -> AsyncClient:
 @pytest.fixture
 def redis_client() -> sync_redis.Redis:
     """Real Redis connection for inspecting/clearing state in tests."""
-    return sync_redis.from_url(settings.REDIS_URL, decode_responses=True)
+    return sync_redis.from_url(TEST_REDIS_URL, decode_responses=True)
 
 
 # ─── User factories ───────────────────────────────────────────────────────────
@@ -349,3 +402,97 @@ async def connectors(db: AsyncSession):
     yield make
     await db.execute(delete(CountyConnector).where(CountyConnector.id.in_(made)))
     await db.commit()
+
+
+# ─── The published /api/v1 contract ───────────────────────────────────────────
+
+_JSON_TYPES = {"object": dict, "array": list, "string": str, "integer": int,
+               "number": (int, float), "boolean": bool, "null": type(None)}
+
+
+def _mismatch(value, schema: dict, schemas: dict, at: str = "body") -> str | None:
+    """Where an answer is of another type than the published schema, has a field it lacks,
+    or lacks one it requires."""
+    if ref := schema.get("$ref"):
+        schema = schemas[ref.rsplit("/", 1)[1]]
+    if options := schema.get("anyOf"):
+        found = [_mismatch(value, o, schemas, at) for o in options]
+        return None if None in found else found[0]
+    kind = schema.get("type")
+    if kind and (not isinstance(value, _JSON_TYPES[kind])
+                 or isinstance(value, bool) != (kind == "boolean")):
+        return f"{at}: not {kind}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{at}: not in the published list"
+    if isinstance(value, dict) and "properties" in schema:
+        if odd := set(value) - set(schema["properties"]) | set(schema.get("required", ())) - set(value):
+            return f"{at}: {sorted(odd)}"
+        inside = [(f"{at}.{k}", v, schema["properties"][k]) for k, v in value.items()]
+    elif isinstance(value, list):
+        inside = [(f"{at}[]", v, schema["items"]) for v in value]
+    else:
+        return None
+    return next((m for where, v, sub in inside if (m := _mismatch(v, sub, schemas, where))), None)
+
+
+@pytest.fixture(autouse=True)
+def v1_answers_match_the_spec(request, monkeypatch):
+    """Every answer a test_api_v1* test draws from a real route is one its spec describes:
+    the status and the error code, and the fields of a success."""
+    if not request.node.path.name.startswith("test_api_v1"):
+        yield
+        return
+    from src.api.v1 import errors
+    from src.api.v1.openapi import public_openapi
+
+    spec, seen, answers = public_openapi(), set(), []
+    paths, send, call = spec["paths"], errors.envelope, errors.PublicApiEdge.__call__
+
+    def note(scope, status, code):
+        # A forged website-proxy header, which no customer sends, is refused in its own way.
+        if not (code == "unauthorized" and any(k == b"x-bl-bff-secret" for k, _ in scope["headers"])):
+            seen.add((getattr(scope.get("route"), "path", None), scope["method"].lower(), status, code))
+
+    def recorded(scope, status, code, *args, **kw):
+        note(scope, status, code)
+        return send(scope, status, code, *args, **kw)
+
+    async def watched(self, scope, receive, send_):
+        status, body = None, b""
+
+        async def _send(message):
+            nonlocal status, body
+            status = message.get("status", status)
+            body += message.get("body", b"")
+            await send_(message)
+
+        await call(self, scope, receive, _send)
+        if scope["type"] != "http" or status is None or not (route := scope.get("route")):
+            return  # an address with no route
+        if status >= 400:  # also one that did not go through envelope()
+            note(scope, status, json.loads(body)["error"]["code"])
+        else:
+            answers.append((route.path, scope["method"].lower(), status, body))
+
+    monkeypatch.setattr(errors, "envelope", recorded)
+    monkeypatch.setattr(errors.PublicApiEdge, "__call__", watched)
+    yield
+    for path, method, status, code in seen:
+        if path is None or path.startswith("/_probe/"):  # an unknown address, or a test's own route
+            continue
+        if op := paths.get(path, {}).get(method):  # a wrong method matches the route, not the spec
+            answer = op["responses"].get(str(status)) or op["responses"].get("default", {})
+            assert code in answer.get("x-error-codes", ()), (method, path, status, code)
+        else:
+            assert path in paths and status == 405, (method, path, status, code)
+    for path, method, status, body in answers:
+        if path.startswith("/_probe/"):
+            continue
+        op = paths.get(path, {}).get(method)
+        assert op and str(status) in op["responses"], (method, path, status)
+        content = op["responses"][str(status)].get("content")
+        assert bool(content) == bool(body), (method, path, status)
+        if content:
+            wrong = _mismatch(json.loads(body), content["application/json"]["schema"],
+                              spec["components"]["schemas"])
+            assert wrong is None, (method, path, status, wrong)

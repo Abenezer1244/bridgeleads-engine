@@ -102,6 +102,7 @@ def main() -> int:
     from src.api.lead_actionability import actionable_condition
     from src.api.results_category import skip_trace_eligible_condition
     from src.config import settings
+    from src.config.constants import API_TRIGGER
     from src.db.models import (
         Job,
         PendingSkipTraceRow,
@@ -151,6 +152,11 @@ def main() -> int:
         for jid in job_ids:
             job = db.get(Job, jid)
             if not job:
+                continue
+            if job.trigger == API_TRIGGER:
+                # A run started through the API never has contacts bought for it
+                # automatically, even by an operator backfill (constants.API_TRIGGER).
+                print(f"{str(jid)[:8]:10} skipped: started through the API")
                 continue
             cfg = db.get(ScraperConfig, job.scraper_config_id)
             label = f"{getattr(cfg,'county','?')}/{getattr(cfg,'record_type','?')}"

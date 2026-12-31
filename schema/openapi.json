@@ -294,6 +294,23 @@
             "title": "By Record Type",
             "type": "array"
           },
+          "first_runs": {
+            "items": {
+              "$ref": "#/components/schemas/FirstRun"
+            },
+            "title": "First Runs",
+            "type": "array"
+          },
+          "ongoing_comparison": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OngoingComparison"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "skip_trace": {
             "$ref": "#/components/schemas/SkipTraceStats"
           },
@@ -322,6 +339,193 @@
           "skip_trace"
         ],
         "title": "AnalyticsSummary",
+        "type": "object"
+      },
+      "ApiKeyCreateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "current_password": {
+            "maxLength": 72,
+            "minLength": 1,
+            "title": "Current Password",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "title": "Scopes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "scopes",
+          "current_password"
+        ],
+        "title": "ApiKeyCreateRequest",
+        "type": "object"
+      },
+      "ApiKeyIssuedResponse": {
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/ApiKeyItem"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "token"
+        ],
+        "title": "ApiKeyIssuedResponse",
+        "type": "object"
+      },
+      "ApiKeyItem": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used At"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "prefix": {
+            "title": "Prefix",
+            "type": "string"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "revoked",
+              "superseded",
+              "expired"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "prefix",
+          "scopes",
+          "status",
+          "created_at",
+          "last_used_at",
+          "expires_at",
+          "revoked_at"
+        ],
+        "title": "ApiKeyItem",
+        "type": "object"
+      },
+      "ApiKeyListResponse": {
+        "properties": {
+          "api_access_enabled": {
+            "title": "Api Access Enabled",
+            "type": "boolean"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ApiKeyItem"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "has_more": {
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "data",
+          "has_more",
+          "next_cursor",
+          "api_access_enabled"
+        ],
+        "title": "ApiKeyListResponse",
         "type": "object"
       },
       "ApiKeyResponse": {
@@ -619,6 +823,20 @@
               "party_name": true,
               "property_address": true
             }
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 8,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
           },
           "include_living_owner_tod": {
             "anyOf": [
@@ -1148,6 +1366,17 @@
             "title": "Overlap Count",
             "type": "integer"
           },
+          "owner_name_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Name Basis"
+          },
           "owner_name_pending": {
             "default": false,
             "title": "Owner Name Pending",
@@ -1248,6 +1477,52 @@
             "title": "Source Counties",
             "type": "array"
           },
+          "tax_balance_as_of": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Balance As Of"
+          },
+          "tax_balance_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Balance Status"
+          },
+          "tax_payment_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Payment Status"
+          },
+          "tax_sale_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Sale Date"
+          },
           "tax_source_id": {
             "anyOf": [
               {
@@ -1258,6 +1533,17 @@
               }
             ],
             "title": "Tax Source Id"
+          },
+          "tax_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax State"
           },
           "violation_source_id": {
             "anyOf": [
@@ -3261,6 +3547,79 @@
         "title": "FieldsConfig",
         "type": "object"
       },
+      "FirstRun": {
+        "description": "Leads in the window from a scraper's FIRST PRODUCTIVE RUN: the scraper's\nearliest-created DONE job with at least one qualifying lead, all time. Such a\nrun usually loads a backlog, so the dashboard can tell it from the steady flow.\nRecomputed on every read from the leads that qualify now. One entry per\ncounty + state + record type (two scrapers with the same three are merged).",
+        "properties": {
+          "county": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "County"
+          },
+          "days": {
+            "items": {
+              "$ref": "#/components/schemas/FirstRunDay"
+            },
+            "title": "Days",
+            "type": "array"
+          },
+          "first_day": {
+            "title": "First Day",
+            "type": "string"
+          },
+          "leads": {
+            "title": "Leads",
+            "type": "integer"
+          },
+          "record_type": {
+            "title": "Record Type",
+            "type": "string"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          }
+        },
+        "required": [
+          "county",
+          "state",
+          "record_type",
+          "first_day",
+          "leads"
+        ],
+        "title": "FirstRun",
+        "type": "object"
+      },
+      "FirstRunDay": {
+        "properties": {
+          "date": {
+            "title": "Date",
+            "type": "string"
+          },
+          "leads": {
+            "title": "Leads",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "date",
+          "leads"
+        ],
+        "title": "FirstRunDay",
+        "type": "object"
+      },
       "ForgotPasswordRequest": {
         "description": "A3: request a password-reset link. Body for POST /auth/forgot-password.\n\nOnly the email is needed. The endpoint is enumeration-safe — it\nALWAYS returns 200 regardless of whether this address has an\naccount — so no other field is accepted or revealed here.",
         "properties": {
@@ -3289,8 +3648,82 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "IdempotencyKeyReusedDetail": {
+        "properties": {
+          "code": {
+            "const": "idempotency_key_reused",
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "IdempotencyKeyReusedDetail",
+        "type": "object"
+      },
+      "IdempotencyKeyReusedResponse": {
+        "description": "422 from POST /jobs or POST /batches: the idempotency key was already used\nby this account for a different request.",
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/IdempotencyKeyReusedDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "IdempotencyKeyReusedResponse",
+        "type": "object"
+      },
+      "JobCompletedCount": {
+        "description": "How many of the caller's runs finished successfully in [start, end).",
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "count"
+        ],
+        "title": "JobCompletedCount",
+        "type": "object"
+      },
+      "JobCompletedCountRefused": {
+        "description": "The window was missing, unparseable, without an offset, empty, inverted or\nlonger than 26 hours. A fixed sentence; the rejected input is never echoed.",
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "JobCompletedCountRefused",
+        "type": "object"
+      },
       "JobCreate": {
         "properties": {
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 8,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
           "scraper_config_id": {
             "maxLength": 64,
             "title": "Scraper Config Id",
@@ -4179,6 +4612,28 @@
         "title": "NotificationType",
         "type": "string"
       },
+      "OngoingComparison": {
+        "description": "Leads NOT from first runs (\"ongoing\") in the window's last complete days\nagainst the same number of days before them. `current` ends yesterday, so a\nday still filling never reads as a drop; the window's headline figures still\ninclude today. history_complete: the account's earliest first productive run\n(of a scraper with leads in either period) was queued on or before\nprevious.start, so a scraper was delivering for the whole baseline.",
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/PeriodTotals"
+          },
+          "history_complete": {
+            "title": "History Complete",
+            "type": "boolean"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/PeriodTotals"
+          }
+        },
+        "required": [
+          "current",
+          "previous",
+          "history_complete"
+        ],
+        "title": "OngoingComparison",
+        "type": "object"
+      },
       "PasswordChange": {
         "properties": {
           "current_password": {
@@ -4196,6 +4651,34 @@
           "new_password"
         ],
         "title": "PasswordChange",
+        "type": "object"
+      },
+      "PeriodTotals": {
+        "properties": {
+          "end": {
+            "title": "End",
+            "type": "string"
+          },
+          "first_run_leads": {
+            "title": "First Run Leads",
+            "type": "integer"
+          },
+          "leads": {
+            "title": "Leads",
+            "type": "integer"
+          },
+          "start": {
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "leads",
+          "first_run_leads"
+        ],
+        "title": "PeriodTotals",
         "type": "object"
       },
       "PhoneContact": {
@@ -4450,6 +4933,24 @@
           }
         },
         "title": "RegisterResponse",
+        "type": "object"
+      },
+      "RequestValidationErrorResponse": {
+        "description": "FastAPI's own 422 for a malformed request: a list of field errors.",
+        "properties": {
+          "detail": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "RequestValidationErrorResponse",
         "type": "object"
       },
       "ResetPasswordRequest": {
@@ -4811,6 +5312,17 @@
             ],
             "title": "Out Of State Owner"
           },
+          "owner_name_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Name Basis"
+          },
           "owner_name_pending": {
             "default": false,
             "title": "Owner Name Pending",
@@ -4930,7 +5442,9 @@
                     "missing_property_address",
                     "mailing_unresolved",
                     "invalid_case_data",
-                    "unsupported_source"
+                    "unsupported_source",
+                    "owner_pending",
+                    "owner_not_on_record"
                   ],
                   "type": "string"
                 },
@@ -4975,6 +5489,63 @@
             "default": "not_attempted",
             "title": "Skip Trace Status",
             "type": "string"
+          },
+          "tax_balance_as_of": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Balance As Of"
+          },
+          "tax_balance_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Balance Status"
+          },
+          "tax_payment_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Payment Status"
+          },
+          "tax_sale_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Sale Date"
+          },
+          "tax_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax State"
           },
           "wa_foreclosure_eligible": {
             "default": false,
@@ -6357,6 +6928,11 @@
             "title": "Date",
             "type": "string"
           },
+          "first_run_leads": {
+            "default": 0,
+            "title": "First Run Leads",
+            "type": "integer"
+          },
           "leads": {
             "title": "Leads",
             "type": "integer"
@@ -6836,6 +7412,535 @@
         ],
         "title": "VerifyEmailRequest",
         "type": "object"
+      },
+      "WebhookDeliveryDetail": {
+        "properties": {
+          "attempts": {
+            "title": "Attempts",
+            "type": "integer"
+          },
+          "body": {
+            "title": "Body",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "delivered_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivered At"
+          },
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          },
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "last_status_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Status Code"
+          },
+          "next_attempt_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Attempt At"
+          },
+          "retried_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retried At"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "sending",
+              "delivered",
+              "exhausted",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "event_id",
+          "event_type",
+          "status",
+          "attempts",
+          "last_status_code",
+          "last_error",
+          "next_attempt_at",
+          "delivered_at",
+          "retried_at",
+          "created_at",
+          "body"
+        ],
+        "title": "WebhookDeliveryDetail",
+        "type": "object"
+      },
+      "WebhookDeliveryItem": {
+        "properties": {
+          "attempts": {
+            "title": "Attempts",
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "delivered_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivered At"
+          },
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          },
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "last_status_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Status Code"
+          },
+          "next_attempt_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Attempt At"
+          },
+          "retried_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retried At"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "sending",
+              "delivered",
+              "exhausted",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "event_id",
+          "event_type",
+          "status",
+          "attempts",
+          "last_status_code",
+          "last_error",
+          "next_attempt_at",
+          "delivered_at",
+          "retried_at",
+          "created_at"
+        ],
+        "title": "WebhookDeliveryItem",
+        "type": "object"
+      },
+      "WebhookDeliveryListResponse": {
+        "description": "Newest first. Kept 30 days, or until the endpoint is deleted.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookDeliveryItem"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "has_more": {
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "data",
+          "has_more",
+          "next_cursor"
+        ],
+        "title": "WebhookDeliveryListResponse",
+        "type": "object"
+      },
+      "WebhookEndpointCreateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "current_password": {
+            "maxLength": 72,
+            "minLength": 1,
+            "title": "Current Password",
+            "type": "string"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "event_types": {
+            "items": {
+              "enum": [
+                "run.completed",
+                "run.failed",
+                "run.cancelled",
+                "batch.completed",
+                "batch.failed"
+              ],
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "title": "Event Types",
+            "type": "array"
+          },
+          "url": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "event_types",
+          "current_password"
+        ],
+        "title": "WebhookEndpointCreateRequest",
+        "type": "object"
+      },
+      "WebhookEndpointIssuedResponse": {
+        "properties": {
+          "endpoint": {
+            "$ref": "#/components/schemas/WebhookEndpointItem"
+          },
+          "secret": {
+            "title": "Secret",
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint",
+          "secret"
+        ],
+        "title": "WebhookEndpointIssuedResponse",
+        "type": "object"
+      },
+      "WebhookEndpointItem": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "disabled_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disabled Reason"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "event_types": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Event Types",
+            "type": "array"
+          },
+          "failing_since": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failing Since"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "previous_secret_expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Secret Expires At"
+          },
+          "url_origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url Origin"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified At"
+          }
+        },
+        "required": [
+          "id",
+          "url_origin",
+          "description",
+          "event_types",
+          "enabled",
+          "disabled_reason",
+          "verified_at",
+          "failing_since",
+          "previous_secret_expires_at",
+          "created_at"
+        ],
+        "title": "WebhookEndpointItem",
+        "type": "object"
+      },
+      "WebhookEndpointListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookEndpointItem"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "max_endpoints": {
+            "title": "Max Endpoints",
+            "type": "integer"
+          },
+          "webhooks_enabled": {
+            "title": "Webhooks Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "data",
+          "max_endpoints",
+          "webhooks_enabled"
+        ],
+        "title": "WebhookEndpointListResponse",
+        "type": "object"
+      },
+      "WebhookEndpointUpdateRequest": {
+        "additionalProperties": false,
+        "description": "Only what is sent changes.",
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "event_types": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "run.completed",
+                    "run.failed",
+                    "run.cancelled",
+                    "batch.completed",
+                    "batch.failed"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 5,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Types"
+          }
+        },
+        "title": "WebhookEndpointUpdateRequest",
+        "type": "object"
+      },
+      "WebhookEndpointVerifyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Code",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "WebhookEndpointVerifyRequest",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -7052,6 +8157,220 @@
         "summary": "Create Api Key",
         "tags": [
           "auth"
+        ]
+      }
+    },
+    "/auth/api-keys": {
+      "get": {
+        "description": "The account's keys, newest first, including revoked and dead ones. No plan\ngate: a downgraded account must still see and revoke its keys.",
+        "operationId": "list_api_keys_auth_api_keys_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Api Keys",
+        "tags": [
+          "api-keys"
+        ]
+      },
+      "post": {
+        "description": "Issue a key. The token is in this response only.",
+        "operationId": "create_api_key_auth_api_keys_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApiKeyCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyIssuedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Api Key",
+        "tags": [
+          "api-keys"
+        ]
+      }
+    },
+    "/auth/api-keys/{key_id}": {
+      "delete": {
+        "description": "Revoke a key (live or already dead). No password: revoking only removes\naccess. 404 for an unknown, another account's, or already revoked key.",
+        "operationId": "revoke_api_key_auth_api_keys__key_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Key Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Revoke Api Key",
+        "tags": [
+          "api-keys"
+        ]
+      }
+    },
+    "/auth/api-keys/{key_id}/rotate": {
+      "post": {
+        "description": "Replace a live key: same name, scopes and expiry, new secret. The old key\nstops working when this commits.",
+        "operationId": "rotate_api_key_auth_api_keys__key_id__rotate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Key Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReauthRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyIssuedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Rotate Api Key",
+        "tags": [
+          "api-keys"
         ]
       }
     },
@@ -8409,6 +9728,559 @@
         ]
       }
     },
+    "/auth/webhook-endpoints": {
+      "get": {
+        "operationId": "list_webhook_endpoints_auth_webhook_endpoints_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpointListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Webhook Endpoints",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      },
+      "post": {
+        "description": "Add an endpoint. The signing secret is in this response only.",
+        "operationId": "create_webhook_endpoint_auth_webhook_endpoints_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookEndpointCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpointIssuedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Webhook Endpoint",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      }
+    },
+    "/auth/webhook-endpoints/{endpoint_id}": {
+      "delete": {
+        "operationId": "delete_webhook_endpoint_auth_webhook_endpoints__endpoint_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Delete Webhook Endpoint",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      },
+      "patch": {
+        "description": "Change the description, the events, or switch it on or off. Switching it off cancels\nwhat it still owes. The URL cannot change: add a new endpoint instead.",
+        "operationId": "update_webhook_endpoint_auth_webhook_endpoints__endpoint_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookEndpointUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpointItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Update Webhook Endpoint",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      }
+    },
+    "/auth/webhook-endpoints/{endpoint_id}/deliveries": {
+      "get": {
+        "operationId": "list_webhook_deliveries_auth_webhook_endpoints__endpoint_id__deliveries_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "pending",
+                    "sending",
+                    "delivered",
+                    "exhausted",
+                    "cancelled"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookDeliveryListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Webhook Deliveries",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      }
+    },
+    "/auth/webhook-endpoints/{endpoint_id}/deliveries/{delivery_id}": {
+      "get": {
+        "operationId": "get_webhook_delivery_auth_webhook_endpoints__endpoint_id__deliveries__delivery_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "delivery_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Delivery Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookDeliveryDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Webhook Delivery",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      }
+    },
+    "/auth/webhook-endpoints/{endpoint_id}/deliveries/{delivery_id}/retry": {
+      "post": {
+        "description": "Send an exhausted or cancelled delivery again, with the same webhook-id: once, within\n30 days of its event. It gets a full new cycle of attempts.",
+        "operationId": "retry_webhook_delivery_auth_webhook_endpoints__endpoint_id__deliveries__delivery_id__retry_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "delivery_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Delivery Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookDeliveryItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Retry Webhook Delivery",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      }
+    },
+    "/auth/webhook-endpoints/{endpoint_id}/rotate-secret": {
+      "post": {
+        "description": "A new signing secret, in this response only. The one before it keeps signing for 24\nhours; a second rotation drops it at once.",
+        "operationId": "rotate_webhook_secret_auth_webhook_endpoints__endpoint_id__rotate_secret_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReauthRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpointIssuedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Rotate Webhook Secret",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      }
+    },
+    "/auth/webhook-endpoints/{endpoint_id}/test": {
+      "post": {
+        "description": "Queue a webhook.test event for this endpoint: one attempt, one test at a time. Its\noutcome is in the delivery, and never counts for or against the endpoint.",
+        "operationId": "send_webhook_test_auth_webhook_endpoints__endpoint_id__test_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookDeliveryItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Send Webhook Test",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      }
+    },
+    "/auth/webhook-endpoints/{endpoint_id}/verify": {
+      "post": {
+        "description": "Switch a new endpoint on with the verification_code from a test it received.",
+        "operationId": "verify_webhook_endpoint_auth_webhook_endpoints__endpoint_id__verify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "endpoint_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Endpoint Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookEndpointVerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpointItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Verify Webhook Endpoint",
+        "tags": [
+          "webhook-endpoints"
+        ]
+      }
+    },
     "/batches": {
       "get": {
         "description": "List the current user's batches, newest first, with run status.",
@@ -8440,6 +10312,7 @@
         ]
       },
       "post": {
+        "description": "Create a batch and start its first run. With `idempotency_key`, a repeat of the same request returns the batch it already created, with its current run status, and starts nothing; keys are scoped to the account for the life of the batch.",
         "operationId": "create_batch_batches_post",
         "requestBody": {
           "content": {
@@ -8487,11 +10360,22 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/RequestValidationErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/IdempotencyKeyReusedResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PlainRefusalResponse"
+                    }
+                  ],
+                  "title": "Response 422 Create Batch Batches Post"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "A malformed body (validation list); the idempotency key already used for a different batch request (`idempotency_key_reused`); or a sentence for a refused batch (size cap, delivery, unsupported counties)."
           }
         },
         "security": [
@@ -9476,6 +11360,25 @@
               "title": "Exclude Batch Children",
               "type": "boolean"
             }
+          },
+          {
+            "description": "Only this scraper's runs, filtered before the newest-100 limit, so a scraper's runs are found however many newer runs the account has.",
+            "in": "query",
+            "name": "scraper_config_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this scraper's runs, filtered before the newest-100 limit, so a scraper's runs are found however many newer runs the account has.",
+              "title": "Scraper Config Id"
+            }
           }
         ],
         "responses": {
@@ -9515,6 +11418,7 @@
         ]
       },
       "post": {
+        "description": "Start a run. With `idempotency_key`, a repeat of the same request (same scraper and trigger) returns the job it already created, in its current status, and starts nothing; keys are scoped to the account for the life of the job.",
         "operationId": "create_job_jobs_post",
         "requestBody": {
           "content": {
@@ -9562,11 +11466,22 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/RequestValidationErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/IdempotencyKeyReusedResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PlainRefusalResponse"
+                    }
+                  ],
+                  "title": "Response 422 Create Job Jobs Post"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "A malformed body (validation list); the idempotency key already used for a different run request (`idempotency_key_reused`); or a sentence when no connector serves the scraper's record type."
           }
         },
         "security": [
@@ -9575,6 +11490,67 @@
           }
         ],
         "summary": "Create Job",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/jobs/completed-count": {
+      "get": {
+        "description": "Runs of the caller that finished successfully in [start, end).\n\nThe dashboard sends the viewer's local midnight and the next one, so \"today\"\nis the viewer's day, not a server zone. GET /jobs returns only the newest 100\nruns, so counting that page undercounted a busy day. Batch children count\none by one, as they do on the dashboard card.",
+        "operationId": "count_completed_jobs_jobs_completed_count_get",
+        "parameters": [
+          {
+            "description": "Inclusive start: ISO 8601 with a UTC offset.",
+            "in": "query",
+            "name": "start",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "title": "Start",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exclusive end: ISO 8601 with a UTC offset, at most 26 hours after start.",
+            "in": "query",
+            "name": "end",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "title": "End",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobCompletedCount"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobCompletedCountRefused"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Count Completed Jobs",
         "tags": [
           "jobs"
         ]
@@ -11082,7 +13058,7 @@
     },
     "/scrapers/{config_id}/jobs/{job_id}/dialer-replay": {
       "post": {
-        "description": "Re-queue FAILED native-dialer (outbox) deliveries for a job.\n\nNative bulk-less dialers (e.g. PhoneBurner) deliver one contact per POST, so a\njob can finish with some contacts failed (rate-limit/401/outage). This resets\nonly the failed rows to pending and re-runs the outbox drain — delivered rows\nare never re-pushed. The reset runs on the RLS app session (H1: the API holds\napp-role credentials only — no system session in the request path) with the\nexplicit user_id filter kept as the suspenders.",
+        "description": "Re-queue FAILED native-dialer (outbox) deliveries for a job.\n\n``include_unknown`` also re-sends contacts whose worker died mid-send, which may\nalready be in the dialer: off unless asked for.\n\nNative bulk-less dialers (e.g. PhoneBurner) deliver one contact per POST, so a\njob can finish with some contacts failed (rate-limit/401/outage). This resets\nonly the failed rows to pending and re-runs the outbox drain — delivered rows\nare never re-pushed. The reset runs on the RLS app session (H1: the API holds\napp-role credentials only — no system session in the request path) with the\nexplicit user_id filter kept as the suspenders.",
         "operationId": "replay_dialer_push_scrapers__config_id__jobs__job_id__dialer_replay_post",
         "parameters": [
           {
@@ -11101,6 +13077,16 @@
             "schema": {
               "title": "Job Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_unknown",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Unknown",
+              "type": "boolean"
             }
           }
         ],
