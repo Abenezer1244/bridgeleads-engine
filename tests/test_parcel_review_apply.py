@@ -279,6 +279,8 @@ def test_an_unsure_plat_page_names_no_parcel():
                     page.replace(legal, "HORN RAPIDS DIVISION NO 1 BLOCK 3 PORTION LOT 25"),
                     page.replace("BLOCK 3 LOT 24", "BLOCK 3 LOT 25"),          # two parcels
                     page.replace("1 - 129 of 129", "1 - 129 of 300"),          # not the whole plat
+                    page.replace("HORN RAPIDS DIVISION NO 1 BLOCK 3 LOT 24: DECLARATION OF "
+                                 "CONVENANT 5/27/94 AF#94 18376 (MA", ""),     # unreadable row
                     "<html>None found</html>"):
         assert changed != page and pacs_parcel.parse_plat_results(changed, lot) is None
     assert pacs_parcel.parse_plat_results(page, pacs_parcel.PlattedLot("x", 999, 3)) is None

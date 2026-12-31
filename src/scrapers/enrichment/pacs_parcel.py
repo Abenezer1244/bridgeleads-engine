@@ -693,6 +693,8 @@ def parse_plat_results(html: str, lot: PlattedLot) -> str | None:
         seen += 1
         geo = tds[geo_col].get_text("", strip=True).replace("-", "")
         legal = " ".join(tds[legal_col].get_text(" ").split())
+        if not legal:
+            return None         # a row that cannot be read cannot be ruled out
         if not in_block.search(legal) or not any_lot.search(legal):
             continue
         head = legal.split(" SUBJECT TO", 1)[0]
