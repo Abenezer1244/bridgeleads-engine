@@ -149,3 +149,208 @@ Run Phases 1-3 in a row (Codex review per phase). Build tax_delinquent from the 
 
 Nothing is pushed, merged, deployed, or enabled without owner approval. Connectors for new types are
 seeded INACTIVE.
+---
+
+# Completion pass, 2026-12-31 (branch `feat/cowlitz-completion`, local, not pushed)
+
+This section replaces the 2026-11-15 matrix and statuses above.
+
+## Readiness matrix
+
+| | probate | pre_foreclosure | death_certificate | trustee_sale | tax_delinquent | divorce | code_violation |
+|---|---|---|---|---|---|---|---|
+| Source | Recorder index | Recorder index | Recorder index | Recorder NTS images | Treasurer foreclosure listing PDF | Superior Court (Odyssey Portal) | none published |
+| Agency | County Auditor | County Auditor | County Auditor | County Auditor | County Treasurer | County Clerk | county and 5 cities |
+| URL | cowlitzinfo.net/WLAudPublic | same | same | same | co.cowlitz.wa.us foreclosure pages | courts.wa.gov Odyssey FAQ | see "Blocked types" |
+| Access | public, no login | public | public | public | public | clerk registration, fees, GR 31 | complaint forms only |
+| Freshness | daily | daily | daily | daily crawl + operator review | listing updated 12/08/2026 | n/a | n/a |
+| Date coverage | one search per day, count checked | same | same | sales inside the run's window length | current cycle only | n/a | n/a |
+| Existing or new | existing, fixed | existing, fixed | live since 11/16 | live since 11/16 | built, off | none | none |
+| Fields | decedent or grantor, parcel, date, doc type | borrower, parcel, date | decedent, parcel, date | sale date, time, amount and basis, trustee, location | holder, minimum bid, sale date | n/a | n/a |
+| Parcel | recorder index; several or none = held | same | several = held, none = dropped | index or image, county-confirmed | on the listing | n/a | n/a |
+| Owner | Assessor deed holder (strict rule, off) | same | same | same, plus operator | Assessor, always on | n/a | n/a |
+| Mailing | county GIS, licence switch | same | same | same | same | n/a | n/a |
+| Local live run (found / new billed / re-run billed) | 11 / 2 / 0 | 10 / 6 / not re-run | 4 / 4 / 0 (batch repeat) | 3 / 3 / 0 | 2 / 2 / 0 | n/a | n/a |
+| Failure handling | short, empty-looking or sign-in page fails the run | same | same | stale crawl fails the run | stale or passed sale fails the run | not offered | not offered |
+| Codex review | PASS | PASS, 1 Medium fixed | PASS | PASS | PASS | PASS (block justified) | PASS (block justified) |
+| Status | Implemented but awaiting validation | Implemented but awaiting validation | Implemented but awaiting validation | Implemented but awaiting validation | Implemented but awaiting validation | Blocked by legal/data restrictions | Blocked by source access |
+| Blocker | push, deploy | push, deploy | push, deploy | push, deploy, notice details | push, deploy, activation | none planned | none planned |
+
+"Awaiting validation" means proven on a local stack with live county data, not yet in production.
+
+## 1. Production baseline (read-only, 2026-12-31, all time)
+
+| type | runs | done | failed | verified zero | records_found NULL | found | billed | rows | no property address | no mailing | duplicates | owner checked |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| probate (9/10 to 10/12/2026) | 2 | 2 | 0 | 0 | 1/2 | 52 | 30 | 76 | 3/76 | 0/76 | 26/76 | 0/76 |
+| pre_foreclosure (10/12/2026) | 1 | 1 | 0 | 0 | 0/1 | 12 | 4 | 12 | 0/12 | 0/12 | n/a | 0/12 |
+| death_certificate, trustee_sale, tax_delinquent | 0 | 0 | 0 | 0 | n/a | n/a | 0 | 0 | n/a | n/a | n/a | n/a |
+
+One user, no batches. Notices: 34 approved and live, 14 rejected, 7 discontinuances. Trustee and sale
+location empty on 34/34; amount empty on 1/34. pre_foreclosure health: parser_failure since 12/30 17:24 UTC.
+
+## 2. Probate fixes
+Filings with no indexed parcel are now kept, held and counted (before: dropped silently). 12/01 to
+12/30/2026: 12 of 37 probate-type filings have no parcel (5 of 13 affidavits, 7 of 24 death deeds). The
+index gives only section, township and range. 0 of the 19 sections hold exactly one parcel (36 to 1,250),
+so no exact recovery exists and none is attempted.
+
+## 3. Pre-foreclosure fixes
+- Cause of the 12/30 failure: the portal handles one session's requests one at a time, so a stuck request
+  hangs the next page. Retries came a second apart in the same session. Now each document has its own
+  session and a retry waits 10 s, then 20 s, in a new session. A real failure still fails.
+- Live proof: 9 of 9 runs, 3 per type, portal 253 = captured 253. A later local run hit "results count never
+  appeared", retried and finished.
+- No parcel: lis pendens 2 of 3, NTS 5 of 17. A foreclosure deed no longer counts as active distress.
+- A grid row with no recording number fails the run.
+
+## 4. New adapters
+None. Tax reader updated for the county's second-auction page.
+
+## 5. Owner and parcel enrichment
+`cowlitz_strict_v1`, behind `COWLITZ_STRICT_QUALIFICATION=false`: verified parcel, party equal to the
+Assessor's deed holder, property address, mailing address. A mismatch goes to review, including a trust in
+the person's name and most decedents. SQL and Python agree on the named cases and 600 random rows. Leads
+billed before the rule do not change or bill again.
+
+## 6. Trustee-sale matching and financial accuracy
+- All 34 notice images read. The approved sale date appears in the image text on 34/34 (3799007 is written
+  out in words) and the approved amount on 33/33.
+- 3799007: the borrower partly cured the default. The notice asks $5,384.54 to cure and states a total
+  principal balance of $353,431.11. An operator should confirm it before it is entered.
+- 15 of 34 source links are dead since the recorder re-indexed. Links now use the recording's name.
+- The portal queues PDFs: 3799007 was served after 129 s and we stopped at 120. Now 300 s.
+- A discontinuance and a later sale date both replace the older notice (tested).
+
+Values for an operator to confirm and enter with `scripts/nts_review.py set-details`:
+
+| Notice | Trustee | Sale location |
+|---|---|---|
+| 3798834 | QUALITY LOAN SERVICE CORPORATION | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3799007 | CRAIG M. MCREARY, P.S. | Hall of Justice, first floor lobby, 312 South First West, Kelso, WA |
+| 3799147 | MTC FINANCIAL INC. DBA TRUSTEE CORPS | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3799189 | AZTEC FORECLOSURE CORPORATION OF WASHINGTON | Main entrance, Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3799207 | AFFINIA DEFAULT SERVICES, LLC | Entrance of the Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3799307 | MTC FINANCIAL INC. DBA TRUSTEE CORPS | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3799365 | MICHELLE R. GHIDOTTI, ESQ. (OCR reads GHIDOTT) | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3799644 | WESTERN PROGRESSIVE - WASHINGTON, INC. | Main entrance, Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3799661 | AFFINIA DEFAULT SERVICES, LLC | Entrance of the Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3799690 | AFFINIA DEFAULT SERVICES, LLC | Main entrance, Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3799744 | CLEAR RECON CORP | Entrance of the Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3799745 | QUALITY LOAN SERVICE CORPORATION | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3799844 | MTC FINANCIAL INC. DBA TRUSTEE CORPS | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3799872 | QUALITY LOAN SERVICE CORPORATION | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3799890 | NORTH STAR TRUSTEE, LLC | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3800150 | MTC FINANCIAL INC. DBA TRUSTEE CORPS | Entrance of the Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3800206 | MTC FINANCIAL INC. DBA TRUSTEE CORPS | Entrance of the Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3800630 | QUALITY LOAN SERVICE CORPORATION | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3800703 | QUALITY LOAN SERVICE CORPORATION | Entrance of the Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3800809 | QUALITY LOAN SERVICE CORPORATION | Entrance of the Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3800930 | NORTH STAR TRUSTEE, LLC | Main entrance, Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3800931 | NORTH STAR TRUSTEE, LLC | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3800933 | CLEAR RECON CORP | Main entrance, Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3800983 | WESTERN PROGRESSIVE - WASHINGTON, INC. | Main entrance, Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3801026 | QUALITY LOAN SERVICE CORPORATION | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3801170 | NORTH STAR TRUSTEE, LLC | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3801171 | QUALITY LOAN SERVICE CORPORATION | Main entrance, Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3801174 | MTC FINANCIAL INC. DBA TRUSTEE CORPS | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3801249 | CLEAR RECON CORP | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3801276 | NANCY K. CARY | Front of the Hall of Justice, 312 SW First Avenue, Kelso, WA |
+| 3801346 | MTC FINANCIAL INC. DBA TRUSTEE CORPS | Entrance of the Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3801442 | WESTERN PROGRESSIVE - WASHINGTON, INC. | Main entrance, Cowlitz County Administration Building, 207 4th Avenue North, Kelso, WA 98626 |
+| 3801489 | QUALITY LOAN SERVICE CORPORATION | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+| 3801570 | PRIME RECON LLC | Lobby of the Cowlitz Superior Courthouse, 312 SW 1st Avenue, Kelso, WA 98626 |
+
+## 7. Tax status correctness
+The 2026 sale is not over: a second auction is set for January 11, 2027 with 2 parcels. The connector stays
+off. The sale day ends at midnight Pacific (tested). To turn it on, all of these must be true:
+1. This branch is deployed.
+2. The county page shows a sale date that has not passed, and a listing under 45 days old (the current one
+   goes stale after January 22, 2027).
+3. A dry run reconciles the listing count, and every holder matches the Assessor.
+4. Recommended first: show the tax sale date in the export. It is stored, but the shared column is King only.
+
+## 8. Code-violation coverage, checked 2026-12-31
+County https://www.co.cowlitz.wa.us/2975/Nuisance-Abatement: request form only. Accela
+https://aca-prod.accela.com/COWLITZ/Default.aspx: no enforcement module. Longview
+https://www.mylongview.com/172/Code-Compliance: information only. Kelso
+https://www.kelso.gov/285/File-a-Complaint: complaint intake. Kalama
+https://www.cityofkalama.com/page/code-enforcement/: report form. Castle Rock https://ci.castle-rock.wa.us/:
+complaint PDF. Woodland https://www.ci.woodland.wa.us/: 403 bot challenge, not bypassed.
+
+## 9. Court and vital-record limits
+Divorce needs a clerk-issued Odyssey registration with fees, and GR 31 limits bulk and commercial use
+(https://www.courts.wa.gov/subsite/sccms/docs/Odyssey_Portal_FAQ.pdf). 0 dissolution recordings among 1,315
+in 30 days. Death certificates come only from the recorder's index; no medical data is read.
+
+## 10. Single and batch compatibility (local stack, live county data)
+Used records 21 = 2 tax + 2 probate + 6 + 4 pre-foreclosure + 4 death certificate + 3 auction. Re-runs of
+tax, probate and auction billed 0. A batch of all 5 types: 8 leads in the CSV, 4 newly billed and 4 already
+delivered; 1 held probate row left out. No finished job has an unknown count.
+
+## 11. Automated tests
+Full suite in 8 parts at e0ff2899: 11,724 passed, 1 failed.
+`test_contact_lookup_confirm.py::test_a_rollback_that_fails_after_the_stamp_still_accepts_the_purchase`
+checks captured logs, is not touched by this branch, and passes alone (75/75). After that, the PDF wait and
+crawl reserve changed: recorder tests 50 and notice tests 70 pass. Ruff clean. No type checker is configured.
+
+| Section 16 item | Test |
+|---|---|
+| positive extraction | test_extract_rows_reads_every_rendered_row_with_its_document_link |
+| verified zero | test_a_verified_empty_window_is_zero_rows |
+| source schema change | test_a_listing_without_its_header_fails, test_a_label_and_code_that_disagree_fail_discovery |
+| source access failure | test_a_page_the_browser_never_loads_is_asked_again_then_fails |
+| unexpected login page | test_a_login_page_in_place_of_the_portal_fails_the_run |
+| broken pagination | test_a_day_read_short_fails_the_job, test_rows_the_portal_never_serves_fail_the_day |
+| missing date range | test_custom_missing_dates_422, test_reversed_dates_fail_instead_of_reading_nothing |
+| incorrect classification | test_only_active_distress_is_pre_foreclosure, test_death_certificates_are_their_own_type_not_probate |
+| missing source identifier | test_a_row_without_a_recording_number_fails_the_run |
+| invalid parcel | test_each_reason_and_its_state, test_the_parcel_must_be_one_the_recording_names |
+| leading-zero parcel | test_a_single_short_parcel_keeps_its_leading_zero |
+| multiple parcel candidates | test_several_parcels_are_held_ambiguous_never_picked |
+| wrong county match | test_other_counties_and_types_are_never_under_it |
+| historical vs current owner | test_how_the_deed_holder_is_judged |
+| recording party mistaken for owner | test_nts_borrower_comes_from_the_grantees_not_the_trustee, test_an_agency_beside_the_defendant_never_joins_the_lead |
+| missing mailing address | test_each_reason_and_its_state |
+| PO Box mailing address | test_each_reason_and_its_state (qualified row) |
+| LLC or trust ownership | test_how_the_deed_holder_is_judged |
+| non-property document | test_scrape_keeps_one_parcel_holds_several_and_drops_none |
+| restricted court record | test_a_restricted_record_is_never_kept (King; Cowlitz reads no court source) |
+| stale tax balance | test_a_stale_listing_is_never_read_as_current |
+| trustee-sale cancellation | test_a_discontinuance_naming_an_approved_notice_cancels_it |
+| duplicate events | test_a_reindexed_notice_moves_to_its_new_id_and_is_not_staged_twice |
+| idempotent retry | test_a_lead_billed_before_the_rule_is_unchanged_and_never_billed_again |
+| batch aggregation | test_a_batch_delivers_the_complete_types_and_holds_the_incomplete_one (Asotin, shared code) |
+| quota accounting | tests/test_quota_accounting.py |
+| tenant isolation | tests/test_rls_isolation.py, test_batches_read.py |
+| export | test_the_export_puts_the_bid_in_its_own_column_never_under_balance_owed |
+| source provenance | test_approval_writes_a_cowlitz_notice_linked_to_the_recorders_viewer |
+| failure alerts | test_a_silent_source_raises_a_durable_alert |
+
+## 12. Browser QA (Playwright Chromium)
+Setup, finished and failed runs, tax, probate, auction, re-run and batch pages at 320, 375, 390, 430, 768,
+1024, 1440 and 1920 px, light and dark: 128 views, no sideways scroll or page error. One view logged a 429
+from the test's own pace. The running screen, details, search and CSV were used at 1440 or 390 px; filter and
+column menus were opened, not applied. Only the first setup step was walked.
+
+## 13 and 14. Codex
+Seven type reviews: all PASS. Final adversarial review: PASS, no Critical or High. Open Mediums: a tax parcel
+whose bid cannot be read is held and counted only in the worker log; `set-details` does not rewrite leads
+already created (0 exist).
+
+## 15 and 16. Files and branch
+23 files against main before this report. Worktree `C:/Users/micha/bl-wt/cowlitz-done`, stacked on
+`fix/cowlitz-tax-postsale-listing`. No migration. Main has moved 2 commits (Columbia tax cap), no shared file.
+
+## 17. Approvals needed
+Push and PR, merge and deploy, production notice details, tax connector, strict switch.
+
+## 18. Historical recovery
+Enter the 34 notice details, which also repairs each link. No other backfill is recommended.
+
+## 19. Remaining risks
+- Sale location is stored with the lead but not shown in the app or CSV. Trustee is in the CSV.
+- Auction runs look ahead by the length of the date window. At 90 days, 13 of the 34 live sales show.
+- With the strict switch on, most probate leads will go to review, since a decedent is often not the
+  current deed holder.
+- The recorder is slow and sometimes stalls. Runs retry, then fail visibly.
