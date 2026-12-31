@@ -43,7 +43,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
@@ -75,6 +75,9 @@ _LISTING_LINK_RE = re.compile(r'href="(/DocumentCenter/View/\d+/[^"]*Foreclosure
 _SALE_RE = re.compile(
     r"auction date for all parcels(?:,\s*except for parcels?(?: numbers?)?\s+([\w ,and]+?))?,\s*is\s+"
     r"([A-Z][a-z]+ \d{1,2}, \d{4})", re.I)
+# After the first sale (live 2026-12-31): "A second tax foreclosure auction is scheduled for
+# January 11, 2027". It covers every parcel still listed.
+_SCHEDULED_RE = re.compile(r"foreclosure auction is scheduled for\s+([A-Z][a-z]+ \d{1,2}, \d{4})", re.I)
 _UPDATED_RE = re.compile(r"Last Update\s+(\d{1,2}/\d{1,2}/\d{4})")
 _COUNT_RE = re.compile(r"Count\s*=\s*(\d+)")
 _CAUSE_RE = re.compile(r"Cause Number\s+([\w-]+)")
@@ -84,19 +87,21 @@ _AMOUNT_RE = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}", re.ASCII)
 # Digits with dots or commas that are not such a bid ("4.447.43"): printed, but unreadable.
 _AMOUNTISH_RE = re.compile(r"[\d.,]*\d[\d.,]*", re.ASCII)
 _NO_BID_YET = "Starting bid TBD"   # printed beside the parcel excepted from the sale date
-# Geometry, in PDF points, measured on the live listing (2026-11-24): a bid starts 15.8-26.7
-# right of the "Minimum Bid" header and 6.8-11.0 above its row's parcel id (same-length
-# amounts start at different x, so their right edge is not a usable alignment); the
-# property id sits 11.0 below the parcel id; the TBD note sits 14 left of the header and
-# 3.8 below the parcel id; rows are 44+ apart; the link list's ids are 16 left of the
-# Parcel/Prop ID column. Anything in the column's wider reach that is not where a bid or
+# Geometry, in PDF points, measured on the live listings (2026-11-24 and 2026-12-31): a bid
+# starts 15.8-26.7 right of the "Minimum Bid" header and from 11.0 above its row's parcel id
+# to 4.0 below it (same-length amounts start at different x, so their right edge is not a
+# usable alignment); the property id sits 9.0-11.0 below the parcel id; the TBD note sits 14
+# left of the header and 3.8 below the parcel id; rows are 44+ apart, so no amount can sit
+# in two rows' boxes; the link list's ids are 5.4-16 left of the Parcel/Prop ID column, the
+# table's own ids at most 1.3. Anything in the column's wider reach that is not where a bid or
 # the excepted parcel's note belongs fails the run.
 _BID_DX = (10.0, 35.0)
-_BID_RISE = (5.0, 13.0)
+_BID_RISE = (-6.0, 13.0)
 _COLUMN_REACH = (30.0, 80.0)
 _NOTE_REACH = 15.0
 _PROP_DROP = 15.0
 _ID_COL_TOLERANCE = 8.0
+_LINK_MARGIN = 3.0
 _GIS_LINK_RE = re.compile(r"^(\w+):\s*https://gis\.cowlitzwa\.gov/")
 
 
@@ -122,6 +127,7 @@ class Cycle:
     sale_date: date | None
     excepted: set[str] = field(default_factory=set)
     listing_url: str = ""
+    scheduled: bool = False   # the county calls the date scheduled, not tentative
 
 
 @dataclass
@@ -142,12 +148,19 @@ def newest_cycle_url(index_html: str) -> tuple[int, str]:
 
 
 def parse_cycle(page_html: str, year: int, page_url: str) -> Cycle:
-    """Sale date (and parcels excepted from it) and the listing link, or raise."""
+    """Sale date (and parcels excepted from it) and the listing link, or raise. A page that
+    states two different dates is not guessed at."""
     text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", page_html.replace("&nbsp;", " ")))
     link = _LISTING_LINK_RE.search(page_html)
     if link is None:
         raise RuntimeError(f"Cowlitz {year} foreclosure page links no property listing")
     sale = _SALE_RE.search(text)
+    scheduled = set(_SCHEDULED_RE.findall(text))
+    if len(scheduled) + (sale is not None) > 1:
+        raise RuntimeError(f"Cowlitz {year} foreclosure page states more than one auction date")
+    if scheduled:
+        return Cycle(year=year, sale_date=datetime.strptime(scheduled.pop(), "%B %d, %Y").date(),
+                     listing_url=urljoin(page_url, link.group(1)), scheduled=True)
     if sale is None:
         raise RuntimeError(f"Cowlitz {year} foreclosure page states no auction date")
     excepted = set(re.findall(r"\b(?=\w*\d)\w{5,}\b", sale.group(1) or ""))
@@ -168,7 +181,7 @@ def parse_listing(text: str, bids: dict[str, Decimal | None]) -> Listing:
         raise ValueError("Cowlitz foreclosure listing: the bids read do not cover the listed parcels")
     lines = [ln.strip() for ln in text.splitlines()]
     starts = [i for i in range(len(lines) - 1)
-              if lines[i] in links and lines[i + 1] == links[lines[i]][0]]
+              if lines[i] in links and lines[i + 1].split()[:1] == [links[lines[i]][0]]]
     stated = int(count.group(1))
     if not (len(starts) == len(links) == stated):
         raise ValueError(f"Cowlitz foreclosure listing states {stated} parcels; "
@@ -184,7 +197,9 @@ def parse_listing(text: str, bids: dict[str, Decimal | None]) -> Listing:
         raise ValueError("Cowlitz foreclosure listing: no parcel link list after the table")
     parcels = []
     for n, i in enumerate(starts):
-        block = lines[i + 2:(starts[n + 1] if n + 1 < len(starts) else tail)]
+        # The holder can start on the property id's own line (live 2026-12-31).
+        beside = lines[i + 1].partition(links[lines[i]][0])[2].strip()
+        block = [beside, *lines[i + 2:(starts[n + 1] if n + 1 < len(starts) else tail)]]
         parcels.append(_row(lines[i], links[lines[i]], block, bids[lines[i]]))
     years = {path.split("/")[0] for _p, _q, path in raw_links}
     return Listing(parcels=parcels,
@@ -218,7 +233,7 @@ def read_bids(items: list[PdfTextItem], parcels: dict[str, str],
 
     A row is the parcel id in the Parcel/Prop ID column with its property id just below
     it, between the header and the link list, on the header's page. Its bid is the one
-    entry where a bid sits: just right of the Minimum Bid header, just above the parcel id.
+    entry where a bid sits: just right of the Minimum Bid header, level with the parcel id.
     None: the entry is printed but is not a well-formed amount ("4.447.43"), so the parcel
     is held, not guessed. ValueError when the table does not reconcile: no single header,
     no link list after the table, a parcel that is not exactly one row, a row with no bid
@@ -237,14 +252,14 @@ def read_bids(items: list[PdfTextItem], parcels: dict[str, str],
         """A GIS map link labelled, left of the table's id column, by a listed parcel,
         and continued on the very next line below it (in that label's margin), which
         names the same parcel."""
-        margin = id_head.x - _ID_COL_TOLERANCE
-        labels = [i for i in page if i.text in parcels and abs(i.y - link.y) <= 1
+        margin = id_head.x - _LINK_MARGIN
+        labels = [i for i in page if i.text.rstrip(":") in parcels and abs(i.y - link.y) <= 1
                   and i.x < min(link.x, margin)]
         below = [i.y for i in page if i.y < link.y - 1]
         if not labels or not below:
             return False
         next_line = [i for i in page if abs(i.y - max(below)) <= 1 and i.x < margin]
-        return any(_parcno(label.text) in i.text for label in labels for i in next_line)
+        return any(_parcno(label.text.rstrip(":")) in i.text for label in labels for i in next_line)
 
     # ... and ends at the link list.
     link_rows = [i.y for i in page if i.text.startswith("https://gis.cowlitzwa.gov/")
@@ -305,9 +320,9 @@ def _row(parcel: str, link: tuple[str, str], block: list[str], bid: Decimal | No
     holder: list[str] = []
     situs: list[str] = []
     for ln in block:
-        if ln.startswith("Jurisdiction:") or "Bare Land" in ln:
-            if "Bare Land" in ln:
-                holder.append(ln.split("Bare Land")[0])
+        end = re.search(r"Jurisdiction:|Bare Land", ln)
+        if end:
+            holder.append(ln[:end.start()])   # a parcel with no street: the name's own line
             break
         m = _STREET_START_RE.search(" " + ln)
         if m:
@@ -356,6 +371,11 @@ def fetch_deed_holders(parcels: list[str]) -> dict[str, str]:
         raise RuntimeError("Cowlitz Assessor parcel layer did not answer")
     return {f["attributes"]["PARCNO"]: f["attributes"].get("DEED_HOLDER_NAME") or ""
             for f in data["features"]}
+
+
+def county_today(now: datetime) -> date:
+    """The county's own calendar day: in UTC the sale day ends at 4 p.m. Pacific (Codex)."""
+    return now.astimezone(_COUNTY_TZ).date()
 
 
 def build_records(cycle: Cycle, listing: Listing, today: date,
@@ -408,9 +428,10 @@ def build_records(cycle: Cycle, listing: Listing, today: date,
             "state": "WA",
             "owner_verified": True,  # Treasurer's title holder = the Assessor's deed holder
             "owner_role": "record_title_holder",
-            # The county calls its date "tentative": never presented as scheduled.
-            "foreclosure_status": ("tax_foreclosure_sale_tentative" if sale
-                                   else "tax_foreclosure_sale_date_pending"),
+            # A date the county calls "tentative" is never presented as scheduled.
+            "foreclosure_status": ("tax_foreclosure_sale_date_pending" if not sale
+                                   else "tax_foreclosure_sale_scheduled" if cycle.scheduled
+                                   else "tax_foreclosure_sale_tentative"),
             "listed_as_of": listing.last_update.strftime("%m/%d/%Y"),
             "foreclosure_minimum_bid": str(p.minimum_bid),
             "foreclosure_sale_dates": [sale.strftime("%m/%d/%Y")] if sale else [],
@@ -458,8 +479,7 @@ class CowlitzWATaxDelinquentScraper(BridgeScraper):
         listing = parse_listing(text, bids)
         holders = await asyncio.to_thread(
             fetch_deed_holders, [p.parcel for p in listing.parcels if p.minimum_bid is not None])
-        # The county's own calendar day: in UTC the sale day ends at 4 p.m. Pacific (Codex).
-        records, skipped = build_records(cycle, listing, datetime.now(_COUNTY_TZ).date(), holders)
+        records, skipped = build_records(cycle, listing, county_today(datetime.now(UTC)), holders)
         _logger.info("Cowlitz tax foreclosure %d: %d listed (updated %s), %d leads, skipped %s",
                      year, len(listing.parcels), listing.last_update, len(records), skipped)
         if self.on_progress:
