@@ -19,6 +19,30 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-31 — Cowlitz: completion pass, local only
+
+**Built / Shipped:** nothing shipped. Branch `feat/cowlitz-completion`: each recorder document opens in its
+own session with paced retries; `cowlitz_strict_v1` behind a switch that is off; filings with no indexed
+parcel held and counted; trustee and sale location kept at approval; notice links by recording name; the
+second tax auction read. Report in `tasks/cowlitz-wa-seven.md`.
+
+**Tried / Decided:** recovering a parcel from the legal description was measured and dropped. The index gives
+only section, township and range, and 0 of 19 sections hold one parcel. The tax connector stays off.
+
+**Failed / Blocked:** divorce (clerk registration, GR 31) and code violation (complaint forms only) are still
+blocked. One unrelated log-capture test fails inside a full run and passes alone.
+
+**Caught & fixed:** Playwright timeouts were not retried; PDFs were abandoned at 120 s while the portal's queue
+served one at 129 s; a row with no recording number was accepted; a foreclosure deed counted as distress.
+
+**Pending / Handoff:** owner approval to push, merge and deploy; operator entry of trustee and location on 34
+notices (15 have dead links); tax connector before the January 11, 2027 auction.
+
+**Facts learned:** the portal runs one session's requests one at a time. Recorder ids change on a re-index and
+names do not. Auction runs look ahead by the window's length, not its dates.
+
+---
+
 ## 2026-12-31 — Clark: an owner check, off by default
 
 **Built:** no migration, behind `CLARK_STRICT_QUALIFICATION` and `CLARK_STRICT_LATE_DELIVERY_ENABLED` (both off). A new Clark lead is delivered and billed only when the county's page for its own parcel names a matching owner. A death filing accepts any owner on record. Clark leads no longer fill "heirs". Unused Clark tax and divorce mappings and a dead scraper class are gone.
