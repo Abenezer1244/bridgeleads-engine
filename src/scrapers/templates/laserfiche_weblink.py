@@ -54,6 +54,9 @@ _LISTING_TIMEOUT_S = 30
 # Pause before asking again, times the attempt: the portal's bad spells last longer than a
 # polite delay, so tries a second apart all land in the same one.
 _RETRY_PAUSE_S = 10
+# The portal queues each PDF it makes: NTS 3799007 waited 123 s at 0% and was served at
+# 129 s (live 2026-12-31). The crawl's own deadline still bounds the run.
+_PDF_WAIT_S = 300
 
 _DOC_TYPE_MAP = {
     # Bare "ESTATE" is excluded — it whole-word-matches "REAL ESTATE
@@ -825,7 +828,7 @@ class LaserficheWebLinkScraper(BridgeScraper):
             try:
                 await self.page.locator("#STR_DOWNLOAD_PDF").click()
                 await self.page.get_by_role("button", name="Download & Print").click()
-                url = await asyncio.wait_for(found, timeout=120)
+                url = await asyncio.wait_for(found, timeout=_PDF_WAIT_S)
             except Exception as exc:
                 raise self._fail(f"AFN {afn}: PDF not served ({type(exc).__name__})") from exc
             finally:

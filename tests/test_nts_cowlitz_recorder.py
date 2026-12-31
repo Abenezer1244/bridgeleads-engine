@@ -506,6 +506,10 @@ def test_the_pdf_url_is_taken_from_the_request_not_a_download_event():
     assert 'context.route("**/PDF10/**"' in src and "await route.abort()" in src
     assert 'context.unroute("**/PDF10/**"' in src
     assert "read_recorder_pdf" in src     # the capped, same-origin refetch is unchanged
+    # The portal queues the PDFs it makes: 3799007 was served after 129 s (live 2026-12-31).
+    from src.scrapers.templates import laserfiche_weblink
+
+    assert "timeout=_PDF_WAIT_S" in src and laserfiche_weblink._PDF_WAIT_S >= 240
 
 
 def test_the_review_cli_reviews_a_cowlitz_notice_in_cowlitz(tmp_path, capsys, monkeypatch):
