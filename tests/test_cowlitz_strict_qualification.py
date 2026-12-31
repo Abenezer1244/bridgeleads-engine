@@ -363,6 +363,15 @@ def test_a_held_lead_is_delivered_and_billed_once_by_a_later_complete_run(county
     assert (_job(third).billed_count or 0) == 0 and _used(user) == 1
 
 
+def test_a_copy_of_a_held_lead_is_held_not_already_delivered(county):
+    pin, user = _pin(), county.user()
+    county.answers[pin] = ["BUYER BRENDA"]
+    record = {"property_address": "11 COPY ST"}
+    county.run("pre_foreclosure", [_filing(pin, "DOE JANE", **record)], user=user)
+    again = county.run("pre_foreclosure", [_filing(pin, "DOE JANE", **record)], user=user)
+    assert _used(user) == 0 and _rows(again)[pin]["delivery_excluded_reason"] == "not_qualified"
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_an_assessor_that_does_not_answer(county, monkeypatch, enabled):
     """Under the rule the run fails unbilled; with the switch off it is not asked at all."""

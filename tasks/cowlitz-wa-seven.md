@@ -356,3 +356,19 @@ Enter the 34 notice details, which also repairs each link. No other backfill is 
 - With the strict switch on, most probate leads will go to review, since a decedent is often not the
   current deed holder.
 - The recorder is slow and sometimes stalls. Runs retry, then fail visibly.
+
+## 20. Extra checks after the owner's approval (2026-12-31)
+
+- **Strict rule on live county data (local stack, switch on):** 21 leads judged across the five types, 5 qualified,
+  5 billed. The SQL and Python rules never disagreed. Re-runs billed nothing.
+- **Why the switch stays off:** two held foreclosure borrowers look like the real owner: one name is misspelled in
+  the index, the other lists its parts in a different order. Both are held as `owner_conflict`.
+- **Pre-foreclosure:** 12/09 to 12/11 found 4 filings, and the second run billed 0.
+- **Browser:** all four setup steps at 390 and 1440 px; the absentee filter, a column hide and the sort applied.
+- **Tax dry run:** the county lists 2 parcels, 2 read, both holders match the Assessor. Sale January 11, 2027.
+- **Merges with main:** Clark's and Columbia's strict rules touch the same files. The second merge had dropped
+  Cowlitz from the step that holds a copy of a held lead. It is restored, with a test that fails without it.
+  Codex passed both merges.
+- **Tests:** full suite on the Clark merge: 11 failures, 9 of which pass alone. The 2 row-level-security ones needed
+  a grant the extra local databases lacked and pass on the usual one. After the Columbia merge, 2,435 related
+  tests pass.
