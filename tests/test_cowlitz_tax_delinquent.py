@@ -301,6 +301,15 @@ def test_a_page_with_two_auction_dates_is_refused(extra):
         ctd.parse_cycle(_SECOND_PAGE + extra, 2026, "https://www.co.cowlitz.wa.us/3324/2026-Foreclosure")
 
 
+def test_a_page_with_two_tentative_dates_is_refused():
+    line = "<p>The tentative auction date for all parcels, is {}, 2026.</p>"
+    page = _SECOND_PAGE.replace("is scheduled for", "was held after")
+    once = page + line.format("December 7") * 2                    # the same date twice is one date
+    assert ctd.parse_cycle(once, 2026, "https://x/2026").sale_date == date(2026, 12, 7)
+    with pytest.raises(RuntimeError, match="more than one auction date"):
+        ctd.parse_cycle(page + line.format("December 7") + line.format("December 14"), 2026, "https://x/2026")
+
+
 def test_the_second_auctions_parcels_are_leads_until_its_sale_day_is_over():
     parcels = {"080980081": "3031306", "EF2102003": "5966566"}
     items = [i for i in _second_items() if not i[2].startswith("080980081: ")] + [(46.8, 343.3, "080980081")]
