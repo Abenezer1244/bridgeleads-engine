@@ -20,7 +20,7 @@ import pytest
 from sqlalchemy import text
 
 from src.api.lead_actionability import DELIVERY_EXCLUDED_KEY, NOT_QUALIFIED, OVER_QUOTA
-from src.api.lead_qualification import HOLD_KEY, POLICY_CODE_VIOLATION
+from src.api.lead_qualification import FOUR_FIELD_COUNTIES, HOLD_KEY, POLICY_CODE_VIOLATION
 from src.db.models import DialerDelivery, Job, PendingSkipTraceRow, Result, ScraperConfig
 from src.db.session import system_sync_session
 from src.workers import data_quality as dq
@@ -503,18 +503,21 @@ async def test_a_snohomish_strict_row_left_unheld_is_a_breach_and_unstamped_is_n
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("record_type", ["probate", "pre_foreclosure", "trustee_sale", "tax_delinquent"])
-async def test_an_asotin_strict_row_left_unheld_is_a_breach(db, business_user, record_type):
-    from src.api.lead_qualification import POLICY_ASOTIN_STRICT, stamp
+@pytest.mark.parametrize(("county", "policy", "record_type"), [
+    (county, policy, t) for county, (policy, types) in FOUR_FIELD_COUNTIES.items() for t in types])
+async def test_a_four_field_strict_row_left_unheld_is_a_breach(
+        db, business_user, county, policy, record_type):
+    from src.api.lead_qualification import stamp
 
     cfg = await _config(db, business_user, record_type=record_type)
-    await db.execute(text("UPDATE scraper_configs SET county = 'asotin' WHERE id = :i"), {"i": cfg.id})
+    await db.execute(text("UPDATE scraper_configs SET county = :c WHERE id = :i"),
+                     {"i": cfg.id, "c": county})
     await db.commit()
     job = await _job(db, business_user, cfg)
     row = {"party_name": "JANE DOE", "parcel_id": "10040300100010000",
            "property_address": "1 STRICT AVE, CLARKSTON, WA 99403",
            "mailing_address": "PO BOX 1, CLARKSTON, WA 99403",
-           "enrichment_data": stamp({}, POLICY_ASOTIN_STRICT)}
+           "enrichment_data": stamp({}, policy)}
     short = {**row, "mailing_address": None}
     await _row(db, job, business_user.id, row)                                    # qualified: fine
     await _row(db, job, business_user.id, short, mark=NOT_QUALIFIED)              # held: fine

@@ -29,7 +29,7 @@ from src.api.lead_actionability import withheld_sql
 from src.api.lead_qualification import (
     ASOTIN_STRICT_TYPES,
     POLICY_ASOTIN_STRICT,
-    asotin_strict_applies,
+    four_field_policy,
     is_qualified,
     qualification_reasons,
     qualification_state,
@@ -476,13 +476,13 @@ def test_a_batch_delivers_the_complete_types_and_holds_the_incomplete_one(county
 
 def test_the_policy_is_asotins_alone():
     for record_type in _TYPES:
-        assert asotin_strict_applies("asotin", record_type, "WA")
-        assert asotin_strict_applies(" Asotin ", record_type, "wa")
+        assert four_field_policy("asotin", record_type, "WA") == POLICY_ASOTIN_STRICT
+        assert four_field_policy(" Asotin ", record_type, "wa") == POLICY_ASOTIN_STRICT
         for other in ("king", "columbia", "garfield", "", None):
-            assert not asotin_strict_applies(other, record_type, "WA")
-        assert not asotin_strict_applies("asotin", record_type, "ID")
+            assert four_field_policy(other, record_type, "WA") != POLICY_ASOTIN_STRICT
+        assert four_field_policy("asotin", record_type, "ID") is None
     for other in ("code_violation", "divorce", "death_certificate"):
-        assert not asotin_strict_applies("asotin", other, "WA")
+        assert four_field_policy("asotin", other, "WA") is None
 
 
 _GOOD = {"party_name": "DOE, ADA M", "parcel_id": _PACS_PARCEL,

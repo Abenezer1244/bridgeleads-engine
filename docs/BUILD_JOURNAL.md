@@ -19,6 +19,22 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-31 — Columbia: billed leads were hidden, and incomplete ones are now held
+
+**Built:** PR 759 exempts Columbia tax leads from the 18-month cap (owner decision, as Asotin). Branch `feat/columbia-strict-hold` adds `columbia_strict_v1`: a probate, pre-foreclosure, death certificate or tax lead missing its owner, parcel, property or mailing address is held before billing. Incomplete tax parcels are normally left out earlier, by the tax reader, so they never appear as held; the hold is their second line of defence. One county map now drives Asotin and Columbia. No migration. Report: `docs/audits/columbia-wa-seven-type-report.md`.
+
+**Correction:** earlier entries say 68 Columbia leads were delivered. All 68 were billed to an internal admin account, but the cap hid 22, and would have hidden all 68 from 2027-01-01 UTC.
+
+**Tried / Decided:** a separate policy name, not Asotin's, so a held row says which county's rule held it. Ferry shares the tax reader and was left as it is.
+
+**Failed / Blocked:** six of seven types stay unavailable. iDocMarket, the Dayton Chronicle and wapublicnotices.com bar automated collection; GR 31 and the health department bar using bulk records to contact people; no code-violation list exists. The first cap test stopped at the reader and never proved billing; Codex caught it.
+
+**Pending / Handoff:** a read-only production check after 2027-01-01 UTC, and the strict-hold and website pull requests.
+
+**Facts learned:** a parcel owing only this year's tax becomes a lead when its page is first read in the new year, so Columbia's count should climb from 65 to about 144 over the first days of January. The recorder index prints no parcel, so even with permission its leads would be held until a parcel can be found. A local UI rig needs the `scrape-priority` queue and the batch completion sweep.
+
+---
+
 ## 2026-12-31 — Clark: an owner check, off by default
 
 **Built:** no migration, behind `CLARK_STRICT_QUALIFICATION` and `CLARK_STRICT_LATE_DELIVERY_ENABLED` (both off). A new Clark lead is delivered and billed only when the county's page for its own parcel names a matching owner. A death filing accepts any owner on record. Clark leads no longer fill "heirs". Unused Clark tax and divorce mappings and a dead scraper class are gone.
