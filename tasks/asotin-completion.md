@@ -28,6 +28,12 @@ one address, or no owner, can be delivered and billed.
 - [x] The Asotin tax reader applies the 18-month recency cap: it billed leads the site hides.
 - [x] Owner decision 2026-12-31: Asotin is exempt from that cap (`TAX_CAP_EXEMPT_SOURCES`); the drop stays as a safeguard.
 
+## False-zero guard for the tax crawl (branch `feat/asotin-tax-false-zero-guard`)
+- [x] `pacs_tax_crawler.py`: a zero is stored only between two parcels showing debt; alert.
+- [x] Codex on the plan: NO-GO on retrying unproven parcels first (starvation). Kept, because in
+      an outage no parcel can be proven, and afterwards the oldest are read first (tested).
+      Adopted: any parcel showing debt is proof; known debtors never come from the batch.
+
 ## Phase 3: website (bridgeleads-web, `feat/asotin-lis-pendens-copy`)
 - [x] Lis pendens wording on the county page, title and selection chip.
 - [x] Held Asotin records no longer promise automatic delivery.
