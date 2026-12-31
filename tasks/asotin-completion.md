@@ -26,6 +26,7 @@ one address, or no owner, can be delivered and billed.
       CSV with a formula in a field, verified zero, source failure unbilled, batch run.
 
 - [x] The Asotin tax reader applies the 18-month recency cap: it billed leads the site hides.
+- [x] Owner decision 2026-12-31: Asotin is exempt from that cap (`TAX_CAP_EXEMPT_SOURCES`); the drop stays as a safeguard.
 
 ## Phase 3: website (bridgeleads-web, `feat/asotin-lis-pendens-copy`)
 - [x] Lis pendens wording on the county page, title and selection chip.
@@ -40,5 +41,5 @@ one address, or no owner, can be delivered and billed.
 - [x] Codex: plan, phase 1 (one Medium, one Low, both fixed), final diff and security (GO, none open).
 
 ## Review
-Handed to the owner: public county count, tax cap exemption, Tribune access, reCAPTCHA solving,
+Handed to the owner: public county count, Tribune access, reCAPTCHA solving,
 push / merge / deploy. Columbia and Ferry share the tax reader and need the same cap check.
