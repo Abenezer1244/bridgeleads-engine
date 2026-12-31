@@ -48,6 +48,7 @@ from sqlalchemy import text
 
 from src.api.lead_actionability import delivery_excluded_sql, not_qualified_excluded_sql
 from src.api.lead_qualification import (
+    CLARK_STRICT_TYPES,
     FOUR_FIELD_COUNTIES,
     HOLD_KEY,
     OWNER_SOURCE_BY_SOURCE,
@@ -104,6 +105,7 @@ _FOUR_FIELD_JOBS = " OR ".join(
     f"(lower(btrim(sc.county)) = '{county}' AND upper(btrim(sc.state)) = 'WA' "
     f"AND sc.record_type IN ({', '.join(repr(t) for t in types)}))"
     for county, (_policy, types) in FOUR_FIELD_COUNTIES.items())
+_CLARK_TYPES = ", ".join(repr(t) for t in CLARK_STRICT_TYPES)
 _SNOHOMISH_TYPES = ", ".join(repr(t) for t in (*SNOHOMISH_NTS_TYPES, SNOHOMISH_TAX_TYPE))
 # The monitor judges finished runs by TODAY's rule. snohomish_v1 counted an all-UNKNOWN
 # address as present until 2026-12-01 (owner decision that day), so a Snohomish run is
@@ -116,7 +118,9 @@ _POLICY_JOBS = ("JOIN jobs j ON j.id = r.job_id "
                 "(sc.record_type = 'code_violation' OR (lower(btrim(sc.county)) = 'snohomish' "
                 f"AND sc.record_type IN ({_SNOHOMISH_TYPES}) "
                 "AND j.started_at >= :snoho_rule_at) "
-                f"OR {_FOUR_FIELD_JOBS})")
+                f"OR {_FOUR_FIELD_JOBS} "
+                "OR (lower(btrim(sc.county)) = 'clark' AND upper(btrim(sc.state)) = 'WA' "
+                f"AND sc.record_type IN ({_CLARK_TYPES})))")
 # Held at delivery: the hold mark, or (live) an unqualified snohomish_v1 prior-run copy,
 # which the hold step never marks but the Held back tab lists (Codex 2c).
 _HELD_OR_STRICT_COPY = (

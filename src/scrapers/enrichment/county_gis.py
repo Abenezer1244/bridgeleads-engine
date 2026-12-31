@@ -1011,6 +1011,7 @@ def batch_enrich_parcels_gis(
                 row["mailing_address"] = answer.mailing_address
                 # The assessor's current owner, when the source names it (PACS).
                 row["owner_name"] = getattr(answer, "owner_name", None)
+                row["owner_of_record"] = getattr(answer, "owner_of_record", None)
                 row["mailing_source"] = _BULK_MAILING_SOURCES[county_key]
                 row["mailing_role"] = answer.role
                 row["mailing_revision"] = answer.revision

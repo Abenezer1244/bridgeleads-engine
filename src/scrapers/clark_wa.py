@@ -51,8 +51,6 @@ _DOC_TYPES = {
     "probate": ["DEATH CERTIFICATE", "LACK OF PROBATE AFFIDAVIT", "TRANSFER ON DEATH DEED", "WILL"],
     "pre_foreclosure": ["NOTICE OF TRUSTEE SALE", "LIS PENDENS", "NOTICE OF DEFAULT",
                          "NOTICE OF FORECLOSURE", "FORECLOSURE", "TRUSTEES SALE"],
-    "divorce": ["DISSOLUTION", "DIVORCE"],
-    "tax_delinquent": ["CERTIFICATE OF DELIQUENCY", "CERTIFICATE OF SALE", "FEDERAL TAX LIEN"],
     # Recorded copies filed against a property (code DEATH), not the vital-records index.
     "death_certificate": ["DEATH CERTIFICATE"],
 }
@@ -73,8 +71,6 @@ _DOC_TYPE_CHECKBOX_VALUES = {
     # 6 months — real trustee-sale leads are coded NTS/167), so adding it recovers no
     # leads today but keeps the set complete if Clark ever files under TRSL.
     "pre_foreclosure": ["167", "129", "166", "157", "93", "257"],
-    "divorce": ["68", "71"],                        # DISSOLUTION, DIVORCE
-    "tax_delinquent": ["97"],                       # FEDERAL TAX LIEN
     "death_certificate": ["62"],                    # DEATH CERTIFICATE
 }
 
@@ -82,18 +78,13 @@ _DOC_TYPE_CHECKBOX_VALUES = {
 # AUTHORITATIVE "what Clark actually selects/collects" map: the portal filters
 # server-side by the selected codes, so collection_scope() derives display from
 # these IDs (NOT the broader client-side _DOC_TYPES allowlist, which can list
-# types that are never selected — e.g. tax selects only 97/FEDERAL TAX LIEN).
+# types that are never selected).
 _CHECKBOX_DOC_LABELS = {
     "62": "DEATH CERTIFICATE", "316": "LACK OF PROBATE AFFIDAVIT",
     "340": "TRANSFER ON DEATH DEED", "278": "WILL",
     "167": "NOTICE OF TRUSTEE SALE", "129": "LIS PENDENS", "166": "NOTICE OF DEFAULT",
     "157": "NOTICE OF FORECLOSURE", "93": "FORECLOSURE", "257": "TRUSTEES SALE",
-    "97": "FEDERAL TAX LIEN",
-    "68": "DISSOLUTION", "71": "DIVORCE",
 }
-
-# Record types where records don't have parcel IDs (e.g., divorce, probate)
-_NO_PID_RECORD_TYPES = {"divorce"}
 
 add_scrape_domain("e-docs.clark.wa.gov")
 
@@ -208,9 +199,11 @@ class ClarkWAScraper(BridgeScraper):
     def __init__(self, record_type: str = "probate", doc_types: list[str] | None = None):
         super().__init__()
         self._record_type = record_type
-        self._doc_types = _DOC_TYPES.get(record_type, _DOC_TYPES["probate"])
-        self._checkbox_values = _DOC_TYPE_CHECKBOX_VALUES.get(record_type, [])
-        self._skip_pid = record_type in _NO_PID_RECORD_TYPES
+        if record_type not in _DOC_TYPES:
+            # Never fall back to another type's filings.
+            raise ValueError(f"Clark recorder has no {record_type} documents")
+        self._doc_types = _DOC_TYPES[record_type]
+        self._checkbox_values = _DOC_TYPE_CHECKBOX_VALUES[record_type]
         # Phase B: narrow to an explicit pre-foreclosure doc-type selection. Clark
         # filters server-side by checkbox CODE, so narrow self._checkbox_values to the
         # selected codes; ALSO narrow the client-side defense-in-depth allowlist
@@ -536,12 +529,12 @@ class ClarkWAScraper(BridgeScraper):
             # Every labelled parcel, in order, deduped. A deed can cover several; the
             # first stays the lead's parcel and the rest are kept as provenance.
             parcel_ids = list(dict.fromkeys(_PID_PATTERN.findall(legal)))
-            if not parcel_ids and not self._skip_pid:
+            if not parcel_ids:
                 dropped_no_pid += 1
                 continue
 
             record = ScrapedRecord()
-            record.parcel_id = parcel_ids[0] if parcel_ids else None
+            record.parcel_id = parcel_ids[0]
             # Party names: normalize stacked owners (nameSeperator div) -> " / "
             grantor = normalize_party_text(item.get("grantor"))
             grantee = normalize_party_text(item.get("grantee"))
@@ -558,13 +551,13 @@ class ClarkWAScraper(BridgeScraper):
                 oriented = orient_pre_foreclosure_party(grantor, grantee)
                 if oriented is None:
                     continue
-                grantor, grantee = oriented
+                grantor = oriented[0]
             elif self._record_type in ("probate", "death_certificate"):
                 # Death certs index the issuing agency / filing state as grantor,
                 # with the DECEDENT as grantee; promote the decedent and strip
                 # "Estate of" captions. No-op when grantor is already the decedent
                 # (Clark is mostly TOD deeds, whose grantor is a live owner).
-                grantor, grantee = orient_probate_party(grantor, grantee, doc_type)
+                grantor = orient_probate_party(grantor, grantee, doc_type)[0]
                 if not grantor:
                     # Guard #2: both sides were a filing agency / recorder
                     # placeholder, so there is no decedent. The append gate below
@@ -573,7 +566,8 @@ class ClarkWAScraper(BridgeScraper):
                     continue
 
             record.party_name = grantor
-            record.heirs = grantee
+            # ``heirs`` stays empty: the recorder's other party is a beneficiary, a filer, a
+            # lender or a trustee, and nothing on the filing proves an heir (owner, 2026-12-31).
             record.doc_type = doc_type
             # Real property legal description (the same text we parsed the PID from),
             # NOT the recording number — recNum is kept in enrichment_data below.

@@ -65,7 +65,9 @@ from src.api.lead_actionability import (
     not_privacy_suppressed_sql,
 )
 from src.api.lead_qualification import (
+    EVIDENCE_KEY,
     FOUR_FIELD_POLICIES,
+    POLICY_CLARK_STRICT,
     POLICY_CODE_VIOLATION,
     POLICY_KEY,
     POLICY_KING_STRICT,
@@ -78,7 +80,7 @@ from src.config import settings
 from src.config.constants import API_TRIGGER
 from src.scrapers.king_tax_state import SOURCE as KING_TAX_SOURCE
 from src.utils.logger import setup_logger
-from src.workers import king_owner_evidence
+from src.workers import clark_owner_evidence, king_owner_evidence
 from src.workers.tasks_helpers import claim_scope, king_filings
 from src.workers.tasks_helpers.king_filings import NEW_FILING, RULE_KEY
 
@@ -133,11 +135,11 @@ _STATEMENT_TIMEOUT_MS = 10000
 #     weak claim released by dedup) are never delivered late: there is no property to bill once.
 _HELD_CV = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
             f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
-# Never a snohomish_v1 or king_strict_v1 row: its policy's own late release decides those
+# Never a snohomish_v1, king_strict_v1 or clark_strict_v1 row: its policy's own late release decides those
 # (phase 2d); never an Asotin or Columbia row (FOUR_FIELD_POLICIES), which only a later complete run delivers; and a no-address mark on one must not deliver it under this rule (Codex 2b-ii).
 _HELD_NO_ADDRESS = (f"r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}' "
                     f"AND COALESCE(r.enrichment_data->>'{POLICY_KEY}', '') "
-                    f"NOT IN ({', '.join(repr(p) for p in (POLICY_SNOHOMISH, POLICY_KING_STRICT, *FOUR_FIELD_POLICIES))})")
+                    f"NOT IN ({', '.join(repr(p) for p in (POLICY_SNOHOMISH, POLICY_KING_STRICT, POLICY_CLARK_STRICT, *FOUR_FIELD_POLICIES))})")
 # A Snohomish row snohomish_v1 held (any of its record types): qualified_sql decides it.
 _HELD_SNOHOMISH = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
                    f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
@@ -150,9 +152,17 @@ _HELD_KING_TAX = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_TAX_OWNER
 _HELD_KING_STRICT = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_KING_STRICT}' "
                      f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' "
                      f"IN ('{NOT_QUALIFIED}', '{NO_ADDRESS}')")
+#   * a Clark row clark_strict_v1 held (whichever mark it carries), once its owner is verified
+#     and both addresses are known (CLARK_STRICT_LATE_DELIVERY_ENABLED). The verdict must be
+#     recent when it is charged (:ck_since); an expired one is asked again by the recovery tick.
+_HELD_CLARK_STRICT = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_CLARK_STRICT}' "
+                      f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' "
+                      f"IN ('{NOT_QUALIFIED}', '{NO_ADDRESS}')")
+_CLARK_FRESH = (f"COALESCE(r.enrichment_data->'{EVIDENCE_KEY}'->>'observed_at', '') COLLATE \"C\" "
+                f"> CAST(:ck_since AS text)")
 _NOT_LATE = f"(r.enrichment_data -> '{LATE_KEY}') IS NULL"
 _HELD = (f"({_HELD_CV} OR {_HELD_NO_ADDRESS} OR {_HELD_SNOHOMISH} OR {_HELD_KING_TAX} "
-         f"OR {_HELD_KING_STRICT}) "
+         f"OR {_HELD_KING_STRICT} OR {_HELD_CLARK_STRICT}) "
          f"AND {_NOT_LATE}")
 # The column is json. A document jsonb would reject (a \u0000 escape, a number past
 # numeric's range) makes every json -> / ->> on it raise, and would fail the jsonb write
@@ -202,6 +212,7 @@ def _eligible(record_type: str) -> str:
             f"AND ((CAST(:cv_on AS boolean) AND {record_type} = 'code_violation' AND {_HELD_CV}) "
             f"  OR (CAST(:kt_on AS boolean) AND {record_type} = 'tax_delinquent' AND {_HELD_KING_TAX}) "
             f"  OR (CAST(:ks_on AS boolean) AND {_HELD_KING_STRICT}) "
+            f"  OR (CAST(:ck_on AS boolean) AND {_HELD_CLARK_STRICT} AND {_CLARK_FRESH}) "
             f"  OR (CAST(:na_on AS boolean) AND {record_type} <> 'code_violation' "
             f"      AND {_HELD_NO_ADDRESS} AND {address_actionable_sql('r')}) "
             f"  OR (CAST(:sn_on AS boolean) AND {_HELD_SNOHOMISH}))")
@@ -335,6 +346,8 @@ def _rule_params() -> dict:
             "na_on": bool(settings.NO_ADDRESS_LATE_DELIVERY_ENABLED),
             "sn_on": bool(settings.SNOHOMISH_LATE_DELIVERY_ENABLED),
             "ks_on": bool(settings.KING_STRICT_LATE_DELIVERY_ENABLED),
+            "ck_on": bool(settings.CLARK_STRICT_LATE_DELIVERY_ENABLED),
+            "ck_since": clark_owner_evidence.fresh_since(),
             "kf_on": bool(settings.KING_FILING_ID_DEDUP),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date())}
 
@@ -353,12 +366,12 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
         raise
     except Exception as exc:  # noqa: BLE001 -- those rows stay hidden and are asked again next tick
         _logger.warning("Filings waiting on another run not settled: %s", type(exc).__name__)
-    if not any(switches[s] for s in ("cv_on", "na_on", "sn_on", "kt_on", "ks_on")):
+    if not any(switches[s] for s in ("cv_on", "na_on", "sn_on", "kt_on", "ks_on", "ck_on")):
         # No new delivery or charge; rows already delivered still get their contact
         # request, dialer decision and notice below (Codex, phase 2).
         stats["skipped"] = ("CV_LATE_DELIVERY_ENABLED, NO_ADDRESS_LATE_DELIVERY_ENABLED, "
-                            "SNOHOMISH_LATE_DELIVERY_ENABLED, KING_TAX_LATE_DELIVERY_ENABLED "
-                            "and KING_STRICT_LATE_DELIVERY_ENABLED "
+                            "SNOHOMISH_LATE_DELIVERY_ENABLED, KING_TAX_LATE_DELIVERY_ENABLED, "
+                            "KING_STRICT_LATE_DELIVERY_ENABLED and CLARK_STRICT_LATE_DELIVERY_ENABLED "
                             "are off")
         return {**stats, **_after_delivery()}
     from src.privacy.authorize import RuleSnapshotError, load_rule_snapshot
@@ -842,10 +855,10 @@ def _deliver_one(db, row, privacy, switches, fresh_tax=None) -> str:
                            # hold, or the qualification policy that held it (code
                            # violations, snohomish_v1 or king_tax_owner_v1), read from
                            # the locked row.
-                           "policy": (NO_ADDRESS if locked.held == NO_ADDRESS and locked.policy != POLICY_KING_STRICT
+                           "policy": (NO_ADDRESS if locked.held == NO_ADDRESS and locked.policy not in (POLICY_KING_STRICT, POLICY_CLARK_STRICT)
                                       else locked.policy
                                       if locked.policy in (POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER,
-                                                       POLICY_KING_STRICT)
+                                                       POLICY_KING_STRICT, POLICY_CLARK_STRICT)
                                       else POLICY_CODE_VIOLATION),
                            # Announced by notify_late_deliveries, exactly once.
                            "notified": False}}

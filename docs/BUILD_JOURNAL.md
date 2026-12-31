@@ -29,9 +29,21 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 **Failed / Blocked:** six of seven types stay unavailable. iDocMarket, the Dayton Chronicle and wapublicnotices.com bar automated collection; GR 31 and the health department bar using bulk records to contact people; no code-violation list exists. The first cap test stopped at the reader and never proved billing; Codex caught it.
 
-**Pending / Handoff:** a read-only production check after 2027-01-01 UTC, and owner approval for the strict-hold and website branches.
+**Pending / Handoff:** a read-only production check after 2027-01-01 UTC, and the strict-hold and website pull requests.
 
 **Facts learned:** a parcel owing only this year's tax becomes a lead when its page is first read in the new year, so Columbia's count should climb from 65 to about 144 over the first days of January. The recorder index prints no parcel, so even with permission its leads would be held until a parcel can be found. A local UI rig needs the `scrape-priority` queue and the batch completion sweep.
+
+---
+
+## 2026-12-31 — Clark: an owner check, off by default
+
+**Built:** no migration, behind `CLARK_STRICT_QUALIFICATION` and `CLARK_STRICT_LATE_DELIVERY_ENABLED` (both off). A new Clark lead is delivered and billed only when the county's page for its own parcel names a matching owner. A death filing accepts any owner on record. Clark leads no longer fill "heirs". Unused Clark tax and divorce mappings and a dead scraper class are gone.
+
+**Tried / Decided:** the owner is judged in memory and only the verdict is kept, so there is no owner-name table to protect or erase. The first plan had one.
+
+**Caught & fixed:** Codex: the late-delivery switch alone stored verdicts on rows outside the policy. Browser check: the web app hides an error over 160 characters, so a held run said "try running the scraper again".
+
+**Facts learned:** a page check can pass with a pop-up covering the page; assert that no dialog is open. `test_rls_isolation.py` leaves its role's grants in the first database it runs in, and `test_shared_scrape.py` then fails there.
 
 ---
 

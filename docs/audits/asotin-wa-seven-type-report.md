@@ -44,6 +44,20 @@ Production, read-only, 2026-12-30, parcels owing prior-year tax by oldest unpaid
 
 Columbia and Ferry use the same reader. They are outside this work and unchanged; they need the same check.
 
+## Tax delinquent: false zeros in the crawl, and the guard against them
+
+Asotin's tax pages read as owing $0 for every parcel for a stretch that ended about 2026-12-28 16:00 UTC, and the crawl stored that as paid. The health checks show parcels with prior-year debt falling and coming back as parcels were read again:
+
+| Check (UTC) | 12-26 | 12-27 | 12-28 | 12-30 | 12-31 early | 12-31 19:06 |
+|---|---|---|---|---|---|---|
+| Parcels | 89 | 72 | 9 | 53 | 111 | 151 |
+
+So the counts in the section above were too low. The effect was missing leads; no false debt was seen. The coverage check counts a $0 answer as a good read, so it stayed healthy. The faulty page was not kept and the site reads normally again, so why it showed zero is not known.
+
+**Guard (Asotin only).** Each pass also asks parcels already known to owe prior-year tax: one first, then one after every 25 parcels, as far as the pass's 20 minutes reach. "Owes nothing" or "not found" is stored only when a parcel showing debt was read before it and after it in the same pass. Otherwise the earlier answer stays with its old date, and the parcel is asked again first. If at least three known debtors read as zero and nothing in the pass owes, an alert is sent. An outage longer than the 10-day limit makes a run fail instead of returning a short list.
+
+Cost: about 6 of the 140 reads in a pass go to known debtors, and up to 25 at its end wait for the next pass. A full cycle goes from about 4 days to under 5, inside the 10-day limit.
+
 ## Each type in detail
 
 ### Tax delinquent
