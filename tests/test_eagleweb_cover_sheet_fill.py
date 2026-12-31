@@ -110,3 +110,69 @@ def test_prefix_results_need_a_complete_grid_and_one_match():
     # A malformed id cell is never turned into a parcel (Codex).
     bad = page.replace(">131073011125003<", ">131073011X125003<")
     assert bad != page and parse_prefix_results(bad, "1310730111")[0] == "unparsed"
+
+
+# ── an index row that names several parcels ─────────────────────────────────
+
+# The legal text of 2026-024216 as Benton's index prints it: a lis pendens over several parcels.
+_SEVERAL = ("Rec: 08/14/2026 Lot GOVT 5 Section: 2 Township: 8 Range: 24  Parcel: 1028...,  Section: 28 "
+            "Township: 9 Range: 24  Parcel: 128944000005000 ,  Section: 27 Township: 9 Range: 24  Parcel:  ")
+
+
+async def _read_index(summary: str, record_type: str):
+    async def evaluate(_js):
+        return {"results": [{"desc": "Lis Pendens 2026-024216", "summary": summary + " Grantor: DOE, JANE",
+                             "summaryHtml": "", "detailHref": "", "parcel": "", "attachHref": ""}],
+                "shown": 1, "signature": "x"}
+
+    scraper = _scraper(record_type)
+    scraper.page = SimpleNamespace(evaluate=evaluate, url=_BENTON)
+    [row] = await scraper._extract_page()
+    return scraper, row
+
+
+@pytest.mark.parametrize("text, named", [
+    (_SEVERAL, ["128944000005000", "1028"]),
+    ("Lot 1 Parcel: 121804010269001 , Lot 4 Parcel: 121804000020004", ["121804010269001", "121804000020004"]),
+    # One parcel printed twice, once cut short, and a second lot with a blank parcel.
+    ("Parcel: 1209810..., Lot 8 Parcel: , Parcel: 120981020003007", ["120981020003007"]),
+    ("Lot 14 Parcel:  , Lot 15 Parcel: 1018920...", ["1018920"]), ("no parcel here", [])])
+def test_the_parcels_an_index_row_names(text, named):
+    assert eagleweb._index_parcels(text) == named
+
+
+async def test_a_foreclosure_over_several_parcels_is_never_pinned_to_the_first(monkeypatch):
+    """Row 59e7de86, 2026-10: one of six parcels was taken as the property."""
+    scraper, row = await _read_index(_SEVERAL, "pre_foreclosure")
+    assert row.parcel_id is None
+    _, one = await _read_index(_SEVERAL.replace("1028...", ""), "pre_foreclosure")
+    assert one.parcel_id == "128944000005000"          # a single named parcel is still taken
+
+    # The document itself may settle it, but only by naming one of the index's parcels.
+    row._document_href = (_BENTON.replace("/web/", "/eagleweb/")
+                          + "viewAttachment.jsp?docName=2026_024216&id=DOC1.A0&parent=DOC1")
+    from src.scrapers.sources import nts_benton_recorder, nts_pdf
+
+    async def fetch(_url):
+        return b"%PDF"
+
+    monkeypatch.setattr(scraper, "_fetch_document", fetch)
+    monkeypatch.setattr(eagleweb, "_pdf_page_count", lambda _d: 1)
+    monkeypatch.setattr(nts_pdf, "extract_pdf_text", lambda _d, max_pages=None: "x" * 5000)
+    for parcel, taken in (("131073011125003", None), ("128944000005000", "128944000005000")):
+        row.parcel_id = None
+        monkeypatch.setattr(nts_benton_recorder, "parse_recorded_nts", lambda _t, p=parcel: {
+            "parcels": [p], "multi_property": False, "property_address": None})
+        scraper.scrape_warnings = []
+        await scraper._fill_parcels_from_recorded_documents([row])
+        assert row.parcel_id == taken
+        assert bool(scraper.scrape_warnings) is (taken is None)   # a filing left out is said
+
+
+async def test_a_death_certificate_over_several_parcels_goes_to_review():
+    scraper, row = _scraper(), _row()
+    row._index_parcels = ["128944000005000", "1028"]
+    await scraper._fill_parcels_from_cover_sheets([row])
+    ed = row.enrichment_data
+    assert row.parcel_id is None and ed["recording_apn_lookup"] == "ambiguous"
+    assert ed["apn_candidates"] == ["128944000005000"] and not name_lookup_eligible(row)

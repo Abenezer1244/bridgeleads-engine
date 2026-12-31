@@ -134,6 +134,15 @@ _ISLAND_PARCEL_RE = re.compile(rf"(?<![A-Z\d-]){_ISLAND_PARCEL}")
 # Island's index never prints the parcel: only the detail page does, or, for a trustee
 # sale notice, the recorded document (free on the portal, text PDF; live 2026-12-29).
 # Grant's index leaves it out of some filings whose detail page prints it.
+def _index_parcels(text: str) -> list[str]:
+    """The different parcels an index row names: complete numbers, and the shown digits of a
+    truncated one ("1028...") that is not the start of a complete one."""
+    named = re.findall(r"Parcel:\s*(\d{4,})(\.\.\.)?", text, re.I)
+    full = list(dict.fromkeys(n for n, cut in named if not cut))
+    return full + list(dict.fromkeys(
+        n for n, cut in named if cut and not any(f.startswith(n) for f in full)))
+
+
 _DETAIL_PAGE_PARCEL_RE = {
     "island": re.compile(rf"[Pp]arcel[:\s]*({_ISLAND_PARCEL})"),
     "grant": _GRANT_PARCEL_RE,
@@ -541,6 +550,10 @@ class EagleWebScraper(BridgeScraper):
                                 self.county, i + 1, len(todo), type(exc).__name__)
                 counts["failed"] += 1
                 continue
+            named = getattr(record, "_index_parcels", [])
+            if len(named) > 1 and not (len(parsed["parcels"]) == 1
+                                       and any(parsed["parcels"][0].startswith(p) for p in named)):
+                parsed = {**parsed, "multi_property": True}   # the index names several others
             if parsed["multi_property"]:
                 record.enrichment_data["recorded_document_multi_property"] = True
                 counts["multi_property"] += 1
@@ -553,9 +566,9 @@ class EagleWebScraper(BridgeScraper):
             else:
                 counts["no_parcel"] += 1
         _logger.info("%s: parcels from recorded documents %s", self.county, counts)
-        if island and len(todo) > counts["filled"]:
+        if len(todo) > counts["filled"]:
             self.scrape_warnings.append(
-                f"{len(todo) - counts['filled']} Island County foreclosure filing(s) were left out: "
+                f"{len(todo) - counts['filled']} {self.county.title()} County foreclosure filing(s) were left out: "
                 "the recorded document does not name exactly one parcel, or could not be read."
             )
         if todo and counts["failed"] == len(todo):
@@ -594,7 +607,11 @@ class EagleWebScraper(BridgeScraper):
         deadline = time.monotonic() + _COVER_SHEET_BUDGET_S
         for i, record in enumerate(todo):
             url = _recorded_document_url(portal_host, getattr(record, "_document_href", None))
-            if url is None:
+            named = getattr(record, "_index_parcels", [])
+            if len(named) > 1:
+                got = CoverSheetParcel("ambiguous", candidates=[p for p in named if len(p) == 15],
+                                       evidence=f"the index names {len(named)} parcels")
+            elif url is None:
                 got = CoverSheetParcel("unreadable", evidence="no document link in the index row")
             else:
                 if time.monotonic() > deadline:
@@ -1416,6 +1433,9 @@ class EagleWebScraper(BridgeScraper):
                 _prefix = re.search(r"Parcel:\s*(\d{4,})\.\.\.", f"{summary} {desc}", re.I)
                 record._index_parcel_prefix = _prefix.group(1) if _prefix else None
 
+                record._index_parcels = (_index_parcels(f"{summary} {desc}")
+                                         if self.county.lower() == "benton" else [])
+
                 # Parse date
                 date_match = re.search(r"(\d{1,2}/\d{1,2}/\d{4})", summary)
                 if date_match:
@@ -1471,6 +1491,10 @@ class EagleWebScraper(BridgeScraper):
                 if grant:
                     _set_grant_parcel(record, grant.group(1))
                     parcel_source_counts["summary_labeled"] += 1
+                elif len(record._index_parcels) > 1:
+                    # The recording covers several parcels: the first complete number is not
+                    # "the" property (a lis pendens on six parcels was pinned to one, 2026-10).
+                    parcel_source_counts["none_yet"] += 1
                 elif not record.parcel_id:
                     # Try "Parcel: XXXXX" or "Parcel:XXXXX" pattern first
                     parcel_labeled = re.search(r"[Pp]arcel[:\s]+(\d{4,}\.\d{3,}|\d{5,})", combined)
