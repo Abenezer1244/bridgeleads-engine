@@ -15,6 +15,10 @@ tax_delinquent scraper (scrapers/asotin_wa_tax_delinquent) only reads that table
 * ``checked_at`` moves only on a settled answer; a failure keeps the last good row.
 * Owner name and addresses are stored only while a parcel owes past-due tax, only
   when the privacy rules allow them, and cleared once it no longer owes.
+* Asotin: "owes nothing" is believed only between two parcels of the same pass that show
+  debt. For days in December 2026 its pages read as $0 for every parcel, and the crawl
+  stored that as paid (known debtors fell from 89 to 9). So parcels already known to owe
+  are asked again throughout each pass; see _unproven.
 """
 from __future__ import annotations
 
@@ -36,6 +40,11 @@ _TAX_SOURCE = {"asotin": "pacs", "columbia": "pacs", "ferry": "taxsifter"}
 _STATE = "WA"
 _BATCH = 400                        # more than one budget can reach; the rest wait
 _BUDGET_S = 20 * 60                 # inside the hourly slot, leaving the lease free
+# Counties whose "owes nothing" needs proof, and how often a known debtor is asked again.
+_PROOF_COUNTIES = frozenset({"asotin"})
+_PROOF_EVERY = 25
+_PROOF_BATCH = 200                  # one budget reaches about 140 parcels
+_FALSE_ZERO_MIN = 3                 # known debtors reading zero before it is an alert
 _INVENTORY_EVERY = timedelta(days=7)
 _INVENTORY_PAGE = 2000              # the layer's maxRecordCount
 _MAX_BLANK_SHARE = 0.01
@@ -63,6 +72,14 @@ _INSERT = text(
 _NEXT = text(
     "SELECT parcel_id FROM pacs_tax_status WHERE county = :county AND state = :state "
     "ORDER BY attempted_at NULLS FIRST, parcel_id LIMIT :n"
+)
+# Prior-year debt only: a late current-year half is often paid within days. Random, so a
+# debtor who really paid cannot spoil every pass. None from the batch itself.
+_KNOWN_DEBTORS = text(
+    "SELECT parcel_id FROM pacs_tax_status WHERE county = :county AND state = :state "
+    "AND outcome = 'found' AND delinquent_amount > 0 "
+    "AND oldest_delinquent_year < extract(year FROM as_of) "
+    "AND parcel_id <> ALL(CAST(:batch AS text[])) ORDER BY random() LIMIT :n"
 )
 _SETTLE = text(
     """
@@ -188,6 +205,50 @@ def _privacy_gate(db, county: str):
     return gate
 
 
+def _with_known_debtors(county: str, db, batch: list[str]) -> tuple[list[str], set[str]]:
+    """(parcels in asking order, the known debtors among them): one debtor first, one after
+    every _PROOF_EVERY parcels, one last. Too few known (a county's first load): the batch
+    alone and no debtors, so nothing is checked."""
+    chunks = [batch[i:i + _PROOF_EVERY] for i in range(0, len(batch), _PROOF_EVERY)]
+    known = [r.parcel_id for r in db.execute(
+        _KNOWN_DEBTORS, {"county": county, "state": _STATE, "batch": batch,
+                         "n": len(chunks) + 1})]
+    if len(known) <= len(chunks):
+        _logger.warning("PACS tax crawl %s: only %d known debtor(s); zeros go unchecked",
+                        county, len(known))
+        return batch, set()
+    order = [known[0]]
+    for debtor, chunk in zip(known[1:], chunks, strict=True):
+        order += [*chunk, debtor]
+    return order, set(known)
+
+
+def _owes(answer) -> bool:
+    return answer.outcome == "found" and answer.delinquent_amount > 0
+
+
+def _unproven(order: list[str], debtors: set[str], settled: dict) -> set[str]:
+    """The settled parcels whose "owes nothing" this pass did not prove.
+
+    Proof is a parcel showing debt on each side: the pages were showing real balances just
+    before and just after. One known debtor at zero in between has simply paid; two mean
+    the pages stopped showing debt. After the last debt seen, nothing is proven."""
+    unproven: set[str] = set()
+    pending: list[str] = []
+    seen_debt, debtors_at_zero = False, 0
+    for pid in order:
+        if pid not in settled:
+            continue
+        if _owes(settled[pid]):
+            if not seen_debt or debtors_at_zero > 1:
+                unproven.update(pending)
+            pending, seen_debt, debtors_at_zero = [], True, 0
+        else:
+            pending.append(pid)
+            debtors_at_zero += pid in debtors
+    return unproven.union(pending)
+
+
 def crawl_county(county: str, db, *, fetch, resolve, now: datetime | None = None) -> dict:
     """One run for one county. ``fetch`` reads the statewide layer, ``resolve`` is
     pacs_parcel.resolve_tax; both injected so the run is testable without the network."""
@@ -204,21 +265,30 @@ def crawl_county(county: str, db, *, fetch, resolve, now: datetime | None = None
             _INSERT, {"county": county, "state": _STATE, "ids": ids}).rowcount or 0
         db.commit()
         mark_source_healthy(db, INVENTORY_KEY(county))  # refreshed: next one in a week
+    proof = county in _PROOF_COUNTIES
     batch = [r.parcel_id for r in db.execute(
-        _NEXT, {"county": county, "state": _STATE, "n": _BATCH})]
+        _NEXT, {"county": county, "state": _STATE, "n": _PROOF_BATCH if proof else _BATCH})]
     if not batch:
         return summary
-    answers = resolve(county, batch, time_budget_s=_BUDGET_S)
+    order, debtors = _with_known_debtors(county, db, batch) if proof else (batch, set())
+    answers = resolve(county, order, time_budget_s=_BUDGET_S)
+    slack = _AS_OF_SLACK_BY_COUNTY.get(county, _AS_OF_SLACK)
+    settled = {p: a for p, a in answers.items() if a.outcome in _SETTLED
+               and not (a.outcome == "found" and abs(a.as_of - now.date()) > slack)}
+    unproven = _unproven(order, debtors, settled) if debtors else set()
+    if debtors:
+        summary["unproven"] = len(unproven)
+        summary["false_zero"] = (len(debtors & settled.keys()) >= _FALSE_ZERO_MIN
+                                 and not any(map(_owes, settled.values())))
     gate = _privacy_gate(db, county)
     for parcel, answer in answers.items():
         if answer.outcome == SOURCE_UNAVAILABLE:
             continue  # never asked: keeps its place at the front of the queue
         summary["asked"] += 1
+        if parcel in unproven:
+            continue  # keeps its last good answer, and its place at the front of the queue
         key = {"county": county, "state": _STATE, "parcel": parcel, "now": now}
-        stale = (answer.outcome == "found"
-                 and abs(answer.as_of - now.date())
-                 > _AS_OF_SLACK_BY_COUNTY.get(county, _AS_OF_SLACK))
-        if answer.outcome in _SETTLED and not stale:
+        if parcel in settled:
             row = _settled_row(answer, lambda r, p=parcel: gate({**r, "parcel": p}))
             db.execute(_SETTLE, {**key, **row})
             summary["settled"] += 1
@@ -286,7 +356,15 @@ def crawl_pacs_tax_county(county: str) -> dict:
         summary = {"county": county, "error": type(exc).__name__}
     from src.workers.ops_alerts import send_ops_alert
 
-    if summary.get("asked") and not summary.get("settled"):
+    if summary.get("false_zero"):
+        send_ops_alert(
+            kind="pacs_tax_false_zero", key=f"pacs_tax_false_zero:{county}",
+            subject=f"PACS tax pages show no debt for known debtors ({county})",
+            body=f"{summary['asked']} parcels asked, none owing, although some are known to "
+                 "owe prior-year tax. Nothing was stored: earlier answers are kept and the "
+                 "parcels are asked again. Check a delinquent parcel on the county portal.",
+        )
+    elif summary.get("asked") and not summary.get("settled"):
         send_ops_alert(
             kind="pacs_tax_unsettled", key=f"pacs_tax_unsettled:{county}",
             subject=f"PACS tax crawl settled nothing ({county})",

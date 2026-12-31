@@ -799,6 +799,15 @@ def _king_strict(config) -> bool:
         config.county, config.record_type, config.state)
 
 
+def _clark_strict(config) -> bool:
+    """Clark strict qualification applies to this run (switch on, a clark_strict_v1 type)."""
+    from src.config import settings as _settings
+    from src.workers.clark_owner_evidence import applies
+
+    return bool(_settings.CLARK_STRICT_QUALIFICATION) and applies(
+        config.county, config.record_type, config.state)
+
+
 def _snohomish_strict(config) -> bool:
     """Snohomish strict qualification applies to new rows of this run (switch on, and a
     Snohomish pre_foreclosure / trustee_sale / tax_delinquent config)."""
@@ -2350,16 +2359,20 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # policy (switch on, or any row already stamped) fails the attempt unbilled, like
         # the hold step; if that cannot be told, it fails closed.
         #
-        # A King run under king_strict_v1 is prepared at the same point, for the same reasons.
-        _snoho_policy = _king_policy = False
+        # A King run under king_strict_v1 and a Clark run under clark_strict_v1 are prepared at
+        # the same point, for the same reasons. ``_owner_policy``: either of those two.
+        _snoho_policy = _owner_policy = False
+        from src.workers import clark_owner_evidence as _clark_ev
         from src.workers import king_owner_evidence as _king_ev
         from src.workers import snohomish_owner_evidence as _owner_ev
 
         _is_snoho = _owner_ev.applies(config.county, config.record_type)
+        _is_clark = _clark_ev.applies(config.county, config.record_type, config.state)
         if not _is_snoho:
-            _owner_ev = _king_ev
-        _strict = _snohomish_strict if _is_snoho else _king_strict
-        if _is_snoho or _king_ev.applies(config.county, config.record_type, config.state):
+            _owner_ev = _clark_ev if _is_clark else _king_ev
+        _strict = _snohomish_strict if _is_snoho else _clark_strict if _is_clark else _king_strict
+        if _is_snoho or _is_clark or _king_ev.applies(
+                config.county, config.record_type, config.state):
             try:
                 # Fenced: the job row is locked and this attempt's ownership checked, and
                 # the lock is held through the commit, so a superseded worker can never
@@ -2381,7 +2394,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     enabled=_strict(config),
                 )
                 db.commit()
-                _snoho_policy, _king_policy = _under and _is_snoho, _under and not _is_snoho
+                _snoho_policy, _owner_policy = _under and _is_snoho, _under and not _is_snoho
             except Exception as exc:
                 reraise_time_limit(exc)
                 db.rollback()
@@ -2404,6 +2417,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                         db.rollback()
                         _alert_dedup_release_failed(job_id, _boot_user_id,
                                                     "snohomish_qualification_prep" if _is_snoho
+                                                    else "clark_qualification_prep" if _is_clark
                                                     else "king_qualification_prep", cleanup_exc)
                     _fail_attempt(
                         "Lead checks could not be completed, so no file was delivered and "
@@ -2635,11 +2649,12 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 # King tax: rows with an address but no owner yet are held as not
                 # qualified (only stamped rows are subject; owner, 2026-11-30).
                 # An Asotin row must also have its owner, parcel and both addresses.
-                if (_king_policy or _asotin_policy or _benton_run
+                if (_owner_policy or _asotin_policy or _benton_run
                         or is_king_tax(config.county, config.record_type)):
                     _owner_held = mark_not_qualified_rows(
                         db, job_id=job_id, user_id=str(job.user_id))
-                if _asotin_policy or (_benton_run and _benton_policy):       # its log line covers every row held, either way
+                # its log line covers every row held, either way
+                if _asotin_policy or (_is_clark and _owner_policy) or (_benton_run and _benton_policy):
                     _owner_held += _no_address_held
             db.commit()
         except Exception as exc:
@@ -2661,7 +2676,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "were not charged. Please run the scraper again."
             )
             return
-        if _king_policy and _owner_held:
+        if _owner_policy and _owner_held:
             _publish_log(
                 r, job_id, "warning",
                 f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "

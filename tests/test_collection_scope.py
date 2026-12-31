@@ -4,6 +4,8 @@ These are pure-data tests (no DB, no network). They cover Phase A1: the shared
 shape and the safe base default. Per-connector descriptors are covered as they
 are implemented (Phase A2+).
 """
+import pytest
+
 from src.scrapers.doc_scope import (
     CollectionScope,
     DocTypeItem,
@@ -207,18 +209,17 @@ def test_all_allowlisted_scraper_classes_expose_collection_scope():
                 assert obj.collection_scope("nonexistent_type") is None
 
 
-def test_clark_scope_derives_from_checkbox_selection_not_client_filter():
-    """Clark's SHOW scope must reflect what the portal actually selects (checkbox
-    IDs), not the broader client-side allowlist. Clark tax selects only checkbox 97
-    (Federal Tax Lien), so the scope must NOT advertise Certificate of Delinquency /
-    Certificate of Sale (which the scraper never requests). Codex P2 regression."""
+def test_clark_scope_names_only_what_the_recorder_collects():
+    """The recorder holds liens and no divorce decrees: a lien is not an unpaid property tax,
+    so neither type is offered, and neither can be built by mistake."""
     from src.scrapers.clark_wa import ClarkWAScraper
 
-    tax = ClarkWAScraper.collection_scope("tax_delinquent")
-    assert [i.label for i in tax.items] == ["Federal Tax Lien"]
-    assert all(i.exact for i in tax.items)
-    # divorce: Clark recorder holds no divorce decrees
-    assert ClarkWAScraper.collection_scope("divorce") is None
+    death = ClarkWAScraper.collection_scope("death_certificate")
+    assert [i.label for i in death.items] == ["Death Certificate"] and all(i.exact for i in death.items)
+    for other in ("tax_delinquent", "divorce", "code_violation"):
+        assert ClarkWAScraper.collection_scope(other) is None
+        with pytest.raises(ValueError, match="has no"):
+            ClarkWAScraper(other)
 
 
 def test_connector_scraper_class_resolves_and_blocks():
