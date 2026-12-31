@@ -58,7 +58,12 @@ POLICY_SNOHOMISH = "snohomish_v1"
 # verified for the lead's own parcel, a property address and a mailing address. Stamped only
 # while settings.KING_STRICT_QUALIFICATION is on (src/workers/king_owner_evidence.py).
 POLICY_KING_STRICT = "king_strict_v1"
-POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER, POLICY_KING_STRICT)
+# Asotin County, WA: a lead is delivered and billed only with an owner, a parcel, a property
+# address and a mailing address, judged after enrichment (tasks/asotin-completion.md).
+POLICY_ASOTIN_STRICT = "asotin_strict_v1"
+ASOTIN_STRICT_TYPES = ("probate", "pre_foreclosure", "trustee_sale", "tax_delinquent")
+POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER, POLICY_KING_STRICT,
+            POLICY_ASOTIN_STRICT)
 KING_FORECLOSURE_TYPES = ("pre_foreclosure", "trustee_sale")
 KING_STRICT_TYPES = ("probate", "death_certificate", *KING_FORECLOSURE_TYPES, "tax_delinquent")
 KING_EVIDENCE_SOURCE = "king_parcel_owners"
@@ -125,6 +130,12 @@ _PARCEL_RE = re.compile(r"[0-9]{10}")
 # A Snohomish parcel is 14 digits (leading zeros kept).
 _SNOHOMISH_PIN_RE = re.compile(r"[0-9]{14}")
 _HAS_ALNUM = re.compile(r"[A-Za-z0-9]")
+
+
+def asotin_strict_applies(county: Any, record_type: Any, state: Any) -> bool:
+    """asotin_strict_v1 applies to new rows of this run."""
+    return ((county or "").strip().lower() == "asotin" and (state or "").strip().upper() == "WA"
+            and record_type in ASOTIN_STRICT_TYPES)
 
 
 def policy_of(enrichment_data: Any) -> str | None:
@@ -324,6 +335,19 @@ def _king_reasons(row: Any, ed: dict) -> list[str]:
     return reasons
 
 
+def _asotin_reasons(row: Any) -> list[str]:
+    reasons: list[str] = []
+    if not _usable(_str(_field(row, "parcel_id"))):
+        reasons.append(PARCEL_UNRESOLVED)
+    if not _usable(_str(_field(row, "party_name"))):
+        reasons.append(MISSING_OWNER)
+    if not _known_address(_str(_field(row, "property_address"))):
+        reasons.append(MISSING_PROPERTY_ADDRESS)
+    if not _known_address(_str(_field(row, "mailing_address"))):
+        reasons.append(MAILING_UNRESOLVED)
+    return reasons
+
+
 def qualification_reasons(row: Any) -> list[str]:
     """Why a subject row is not a deliverable lead; [] when it qualifies or is not subject."""
     ed = _field(row, "enrichment_data")
@@ -336,6 +360,8 @@ def qualification_reasons(row: Any) -> list[str]:
         return _snohomish_reasons(row, ed)
     if policy == POLICY_KING_STRICT:
         return _king_reasons(row, ed)
+    if policy == POLICY_ASOTIN_STRICT:
+        return _asotin_reasons(row)
     reasons: list[str] = []
     expected_owner_source = OWNER_SOURCE_BY_SOURCE.get(_str(ed.get("source")) or "")
     if expected_owner_source is None:
@@ -434,6 +460,10 @@ def qualification_state(row: Any) -> str | None:
         ) or (MISSING_PROPERTY_ADDRESS in reasons
               and _str(ed.get("property_lookup_outcome")) in _PROPERTY_SETTLED)
         return ENRICHMENT_PENDING if set(reasons) <= waiting and not settled else NOT_QUALIFIED_STATE
+    if policy == POLICY_ASOTIN_STRICT:
+        # Only a mailing address can still arrive (the mailing sweep; a later run delivers it).
+        return (ENRICHMENT_PENDING if reasons == [MAILING_UNRESOLVED] and not _mailing_ended(ed)
+                else NOT_QUALIFIED_STATE)
     if policy == POLICY_SNOHOMISH:
         # Evidence still to come (or a mailing the recovery sweep can find): retryable.
         return (ENRICHMENT_PENDING if set(reasons) <= {OWNER_PENDING, MAILING_UNRESOLVED}
@@ -500,6 +530,16 @@ def _king_checks_sql(alias: str) -> str:
     return " AND ".join((
         _usable_sql(f"{alias}.party_name"),
         *_owner_verified_sql(alias, KING_EVIDENCE_SOURCE, king_pin_sql(alias)),
+        _known_address_sql(f"{alias}.property_address"),
+        _known_address_sql(f"{alias}.mailing_address"),
+    ))
+
+
+def _asotin_checks_sql(alias: str) -> str:
+    """The asotin_strict_v1 checks (the SQL twin of _asotin_reasons returning [])."""
+    return " AND ".join((
+        _usable_sql(f"{alias}.parcel_id"),
+        _usable_sql(f"{alias}.party_name"),
         _known_address_sql(f"{alias}.property_address"),
         _known_address_sql(f"{alias}.mailing_address"),
     ))
@@ -594,6 +634,7 @@ def qualified_sql(alias: str) -> str:
             f"OR ({policy} = '{POLICY_CODE_VIOLATION}' AND COALESCE(({checks}), false)) "
             f"OR ({policy} = '{POLICY_SNOHOMISH}' AND COALESCE(({_snohomish_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_STRICT}' AND COALESCE(({_king_checks_sql(alias)}), false)) "
+            f"OR ({policy} = '{POLICY_ASOTIN_STRICT}' AND COALESCE(({_asotin_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_TAX_OWNER}' "
             f"AND COALESCE({_usable_sql(f'{alias}.party_name')}, false)))")
 
