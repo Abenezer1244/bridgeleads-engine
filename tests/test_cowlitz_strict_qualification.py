@@ -315,6 +315,24 @@ def test_with_the_switch_off_nothing_changes_and_the_assessor_is_not_asked(count
     assert "qualification_policy" not in _rows(job)[pin]
 
 
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("record_type", ["probate", "pre_foreclosure"])
+def test_a_filing_with_no_parcel_is_kept_held_and_never_billed(county, monkeypatch, record_type, strict):
+    monkeypatch.setattr(settings, "COWLITZ_STRICT_QUALIFICATION", strict)
+    pin, user = _pin(), county.user()
+    county.answers[pin] = ["DOE JANE"]
+    bare = _filing(None, "ROE MARY", property_address=None, mailing_address=None)
+    bare.enrichment_data.update(recording_apn_lookup="unindexed", recording_section="23-9-4W")
+    job = county.run(record_type, [_filing(pin, "DOE JANE"), bare], user=user)
+    assert tuple(_job(job)) == ("done", 1) and _used(user) == 1
+    rows = _rows(job)
+    assert rows[None]["_withheld"] and rows[None]["recording_section"] == "23-9-4W"
+    assert "ROE MARY" not in county.files[-1]
+    with SyncSessionLocal() as s:
+        found = s.execute(text("SELECT records_found FROM jobs WHERE id = :j"), {"j": job}).scalar_one()
+    assert found == 2, "the held filing is counted in what the run found"
+
+
 def test_a_lead_billed_before_the_rule_is_unchanged_and_never_billed_again(county, monkeypatch):
     monkeypatch.setattr(settings, "COWLITZ_STRICT_QUALIFICATION", False)
     pin, user = _pin(), county.user()

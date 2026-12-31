@@ -21,6 +21,7 @@ import asyncio
 import html
 import re
 import time
+from collections import Counter
 from datetime import datetime, timedelta
 from urllib.parse import urljoin
 
@@ -81,6 +82,9 @@ _DOC_TYPE_MAP = {
 
 
 _APN_LOOKUP_KEY = "recording_apn_lookup"
+# A recording kept without its one parcel, held for lack of an address and counted: several
+# parcels, or none indexed. Death certificates with no parcel concern no property: dropped.
+_HELD_WITHOUT_PARCEL = {"probate": ("ambiguous", "unindexed"), "pre_foreclosure": ("ambiguous", "unindexed")}
 _COUNT_RE = re.compile(r"(\d[\d,]*)\s+Results?\b")
 _FIELD_LABEL_RE = re.compile(r"^Rec Doc [A-Za-z ]+$")
 
@@ -323,12 +327,14 @@ class LaserficheWebLinkScraper(BridgeScraper):
                 records.append(record)
 
         if self.require_parcel_id:
-            # An ambiguous (multi-parcel) recording is retained with no parcel: it is
-            # never delivered or billed (no address), but it is not silently lost.
-            records = [
-                r for r in records
-                if r.parcel_id or r.enrichment_data.get(_APN_LOOKUP_KEY) == "ambiguous"
-            ]
+            # A recording without its one parcel is retained with none: it is never
+            # delivered or billed (no address), but it is not silently lost.
+            held = _HELD_WITHOUT_PARCEL.get(self.active_record_type, ("ambiguous",))
+            outcomes = Counter(r.enrichment_data.get(_APN_LOOKUP_KEY) for r in records)
+            _logger.info("Laserfiche %s %s: parcels on %d recordings %s", self.county,
+                         self.active_record_type, len(records), dict(outcomes))
+            records = [r for r in records
+                       if r.parcel_id or r.enrichment_data.get(_APN_LOOKUP_KEY) in held]
         _logger.info(
             "Laserfiche %s %s: %d raw rows, %d of type, %d records",
             self.county, self.active_record_type, len(rows), len(kept), len(records),
@@ -671,7 +677,14 @@ class LaserficheWebLinkScraper(BridgeScraper):
             record.enrichment_data[_APN_LOOKUP_KEY] = "ambiguous"
             record.enrichment_data["apn_candidates"] = parcels
         else:
-            record.enrichment_data[_APN_LOOKUP_KEY] = "none"
+            # The index gives such a recording no legal description but its section, and a
+            # Cowlitz section holds 36 to 1,250 parcels (19 of 19 recordings, 2026-12-31):
+            # never a single match, so no parcel is looked up. "unindexed", not "none": a
+            # "none" row may be searched by owner name (enrich.name_lookup_eligible).
+            record.enrichment_data[_APN_LOOKUP_KEY] = "unindexed"
+            section = [(fields.get(f"Rec Doc {k}") or [""])[0].strip() for k in ("Section", "Township", "Range")]
+            if all(section):
+                record.enrichment_data["recording_section"] = "-".join(section)
         related = [a.strip() for a in fields.get("Rec Doc Related AFN", []) if a.strip()]
         if related:
             record.enrichment_data["related_afns"] = related
