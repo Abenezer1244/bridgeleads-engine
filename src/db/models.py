@@ -2268,12 +2268,12 @@ class NtsRecorderDocument(Base):
 
 
 class ParcelReviewDecision(Base):
-    """An operator's decision on one recording's review-candidate parcel (migration 173).
+    """An operator's decision on one recording's review-candidate parcel (migration 211).
 
     Keyed by the recording (state, county, instrument), shared by every account and
     system-only under RLS like nts_recorder_documents. Written by scripts/parcel_review.py
-    (src/workers/parcel_review.py). Phase 2 (not shipped) will have the recorder scraper
-    apply an approval before its run saves the row. Names no person. Write-once."""
+    (src/workers/parcel_review.py). The recorder scraper applies it before its run saves the
+    row (eagleweb._apply_review_decisions). Names no person. Write-once."""
 
     __tablename__ = "parcel_review_decisions"
     __table_args__ = (

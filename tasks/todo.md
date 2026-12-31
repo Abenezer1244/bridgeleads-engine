@@ -773,11 +773,11 @@ changes `dedup_hash`, so it could bill a property already delivered under anothe
 - [x] Tests (real test DB, no mocks): 41 incl. two-transaction race and operator gate.
 
 ## Phase 2
-- [ ] `eagleweb._resolve_index_prefixes`: an approved decision for the row's instrument sets
+- [x] `eagleweb._resolve_index_prefixes`: an approved decision for the row's instrument sets
       `parcel_id` + outcome `found` (`parcel_source = operator_review`) before save; rejected
       -> stays `unreadable` with no candidate. Tests.
-- [ ] Davis-type rows outside the rolling window need a custom-date run to pick the decision up.
-- [ ] Codex (Phase 1 review, High): apply an approval ONLY when the run freshly produces the same
+- [x] (documented in the CLI; needs a customer run) Davis-type rows outside the rolling window need a custom-date run to pick the decision up.
+- [x] Codex (Phase 1 review, High): apply an approval ONLY when the run freshly produces the same
       eligible singleton (prefix evidence, one 15-digit candidate == approved parcel); then set
       parcel_id and let normal enrichment fetch the situs, exactly like a cover-sheet `found` row,
       so the dedup key matches the existing parcel path. Keep the pre-review raw_html_hash (source

@@ -214,9 +214,9 @@ BEGIN
 END
 $sys_only$;
 
--- ── parcel_review_decisions (173): write-once, system SELECT + INSERT only ──
+-- ── parcel_review_decisions (211): write-once, system SELECT + INSERT only ──
 --    Operator decisions on a recording's review-candidate parcel; one may already
---    have been applied to a run, so it is never changed or removed. Migration 173
+--    have been applied to a run, so it is never changed or removed. Migration 211
 --    installs these when the roles already exist; this covers a cutover run after
 --    migrations (Codex). No app policy and no app grant.
 GRANT SELECT, INSERT ON public.parcel_review_decisions TO bridgeleads_system;

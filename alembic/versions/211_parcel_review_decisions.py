@@ -1,11 +1,11 @@
-"""Operator decisions on a recording's review-candidate parcel. (173)
+"""Operator decisions on a recording's review-candidate parcel. (211)
 
 A recorder scraper that cannot read a recording's parcel but finds exactly one parcel
 the index points to keeps it as a REVIEW candidate (Benton EagleWeb, #675): the row
 reads `ambiguous` with `apn_candidates`, and is never attached on its own (owner
 decision 2026-11-24). An operator compares the candidate with the recorded image and
-decides here, once per recording. This revision only RECORDS decisions; the scraper
-hook (Phase 2) will apply an approval on the next run, BEFORE the run saves and dedups
+decides here, once per recording. The scraper applies an
+approval on the next run (eagleweb._apply_review_decisions), BEFORE the run saves and dedups
 the row, so claim, enrichment, billing and delivery all go through the normal pipeline (Codex consult: patching a finished row
 could bill a property twice under a second dedup key).
 
@@ -18,16 +18,16 @@ Shared, system-only table, like nts_recorder_documents (158): RLS enabled, the s
 role granted in a role-existence guard (CI has no roles); FORCE is applied on prod by
 scripts/apply_rls_force.sql, which lists this table.
 
-Revision ID: 173
-Revises: 172
+Revision ID: 211
+Revises: 210
 Create Date: 2026-11-24
 """
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "173"
-down_revision = "172"
+revision = "211"
+down_revision = "210"
 branch_labels = None
 depends_on = None
 

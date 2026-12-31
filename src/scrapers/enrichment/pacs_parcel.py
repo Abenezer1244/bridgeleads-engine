@@ -52,6 +52,7 @@ from __future__ import annotations
 import random
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import requests
@@ -616,6 +617,205 @@ def parse_prefix_results(html: str, prefix: str) -> tuple[str, str | None]:
     return (FOUND, matches[0]) if len(matches) == 1 else (AMBIGUOUS, None)
 
 
+# ── platted legal descriptions ───────────────────────────────────────────────
+
+# A recorder index's legal description: "Subdivision HORN RAPIDS DIV01 Lot 25 Block 3".
+_PLATTED_RE = re.compile(r"Subdivision\s+(.+?)\s+Lot\s+0*(\d{1,4})\s+Block\s+0*(\d{1,4})\b(?!\s*[-&,/])", re.I)
+_PLAT_WORDS = {"EST": "ESTATES", "DIV": "DIVISION", "ADD": "ADDITION", "HGTS": "HEIGHTS",
+               "VLG": "VILLAGE", "PH": "PHASE"}
+# Said by one source and not the other about the same plat.
+_PLAT_NOISE = frozenset({"NO", "OF", "THE", "PLAT", "FINAL", "ALTERATION", "REPLAT", "RPLT"})
+
+
+@dataclass(frozen=True)
+class PlattedLot:
+    plat: str
+    lot: int
+    block: int
+
+
+def platted_lot(index_text: str) -> PlattedLot | None:
+    """The one subdivision lot a recorder index row describes, or None when it names several
+    entries, a lot range or no block."""
+    if len(re.findall(r"\bSubdivision\b", index_text, re.I)) != 1:
+        return None
+    m = _PLATTED_RE.search(index_text)
+    return PlattedLot(m.group(1).strip(), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def plat_key(name: str) -> tuple[str, ...]:
+    """A plat name's words, comparable between the recorder ("COLUMBIA CENTER EST NO02") and
+    the assessor ("COLUMBIA CENTER ESTATES #2, PLAT ALTERATION OF")."""
+    words = re.findall(r"[A-Z]+|\d+", name.upper().replace("'", ""))
+    return tuple(sorted(str(int(w)) if w.isdigit() else _PLAT_WORDS.get(w, w)
+                        for w in words if w not in _PLAT_NOISE))
+
+
+def plat_code(form_html: str, plat: str) -> str | None:
+    """The assessor's code for ``plat``: the one listed subdivision with the same name."""
+    select = BeautifulSoup(form_html, "html.parser").find(
+        "select", attrs={"name": "propertySearchOptions$subdivision"})
+    want = plat_key(plat)
+    if select is None or not want:
+        return None
+    codes = []
+    for option in select.find_all("option"):
+        named = re.fullmatch(r"\s*\d+\s*\((.*)\)\s*", option.get_text(" ", strip=True), re.S)
+        if named and plat_key(named.group(1)) == want:
+            codes.append(option.get("value"))
+    return codes[0] if len(codes) == 1 else None
+
+
+def parse_plat_results(html: str, lot: PlattedLot) -> str | None:
+    """The single 15-digit parcel whose legal description is exactly this lot and block, from
+    a page that IS the plat's whole result set. A row in the block that mentions the lot any
+    other way (LOTS 24 & 25, a portion) makes it unsure: None."""
+    soup = BeautifulSoup(html, "html.parser")
+    table = soup.find("table", id=re.compile(r"resultsTable"))
+    if table is None:
+        return None
+    heads = [th.get_text(" ", strip=True) for th in table.find_all("th")]
+    geo_col = next((i for i, h in enumerate(heads) if _GEO_HEADER_RE.search(h)), None)
+    legal_col = next((i for i, h in enumerate(heads) if "legal" in h.lower()), None)
+    if geo_col is None or legal_col is None:
+        return None
+    seen, exact, near = 0, [], 0
+    in_block = re.compile(rf"\bBL(?:OC)?K\.?\s*0*{lot.block}\b", re.I)
+    this_lot = re.compile(rf"\bLOT\.?\s*0*{lot.lot}\b(?!\s*(?:&|,\s*\d|-|AND\b|THRU\b|TO\b))", re.I)
+    any_lot = re.compile(rf"\bLOTS?\b[^:;]*?\b0*{lot.lot}\b", re.I)
+    partial = re.compile(r"\b(?:PORTION|PTN|LESS|EXC(?:EPT)?|OF\s+LOT|N|S|E|W)\b", re.I)
+    for tr in table.find_all("tr"):
+        tds = tr.find_all("td")
+        if len(tds) <= max(geo_col, legal_col):
+            if len(tds) > 1:
+                return None
+            continue
+        seen += 1
+        geo = tds[geo_col].get_text("", strip=True).replace("-", "")
+        legal = " ".join(tds[legal_col].get_text(" ").split())
+        if not in_block.search(legal) or not any_lot.search(legal):
+            continue
+        head = legal.split(" SUBJECT TO", 1)[0]
+        if this_lot.search(legal) and re.fullmatch(r"\d{15}", geo) and not partial.search(head):
+            exact.append(geo)
+        else:
+            near += 1
+    if _grid_is_complete(soup, seen) is not True:
+        return None
+    return exact[0] if len(exact) == 1 and not near else None
+
+
+def resolve_platted_lots(county: str, lots: list[PlattedLot], *,
+                         time_budget_s: float = CALL_BUDGET_S) -> dict[PlattedLot, str | None]:
+    """The single parcel each platted legal description names on the current roll, or None.
+
+    Reads the assessor's own subdivision search (Benton: public domain, the same portal as
+    resolve_mailing). A CANDIDATE only, as resolve_prefixes: an index prints the legal cut
+    short, so a second lot could be hidden, and an operator compares it with the recording."""
+    out: dict[PlattedLot, str | None] = dict.fromkeys(lots)
+    with _open_search(county, time_budget_s) as search:
+        if search is None or not lots:
+            return out
+        form = search.post({"propertySearchOptions$advanced": "Advanced >>"}, search.basic)
+        fields = _all_fields(form) if form else None
+        if not fields or "propertySearchOptions$subdivision" not in fields:
+            return out
+        for lot in dict.fromkeys(lots):
+            code = plat_code(form, lot.plat)
+            if code is None:
+                continue
+            page = search.post({
+                "propertySearchOptions$subdivision": code, "propertySearchOptions$propertyType": "R",
+                "propertySearchOptions$recordsPerPage": "250",
+                "propertySearchOptions$search": "Search"}, fields)
+            out[lot] = parse_plat_results(page, lot) if page else None
+    return out
+
+
+def _all_fields(html: str) -> dict[str, str]:
+    """Every field of the search form with its current value, as a browser would send it."""
+    soup = BeautifulSoup(html, "html.parser")
+    fields = {i["name"]: i.get("value", "") for i in soup.find_all("input")
+              if i.get("name") and i.get("type") not in ("submit", "button", "checkbox", "radio")}
+    for select in soup.find_all("select"):
+        chosen = select.find("option", selected=True) or select.find("option")
+        if select.get("name"):
+            fields[select["name"]] = chosen.get("value", "") if chosen else ""
+    return fields
+
+
+@dataclass
+class _Search:
+    """An open search form on one county's portal, inside its single-stream lease."""
+    site: PacsSite
+    session: requests.Session
+    basic: dict[str, str]          # the form's hidden fields, search mode and roll year
+    deadline: float
+    still_held: object
+    blocked: bool = False
+
+    def post(self, data: dict[str, str], base: dict[str, str]) -> str | None:
+        """One paced postback: the page, or None. One attempt: a failed lookup stays open."""
+        if self.blocked or time.monotonic() > self.deadline or not self.still_held():
+            return None
+        time.sleep(_PACE_S + random.uniform(0, _JITTER_S))  # noqa: S311
+        try:
+            r = _http_post(self.session, self.site.search_url, {**base, **data})
+        except (requests.Timeout, requests.ConnectionError):
+            return None
+        if r.status_code in _BLOCK_STATUSES:
+            from src.scrapers.enrichment.source_health import record_source_blocked
+
+            record_source_blocked(self.site.source_key, f"PACS HTTP {r.status_code}")
+            self.blocked = True
+        return r.text if r.status_code == 200 else None
+
+
+@contextmanager
+def _open_search(county: str, time_budget_s: float):
+    """A county's search form ready to post to, or None when it may not or cannot be used."""
+    from src.scrapers.enrichment.source_admission import SourceAdmission
+    from src.scrapers.enrichment.source_health import (
+        SourceUnavailableError,
+        check_source_or_raise,
+        record_source_blocked,
+    )
+
+    site = PACS_SITES.get((county or "").lower())
+    if site is None or (site.license_restricted
+                        and not settings.COUNTY_GIS_RESTRICTED_MAILING_ENABLED):
+        yield None
+        return
+    deadline = time.monotonic() + time_budget_s
+    with SourceAdmission(site.source_key, max_wait_s=_LEASE_WAIT_S) as admission:
+        def opened() -> _Search | None:
+            if not admission.holds_lease:
+                return None
+            try:
+                check_source_or_raise(site.source_key)
+            except SourceUnavailableError:
+                return None
+            session = pinned_session()
+            session.headers.update(_HEADERS)
+            time.sleep(_PACE_S + random.uniform(0, _JITTER_S))  # noqa: S311
+            resp, blocked = _request(lambda: _http_get(session, site.search_url), admission.still_held)
+            if blocked:
+                record_source_blocked(site.source_key, f"PACS search form {blocked}")
+                return None
+            tokens = _form_tokens(resp.text) if resp is not None else None
+            mode = search_type_field(resp.text, "account-number") if resp is not None else None
+            if tokens is None or mode is None:
+                return None
+            try:
+                year = ownership_year(site.search_url, resp.text)
+            except ValueError:
+                return None  # which roll is current is unknown
+            basic = {**tokens, **mode, **({"propertySearchOptions$taxyear": year} if year else {})}
+            return _Search(site, session, basic, deadline, admission.still_held)
+
+        yield opened()
+
+
 def resolve_prefixes(county: str, prefixes: list[str], *, time_budget_s: float = CALL_BUDGET_S
                      ) -> dict[str, str | None]:
     """The single parcel each truncated index ``prefix`` names on the current roll, or
@@ -625,58 +825,17 @@ def resolve_prefixes(county: str, prefixes: list[str], *, time_budget_s: float =
     A match is a CANDIDATE: the caller corroborates it before treating it as the
     recording's parcel (Codex: a complete grid proves uniqueness on today's roll only).
     """
-    from src.scrapers.enrichment.source_admission import SourceAdmission
-    from src.scrapers.enrichment.source_health import (
-        SourceUnavailableError,
-        check_source_or_raise,
-        record_source_blocked,
-    )
-
     out: dict[str, str | None] = dict.fromkeys(prefixes)
-    site = PACS_SITES.get((county or "").lower())
     todo = sorted({p for p in prefixes if re.fullmatch(r"\d{10,14}", p or "")})
-    if site is None or not todo or (site.license_restricted
-                                    and not settings.COUNTY_GIS_RESTRICTED_MAILING_ENABLED):
+    if not todo:
         return out
-    deadline = time.monotonic() + time_budget_s
-    with SourceAdmission(site.source_key, max_wait_s=_LEASE_WAIT_S) as admission:
-        if not admission.holds_lease:
+    with _open_search(county, time_budget_s) as search:
+        if search is None:
             return out
-        try:
-            check_source_or_raise(site.source_key)
-        except SourceUnavailableError:
-            return out
-        session = pinned_session()
-        session.headers.update(_HEADERS)
-        time.sleep(_PACE_S + random.uniform(0, _JITTER_S))  # noqa: S311
-        resp, blocked = _request(lambda: _http_get(session, site.search_url), admission.still_held)
-        if blocked:
-            record_source_blocked(site.source_key, f"PACS search form {blocked}")
-            return out
-        tokens = _form_tokens(resp.text) if resp is not None else None
-        mode = search_type_field(resp.text, "account-number") if resp is not None else None
-        if tokens is None or mode is None:
-            return out
-        try:
-            year = ownership_year(site.search_url, resp.text)
-        except ValueError:
-            return out  # which roll is current is unknown
         for prefix in todo:
-            if time.monotonic() > deadline or not admission.still_held():
-                break
-            time.sleep(_PACE_S + random.uniform(0, _JITTER_S))  # noqa: S311
-            data = {**tokens, **mode, "propertySearchOptions$geoid": prefix,
-                    "propertySearchOptions$search": "Search",
-                    **({"propertySearchOptions$taxyear": year} if year else {})}
-            try:
-                r = _http_post(session, site.search_url, data)
-            except (requests.Timeout, requests.ConnectionError):
-                continue  # one attempt only: a failed lookup stays unresolved
-            if r.status_code in _BLOCK_STATUSES:
-                record_source_blocked(site.source_key, f"PACS HTTP {r.status_code}")
-                break
-            if r.status_code != 200:
-                continue
-            outcome, geo = parse_prefix_results(r.text, prefix)
-            out[prefix] = geo if outcome == FOUND else None
+            page = search.post({"propertySearchOptions$geoid": prefix,
+                                "propertySearchOptions$search": "Search"}, search.basic)
+            if page is not None:
+                outcome, geo = parse_prefix_results(page, prefix)
+                out[prefix] = geo if outcome == FOUND else None
     return out

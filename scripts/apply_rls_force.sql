@@ -65,7 +65,7 @@ DECLARE
         'api_keys',
         -- Customer webhooks (196): the app manages its own endpoints (199)
         'webhook_endpoints', 'webhook_events', 'webhook_deliveries', 'webhook_requests',
-        -- Parcel review decisions (173): operator decisions per recording, system-only
+        -- Parcel review decisions (211): operator decisions per recording, system-only
         'parcel_review_decisions'
     ];
 BEGIN

@@ -3,12 +3,12 @@
 A recorder scraper that cannot read a recording's parcel but finds the one parcel its index
 points to keeps it as a review candidate ("Parcel needs review"); it is never attached on
 its own. This records the operator's decision, once per recording (write-once).
-NOT YET APPLIED: the scraper hook that uses an approval on the next run (before the row is
-saved, so the lead goes through the normal claim, enrichment and billing) is Phase 2. Until
-it ships a decision only takes the recording off the review list.
+The next run whose dates cover the recording applies it before the row is saved, so the lead
+goes through the normal claim, enrichment and billing. A finished run is never changed: an
+older recording needs a run with custom dates to pick the decision up.
 
-Covered: Benton EagleWeb rows #675 marked "handwritten parcel; index prefix ..." whose one
-candidate is a 15-digit parcel. Multi-parcel recordings are not decided here.
+Covered: Benton EagleWeb rows marked "handwritten parcel; index prefix ..." or "index legal
+lot ... block ..." whose one candidate is a 15-digit parcel. Multi-parcel recordings are not decided here.
 
 Run under `railway run --service worker python scripts/parcel_review.py --operator-email <you> <command>`.
 The operator must be an admin with MFA enrolled (the privacy operators' check, run as the

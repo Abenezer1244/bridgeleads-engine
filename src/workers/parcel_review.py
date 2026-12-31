@@ -1,11 +1,11 @@
-"""Operator decisions on a recording's review-candidate parcel (migration 173).
+"""Operator decisions on a recording's review-candidate parcel (migration 211).
 
 A recorder scraper that cannot read a recording's parcel but finds exactly one parcel the
 index points to keeps it as a REVIEW candidate (Benton EagleWeb, #675): the saved row reads
 ``recording_apn_lookup = "ambiguous"`` with ``apn_candidates``, and is never attached on its
 own (owner, 2026-11-24). This module records an operator's decision on such a candidate,
-once per recording. Phase 1 only RECORDS decisions; Phase 2 (not shipped) makes the scraper
-apply an approval on its next run BEFORE the row is saved and dedup'd, so claim, enrichment,
+once per recording. The scraper (eagleweb._apply_review_decisions) applies it on its next
+run that finds the same single candidate, BEFORE the row is saved and dedup'd, so claim, enrichment,
 billing and delivery stay in the normal pipeline. A finished row is never patched (Codex consult): its weak claim may already be released, and a
 parcel changes its dedup hash, so a property already delivered could be billed twice.
 
@@ -29,18 +29,22 @@ No PII is read or written: instrument numbers, parcels, reason codes and reviewe
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from sqlalchemy import text
 
-# Kept in step with ck_parcel_review_decisions_shape (migration 173).
+# Kept in step with ck_parcel_review_decisions_shape (migration 211).
 REJECT_REASONS = ("wrong_parcel", "not_determinable")
 
 # The scope: the county whose EagleWeb rows #675 marks with a prefix review candidate.
 _SCOPE = ("WA", "benton")
 
 # What eagleweb._resolve_index_prefixes writes, in full: the index prefix and the one parcel.
-_EVIDENCE_RE = (r"^handwritten parcel; index prefix ([0-9]{10,14}) -> only parcel ([0-9]{15}) "
+# A platted lot (index legal) carries whatever digits the index shows, or "none".
+_EVIDENCE_RE = (r"(?:^handwritten parcel; index prefix(?= [0-9]{10})"
+                r"|^index legal lot [0-9]{1,4} block [0-9]{1,4}; index prefix) "
+                r"([0-9]{1,14}|none) -> only parcel ([0-9]{15}) "
                 r"on the assessor roll \(needs review\)$")
 
 # The recording's instrument: the year-dashed number that ENDS the index Description cell
@@ -53,7 +57,8 @@ _INSTRUMENT_SQL = r"substring(r.doc_type from '(?:^|\s)(\d{4}-\d{5,})\s*$')"
 _SAVED_SQL = f"""
     SELECT s.*, COALESCE(s.arr IS NOT NULL AND json_array_length(s.arr) = 1
                  AND json_typeof(s.arr -> 0) = 'string' AND s.ev IS NOT NULL
-                 AND s.arr ->> 0 = s.ev[2] AND starts_with(s.ev[2], s.ev[1]), false) AS eligible
+                 AND s.arr ->> 0 = s.ev[2]
+                 AND (s.ev[1] = 'none' OR starts_with(s.ev[2], s.ev[1])), false) AS eligible
     FROM (
       SELECT r.id AS rid, upper(sc.state) AS state, lower(sc.county) AS county,
              {_INSTRUMENT_SQL} AS instrument, r.date_recorded_parsed AS recorded,
@@ -85,6 +90,22 @@ _RECORDINGS_SQL = f"""
 
 class ReviewError(ValueError):
     """A decision the recording's saved candidates or an existing decision forbid."""
+
+
+def instrument_of(doc_type: str | None) -> str | None:
+    """The recording number as the saved row is keyed: the Python twin of _INSTRUMENT_SQL."""
+    m = re.search(r"(?:^|\s)(\d{4}-\d{5,})\s*$", doc_type or "")
+    return m.group(1) if m else None
+
+
+def decisions(db, state: str, county: str, instruments) -> dict[str, tuple[str, str | None]]:
+    """{instrument: (decision, parcel)} for the recordings already decided."""
+    rows = db.execute(text(
+        "SELECT instrument_number, decision, parcel_id FROM parcel_review_decisions "
+        "WHERE state = :st AND county = :co AND instrument_number = ANY(CAST(:ins AS text[]))"
+    ), {"st": state.strip().upper(), "co": county.strip().lower(),
+        "ins": [i for i in instruments if i]}).all()
+    return {r.instrument_number: (r.decision, r.parcel_id) for r in rows}
 
 
 @dataclass(frozen=True)
