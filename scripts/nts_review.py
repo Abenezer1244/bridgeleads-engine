@@ -13,7 +13,7 @@ Commands
   approve   write the notice confirmed against the image. Required: --doc, --sale-date
             (YYYY-MM-DD), --parcel (one of the recording's APNs), --grantor. Optional:
             --sale-time, --address, --amount with --amount-basis (principal|sum_owing),
-            --trustee, --beneficiary. --parcel-from-image (with --address as printed): for a
+            --trustee, --location (where the sale is held), --beneficiary. --parcel-from-image (with --address as printed): for a
             recording whose index lists no parcel, the parcel printed on the image, confirmed
             by the county parcel layer's site address matching the printed one. --supersedes <instrument> when the image says it amends
             an approved notice; --independent when it shares a deed of trust but is a new sale.
@@ -28,6 +28,9 @@ Commands
   refresh-address  --doc of an approved notice: give it the parcel's current site
             address, keeping the printed one. Refused once it has gone out as a
             trustee-sale lead (its address is part of that lead's identity).
+  set-details  --doc of an approved notice, with --trustee, --location, or --amount and
+            --amount-basis, as the image reads: fills what is blank. A value already on
+            file is never changed.
   resolve-nod  a discontinuance the crawl could not apply on its own (it cites a loan, or
             links nothing): --cancels <instrument> for each approved notice it ends
             (repeatable), or --no-effect.
@@ -65,6 +68,7 @@ from src.workers.nts_crawler import (  # noqa: E402
     refresh_notice_address,
     reject_recorder_document,
     resolve_discontinuance,
+    set_notice_details,
 )
 
 
@@ -157,7 +161,7 @@ def cmd_approve(db, op, args) -> None:
         "auction_date": date.fromisoformat(args.sale_date), "parcel": args.parcel, "grantor": args.grantor,
         "auction_time": args.sale_time, "property_address": args.address,
         "principal_owing": _amount(args.amount), "principal_owing_basis": args.amount_basis,
-        "trustee": args.trustee, "beneficiary": args.beneficiary,
+        "trustee": args.trustee, "beneficiary": args.beneficiary, "auction_location": args.location,
     }
     # Before approval takes its lock: network reads must not hold it (Codex).
     county, state, fields, item = _county_of(db, args.doc)
@@ -208,6 +212,14 @@ def cmd_refresh_address(db, op, args) -> None:
     print(f"address: {old} -> {new}")
 
 
+def cmd_set_details(db, op, args) -> None:
+    filled = set_notice_details(db, args.doc, reviewer=op, values={
+        "trustee": args.trustee, "auction_location": args.location,
+        "principal_owing": _amount(args.amount), "principal_owing_basis": args.amount_basis})
+    db.commit()
+    print(f"filled: {', '.join(filled) if filled else 'nothing, these values were already on file'}")
+
+
 def cmd_reject(db, op, args) -> None:
     reject_recorder_document(db, args.doc, reviewer=op, reason=args.reason)
     db.commit()
@@ -223,7 +235,8 @@ def cmd_resolve_nod(db, op, args) -> None:
 
 
 _COMMANDS = {"list": cmd_list, "show": cmd_show, "approve": cmd_approve, "reject": cmd_reject,
-             "resolve-nod": cmd_resolve_nod, "refresh-address": cmd_refresh_address}
+             "resolve-nod": cmd_resolve_nod, "refresh-address": cmd_refresh_address,
+             "set-details": cmd_set_details}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -237,7 +250,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--sale-date", required=True)
     p.add_argument("--parcel", required=True)
     p.add_argument("--grantor", required=True)
-    for opt in ("--sale-time", "--address", "--amount", "--trustee", "--beneficiary", "--supersedes",
+    for opt in ("--sale-time", "--address", "--amount", "--trustee", "--location", "--beneficiary", "--supersedes",
                 "--discontinued-by"):
         p.add_argument(opt)
     p.add_argument("--not-discontinued", action="store_true")
@@ -248,6 +261,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-notice-address", action="store_true",
                    help="use the printed address even when the parcel has a current site address")
     sub.add_parser("refresh-address").add_argument("--doc", required=True)
+    p = sub.add_parser("set-details")
+    p.add_argument("--doc", required=True)
+    for opt in ("--trustee", "--location", "--amount"):
+        p.add_argument(opt)
+    p.add_argument("--amount-basis", choices=("principal", "sum_owing"))
     p = sub.add_parser("resolve-nod")
     p.add_argument("--doc", required=True)
     p.add_argument("--cancels", action="append")

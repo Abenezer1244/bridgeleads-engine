@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import date, timedelta
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
@@ -27,6 +28,7 @@ from src.workers.nts_crawler import (
     confirm_image_parcel,
     reject_recorder_document,
     relocate_recorder_entries,
+    set_notice_details,
     stage_discontinuance,
     stage_recorder_document,
 )
@@ -115,6 +117,71 @@ def test_approval_writes_a_cowlitz_notice_linked_to_the_recorders_viewer(db, tmp
     assert n.is_active and n.cancelled_at is None
     assert n.source_url == ("https://www.cowlitzinfo.net/WLAudPublic/DocView.aspx"
                             "?id=38772571&dbid=0&repo=CCIMAGES")
+
+
+_TRUSTEE, _WHERE = "CLEAR RECON CORP", "312 SW FIRST AVE, KELSO, WA 98626, OUTSIDE THE FRONT ENTRANCE"
+
+
+def test_approval_keeps_the_trustee_and_where_the_sale_is_held(db, tmp_path):
+    doc_id = _stage(db, tmp_path)
+    approve_recorder_document(db, doc_id, reviewer="op-1",
+                              values=_values(trustee=_TRUSTEE, auction_location=f"  {_WHERE}\n"))
+    db.flush()
+    n = _notice(db, "3799745")
+    assert (n.trustee, n.auction_location) == (_TRUSTEE, _WHERE)
+
+
+def test_details_missing_from_an_approved_notice_are_filled_once_and_never_changed(db, tmp_path):
+    doc_id = _stage(db, tmp_path)
+    details = {"trustee": _TRUSTEE, "auction_location": _WHERE}
+    with pytest.raises(ReviewError, match="not"):
+        set_notice_details(db, doc_id, reviewer="op-2", values=details)      # not approved yet
+    approve_recorder_document(db, doc_id, reviewer="op-1", values=_values(property_address="1 A ST"))
+    db.flush()
+    before = _notice(db, "3799745")
+    same = (before.parcel, before.property_address, before.auction_date, before.is_active)
+
+    assert set_notice_details(db, doc_id, reviewer="op-2", values=details) == ["trustee", "auction_location"]
+    assert set_notice_details(db, doc_id, reviewer="op-2", values=details) == []
+    n = _notice(db, "3799745")
+    assert (n.trustee, n.auction_location, n.principal_owing) == (_TRUSTEE, _WHERE, None)
+    assert (n.parcel, n.property_address, n.auction_date, n.is_active) == same
+    [entry] = db.get(Doc, doc_id).fields["approved"]["details_added"]
+    assert (entry["fields"], entry["by"]) == (["trustee", "auction_location"], "op-2")
+
+    amount = {"principal_owing": Decimal("222450.61"), "principal_owing_basis": "principal"}
+    with pytest.raises(ReviewError, match="already has another trustee; nothing changed"):
+        set_notice_details(db, doc_id, reviewer="op-2", values={"trustee": "SOMEBODY ELSE", **amount})
+    assert _notice(db, "3799745").principal_owing is None
+    assert set_notice_details(db, doc_id, reviewer="op-2", values=amount) == list(amount)
+
+
+@pytest.mark.parametrize("values, match", [
+    ({}, "give --trustee"), ({"trustee": "  "}, "give --trustee"),
+    ({"principal_owing": Decimal("5")}, "needs its basis"),
+    ({"principal_owing": Decimal("-5"), "principal_owing_basis": "principal"}, "positive dollar amount"),
+])
+def test_details_that_say_nothing_or_make_no_sense_are_refused(db, tmp_path, values, match):
+    doc_id = _stage(db, tmp_path)
+    approve_recorder_document(db, doc_id, reviewer="op-1", values=_values())
+    with pytest.raises(ReviewError, match=match):
+        set_notice_details(db, doc_id, reviewer="op-1", values=values)
+
+
+def test_a_later_notice_with_a_new_sale_date_replaces_the_older_one(db, tmp_path):
+    first = _stage(db, tmp_path)
+    approve_recorder_document(db, first, reviewer="op-1", values=_values())
+    second = _stage(db, tmp_path, item="38790001", instrument="3799900", recorded="11/20/2026", entry="3799900-0")
+    later = _values(auction_date=_SALE + timedelta(days=30))
+    with pytest.raises(ReviewError, match="share this deed of trust: pass --supersedes"):
+        approve_recorder_document(db, second, reviewer="op-1", values=later)     # never decided silently
+    approve_recorder_document(db, second, reviewer="op-1", values=later, supersedes="3799745")
+    db.flush()
+    db.expire_all()
+    old, new = _notice(db, "3799745"), _notice(db, "3799900")
+    assert old.cancelled_at is not None and not old.is_active
+    assert new.is_active and new.auction_date == _SALE + timedelta(days=30)
+    assert db.get(Doc, first).status == "superseded"
 
 
 def test_the_parcel_must_be_one_the_recording_names(db, tmp_path):
