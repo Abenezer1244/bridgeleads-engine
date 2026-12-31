@@ -19,6 +19,20 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-30 — A Snohomish auction notice is charged once
+
+**Built:** branch `feat/snohomish-one-charge-per-notice`, no migration, behind `SNOHOMISH_NOTICE_ONE_CHARGE` (default off). Pre-foreclosure and trustee sale read the same notices there, and each record type claims a property on its own, so one notice could be charged twice. The King filing rule (`king_filings.py`) now has rules per county: Snohomish pairs those two types, matched on the trustee's sale number, or on the deed's recording number plus the auction date when no sale number is printed (17 of 118 notices). A different notice on the property is still charged when it arrives under the other type. King's behaviour is unchanged.
+
+**Checked:** replayed read-only on a real admin run: it hides exactly the 6 leads that were charged twice. No customer account had a notice charged under both types.
+
+**Caught in review (Codex):** rows waiting on another run were stranded when the switch, or every late-delivery switch, was turned off. They now settle whatever the switches say.
+
+**Known limit:** a notice printed first without a sale number and later with one can still be charged twice. Codex rated this High. Kept: 0 cases on the same auction date in production, and matching on property and day could hide a second loan's sale.
+
+**Pending / Handoff:** not merged, deployed or switched on when this was written. Late delivery of a held Snohomish lead is still unproven on real data.
+
+---
+
 ## 2026-12-30 — Skagit's parcel was glued to its map number
 
 **Built:** branch `fix/skagit-parcel-cell`, no migration. The results cell prints the parcel and, under it, the map number. `textContent` ran them together, so every Skagit parcel was wrong and none found an address. `innerText` keeps the line break and the parcel is read as `P` plus 4 to 6 digits. Live, 12/15 to 12/29 probate: 0 of 15 parcels found a property address before, all of them after. No customer had run Skagit, so nothing was delivered or billed with a wrong parcel.

@@ -448,6 +448,9 @@ class Settings(BaseSettings):
     # property already delivered is a new lead, told apart by its filing number.
     KING_DEATH_FILING_ONE_CLAIM: bool = False
     KING_FILING_ID_DEDUP: bool = False
+    # Snohomish (same module; owner, 2026-12-30): an auction notice charged as pre-foreclosure
+    # is never charged again as a trustee sale, nor the other way round. Read by the worker.
+    SNOHOMISH_NOTICE_ONE_CHARGE: bool = False
     # King strict qualification (src/workers/king_owner_evidence.py king_strict_v1): a King
     # probate, death-certificate, foreclosure or tax lead is delivered and billed only with an
     # owner verified for its parcel, a property address and a mailing address; the rest are

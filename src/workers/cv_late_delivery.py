@@ -345,6 +345,13 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
     stats = {"candidates": 0, "delivered": 0, "no_quota": 0, "blocked": 0, "stale": 0,
              "errors": 0, "privacy_withheld": 0, "skipped": ""}
     switches = _rule_params()
+    # Before the kill switches: it charges nothing, it only moves a waiting row to "held".
+    try:
+        king_filings.settle_waiting()
+    except (SoftTimeLimitExceeded, TimeLimitExceeded):
+        raise
+    except Exception as exc:  # noqa: BLE001 -- those rows stay hidden and are asked again next tick
+        _logger.warning("Filings waiting on another run not settled: %s", type(exc).__name__)
     if not any(switches[s] for s in ("cv_on", "na_on", "sn_on", "kt_on", "ks_on")):
         # No new delivery or charge; rows already delivered still get their contact
         # request, dialer decision and notice below (Codex, phase 2).
@@ -355,12 +362,6 @@ def deliver_completed_held_rows(*, batch: int = _BATCH_ROWS) -> dict:
         return {**stats, **_after_delivery()}
     from src.privacy.authorize import RuleSnapshotError, load_rule_snapshot
 
-    try:
-        king_filings.settle_waiting()
-    except (SoftTimeLimitExceeded, TimeLimitExceeded):
-        raise
-    except Exception as exc:  # noqa: BLE001 -- those rows stay hidden and are asked again next tick
-        _logger.warning("King filings waiting on another run not settled: %s", type(exc).__name__)
     if switches["ks_on"]:
         try:
             king_owner_evidence.refresh_held(_KING_STRICT_WAITING)
