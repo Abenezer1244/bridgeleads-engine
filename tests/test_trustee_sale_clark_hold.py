@@ -12,7 +12,7 @@ from src.scrapers.reliability import (
 
 
 async def test_clark_trustee_sale_fails_with_reason_before_reading_cache():
-    with pytest.raises(ScraperExecutionError, match="temporarily unavailable") as exc:
+    with pytest.raises(ScraperExecutionError, match="not available yet") as exc:
         await trustee_sale.ClarkWATrusteeSaleScraper().scrape("08/16/2026", "11/14/2026")
     # Permanent: the worker must not burn retries on a source that cannot answer.
     assert not isinstance(exc.value, TransientScrapeError)
@@ -21,6 +21,8 @@ async def test_clark_trustee_sale_fails_with_reason_before_reading_cache():
     assert isinstance(exc.value, SourceUnavailableError)
     assert exc.value.public_message.startswith("Auction leads for Clark County")
     assert "—" not in exc.value.public_message  # no em dash in customer copy
+    # The web app replaces a longer message with "try running the scraper again".
+    assert len(exc.value.public_message) <= 160
 
 
 def test_only_clark_is_on_hold():

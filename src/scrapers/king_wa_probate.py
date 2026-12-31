@@ -64,11 +64,8 @@ def _alert_refused(record_type: str, refused: dict[str, int]) -> None:
                    f"which were not saved: {found}. Check the category it selects.")
 
 # Positive doc-type allowlist for pre_foreclosure. King selects the NTS dropdown
-# CATEGORY but accepts every returned row, and the ClarkWaProbateScraper subclass
-# (below) searches "all categories" — so keep only rows whose doc_type is an
-# actual foreclosure-stage filing. Belt-and-suspenders for King. (The LIVE Clark
-# connector is src/scrapers/clark_wa.ClarkWAScraper, which has its own checkbox
-# doc-type selection + the shared pre_foreclosure guards.) The
+# CATEGORY but accepts every returned row, so keep only rows whose doc_type is an
+# actual foreclosure-stage filing. The
 # is_cancellation_or_admin() guard then removes the cancelled/cured variants that
 # still match these keywords. (Codex: prefer a post-extraction allowlist over
 # betting on portal category semantics for a LandmarkWeb site.)
@@ -1415,37 +1412,3 @@ class KingWaDivorceScraper(KingCountyLandmarkWebScraper):
                  record_type="divorce", doc_types=None):
         super().__init__(base_url=base_url, county=county, state=state,
                          record_type=record_type, doc_types=doc_types)
-
-
-# ─── Other LandmarkWeb counties ─────────────────────────────────────────────
-
-class ClarkWaProbateScraper(KingCountyLandmarkWebScraper):
-    """Clark County, WA — e-docs.clark.wa.gov/LandmarkWeb
-
-    Clark's Document Type dropdown doesn't have specific categories like
-    'Death Certificate'. Uses 'Main Dump for Digital Archives' (all docs)
-    and relies on PID filtering to get property-related records.
-    """
-
-    # Override: Clark uses "All Categories" from dropdown (gets everything with PID)
-    RECORD_TYPE_CONFIG = {
-        **KingCountyLandmarkWebScraper.RECORD_TYPE_CONFIG,
-        "probate": {
-            "search_texts": ["all categories"],
-            "label": "ALL RECORDS",
-            "grantor": "grantor",
-            "grantee": "grantee",
-        },
-        "pre_foreclosure": {
-            "search_texts": ["all categories"],
-            "label": "ALL RECORDS",
-            "grantor": "borrower",
-            "grantee": "lender",
-        },
-    }
-
-    def __init__(self, record_type: str = "probate"):
-        super().__init__(
-            base_url="https://e-docs.clark.wa.gov/LandmarkWeb",
-            county="clark", state="WA", record_type=record_type,
-        )

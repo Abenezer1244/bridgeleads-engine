@@ -459,6 +459,15 @@ class Settings(BaseSettings):
     # already stamped stay under the policy.
     KING_STRICT_QUALIFICATION: bool = False
     KING_STRICT_LATE_DELIVERY_ENABLED: bool = False
+    # Clark strict qualification (src/workers/clark_owner_evidence.py clark_strict_v1): a Clark
+    # probate, death-certificate, pre-foreclosure or trustee-sale lead is delivered and billed
+    # only with an owner the county's Fact Sheet names for its parcel, a property address and a
+    # mailing address; the rest are held. A billing change that waits for the owner. The county
+    # owner's name is read only while one of these two is on, and is never stored.
+    # LATE_DELIVERY delivers and bills a held row once it completes. Switched off later, rows
+    # already stamped stay under the policy.
+    CLARK_STRICT_QUALIFICATION: bool = False
+    CLARK_STRICT_LATE_DELIVERY_ENABLED: bool = False
     # Reads King's Certificate of Delinquency (kingcounty.gov) to label a tax lead as in
     # foreclosure. OFF until the county permits it: its website terms bar commercial use
     # without written permission.
