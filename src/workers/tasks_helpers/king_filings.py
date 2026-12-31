@@ -1,4 +1,4 @@
-"""King County: tell filings apart, not only properties (items 6 and 7, both off by default).
+"""Tell filings apart, not only properties: King (items 6 and 7) and Snohomish, off by default.
 
 The duplicate check claims a PROPERTY per record type (claim_scope). Two things escape it:
 
@@ -10,6 +10,10 @@ The duplicate check claims a PROPERTY per record type (claim_scope). Two things 
                           number was never charged and it is not older than what was. The same
                           number also stops a filing being charged again when only its parcel
                           or address was corrected.
+  one notice, two types   Snohomish's pre_foreclosure and trustee_sale runs read the same Tribune
+                          notices. SNOHOMISH_NOTICE_ONE_CHARGE hides the second, told by the
+                          trustee's sale number (owner, 2026-12-30). Nothing else changes there: a
+                          later notice of the SAME type stays under the property rule.
 
 Billing counts a run's non-duplicate rows, so both rules only decide `is_duplicate`, right
 before the plan cap. Claims and dedup_hash are never touched: with the switches off again,
@@ -26,10 +30,11 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sqlalchemy import text as sa_text
 
+from src.api.lead_qualification import POLICY_KEY, POLICY_SNOHOMISH
 from src.config import settings
 from src.utils.logger import setup_logger
 from src.workers.tasks_helpers import claim_scope
@@ -47,24 +52,47 @@ _WAITING = (WAITING_LEAD, WAITING_NEW)
 _RECORDER_TYPES = ("probate", "death_certificate", "pre_foreclosure")
 _FILING_TYPES = (*_RECORDER_TYPES, "code_violation", "trustee_sale")
 _TWINS = {"probate": "death_certificate", "death_certificate": "probate"}
+_NOTICE_TWINS = {"pre_foreclosure": "trustee_sale", "trustee_sale": "pre_foreclosure"}
+
+
+@dataclass(frozen=True)
+class _Rules:
+    """Which of the rules above hold for a run, as the switches stand now."""
+    county: str
+    twins: dict
+    cross: bool         # a filing charged under the twin type is not charged again
+    by_filing: bool     # a later filing on a delivered property is a new lead
+
+
+def _place(county, state) -> str | None:
+    name = (county or "").strip().lower()
+    return name if name in ("king", "snohomish") and (state or "").strip().upper() == "WA" else None
+
+
+def _rules(county, state, record_type) -> _Rules | None:
+    """The rules for this run, or None when its rows are not handled here."""
+    if not is_filing_run(county, state, record_type):
+        return None
+    if _place(county, state) == "snohomish":
+        return _Rules("snohomish", _NOTICE_TWINS, True, False) if settings.SNOHOMISH_NOTICE_ONE_CHARGE else None
+    cross, by_filing = bool(settings.KING_DEATH_FILING_ONE_CLAIM), bool(settings.KING_FILING_ID_DEDUP)
+    return _Rules("king", _TWINS, cross, by_filing) if by_filing or (cross and record_type in _TWINS) else None
 
 
 def enabled() -> bool:
-    return bool(settings.KING_DEATH_FILING_ONE_CLAIM or settings.KING_FILING_ID_DEDUP)
+    return bool(settings.KING_DEATH_FILING_ONE_CLAIM or settings.KING_FILING_ID_DEDUP
+                or settings.SNOHOMISH_NOTICE_ONE_CHARGE)
 
 
 def is_filing_run(county, state, record_type) -> bool:
-    """A King run whose rows are filings, whatever the switches say."""
-    return ((county or "").strip().lower() == "king" and (state or "").strip().upper() == "WA"
-            and record_type in _FILING_TYPES)
+    """A run whose rows are filings one of the rules covers, whatever the switches say."""
+    types = {"king": _FILING_TYPES, "snohomish": tuple(_NOTICE_TWINS)}.get(_place(county, state), ())
+    return record_type in types
 
 
 def applies_to(county, state, record_type) -> bool:
     """Whether this run's rows are handled here at all."""
-    if not is_filing_run(county, state, record_type):
-        return False
-    return bool(settings.KING_FILING_ID_DEDUP
-                or (settings.KING_DEATH_FILING_ONE_CLAIM and record_type in _TWINS))
+    return _rules(county, state, record_type) is not None
 
 
 def _doc(alias: str) -> str:
@@ -74,11 +102,14 @@ def _doc(alias: str) -> str:
             f"AND json_typeof({col}) = 'object' THEN {col} END)")
 
 
-def filing_key_sql(alias: str, rt: str) -> str:
+def filing_key_sql(alias: str, rt: str, county: str = "king") -> str:
     """The source's own number for the filing, or NULL. Recorder types share one namespace:
     it is one recorder. A trustee-sale number the parser made up (REF-/APN-) is not one."""
     doc = _doc(alias)
     ts = f"upper(btrim({doc}->'nts_source'->>'ts_number'))"
+    if county == "snohomish":       # both types carry the sale number, each in its own place
+        ts = f"upper(btrim(COALESCE({doc}->'nts_source'->>'ts_number', {doc}->>'ts_number')))"
+        return f"(CASE WHEN {ts} !~ '^(REF|APN)-' THEN 'snohomish-ts:' || NULLIF({ts}, '') END)"
     types = ", ".join(f"'{t}'" for t in _RECORDER_TYPES)
     return (
         f"(CASE WHEN {rt} IN ({types}) THEN 'recorder:' || NULLIF(regexp_replace(COALESCE("
@@ -138,11 +169,12 @@ def _lock(db, user_id) -> None:
                {"uid": str(user_id)})
 
 
-_OWN_ROWS = f"""
+def _own_rows_sql(county: str) -> str:
+    return f"""
     SELECT r.id, r.dedup_hash, r.parcel_id, r.property_address, r.mailing_address, r.party_name,
            r.date_recorded, r.heirs, r.legal_description, r.enrichment_data, r.auction_date,
            r.delinquent_amount, r.delinquent_bill_year, r.is_duplicate, r.duplicate_reason,
-           {filing_key_sql('r', 'CAST(:rt AS text)')} AS filing,
+           {filing_key_sql('r', 'CAST(:rt AS text)', county)} AS filing,
            {_event_date_sql('r', 'CAST(:rt AS text)')} AS event_date
     FROM results r
     WHERE r.job_id = CAST(:jid AS uuid) AND r.user_id = CAST(:uid AS uuid)
@@ -151,15 +183,15 @@ _OWN_ROWS = f"""
 """  # noqa: S608 - module SQL only; every value is bound
 
 
-def _charged(db, user_id, job_id, record_type, rows) -> tuple[_Charged, _Charged]:
+def _charged(db, user_id, job_id, record_type, rows, rules: _Rules) -> tuple[_Charged, _Charged]:
     """(charged for certain, that plus what an unfinished run holds right now)."""
     out, busy = _Charged(), _Charged()
     known_jobs: set = set()
     filings = sorted({r["filing"] for r in rows if r["filing"]})
     hashes = sorted({r["dedup_hash"] for r in rows})
-    types = [t for t in (record_type, _TWINS.get(record_type)) if t]
+    types = [t for t in (record_type, rules.twins.get(record_type)) if t]
     params = {"uid": str(user_id), "jid": str(job_id), "filings": filings, "hashes": hashes,
-              "types": types}
+              "types": types, "county": rules.county}
     for row in db.execute(sa_text(
             "SELECT record_type, filing_key, dedup_hash, job_id::text AS job, event_date "
             "FROM king_filing_deliveries WHERE user_id = CAST(:uid AS uuid) "
@@ -169,12 +201,12 @@ def _charged(db, user_id, job_id, record_type, rows) -> tuple[_Charged, _Charged
         for target in (out, busy):
             target.add(row.record_type, row.filing_key, row.dedup_hash, row.job, row.event_date)
         known_jobs.add((row.record_type, row.dedup_hash, row.job))
-    # This account's other King runs. One charge covers every filing its run combined into
+    # This account's other runs in the county. One charge covers every filing its run combined into
     # it (same_run), so a filing is charged when any row of its run and property was.
     live = db.execute(sa_text(f"""
         WITH mine AS (
           SELECT r.job_id::text AS job, r.dedup_hash, r.parcel_id, sc.record_type, r.is_duplicate, r.duplicate_reason,
-                 {filing_key_sql('r', 'sc.record_type')} AS filing,
+                 {filing_key_sql('r', 'sc.record_type', rules.county)} AS filing,
                  {_event_date_sql('r', 'sc.record_type')} AS event_date,
                  CASE WHEN j.status = 'done' OR j.billing_applied_at IS NOT NULL THEN {_delivered_sql('r')}
                       ELSE false END AS charged,
@@ -184,7 +216,7 @@ def _charged(db, user_id, job_id, record_type, rows) -> tuple[_Charged, _Charged
           JOIN jobs j ON j.id = r.job_id AND j.user_id = r.user_id
           JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id
           WHERE r.user_id = CAST(:uid AS uuid) AND r.job_id <> CAST(:jid AS uuid)
-            AND lower(btrim(sc.county)) = 'king' AND upper(btrim(sc.state)) = 'WA'
+            AND lower(btrim(sc.county)) = :county AND upper(btrim(sc.state)) = 'WA'
             AND sc.record_type = ANY(CAST(:types AS text[])) AND r.dedup_hash IS NOT NULL
         ), marked AS (
           SELECT mine.*, bool_or(charged) OVER (PARTITION BY job, dedup_hash) AS group_charged,
@@ -217,15 +249,18 @@ def _charged(db, user_id, job_id, record_type, rows) -> tuple[_Charged, _Charged
     return out, busy
 
 
-def _already_charged(row, charged: _Charged, record_type, *, cross: bool, same: bool) -> str | None:
+def _already_charged(row, charged: _Charged, record_type, rules: _Rules) -> str | None:
     """The run that charged this row's filing ("" when its rows are gone), or None."""
-    filing, dedup_hash, twin = row["filing"], row["dedup_hash"], _TWINS.get(record_type)
+    filing, dedup_hash = row["filing"], row["dedup_hash"]
+    twin = rules.twins.get(record_type) if rules.cross else None
     if not filing:
         return None
-    job = charged.same_filing(record_type, filing, dedup_hash, row["parcel_id"]) if same else None
-    if job is None and cross and twin:
+    job = charged.same_filing(record_type, filing, dedup_hash, row["parcel_id"]) if rules.by_filing else None
+    if job is None and twin:
         job = charged.same_filing(twin, filing, dedup_hash, row["parcel_id"])
-    if job is not None or not (cross and twin):
+    # A Snohomish row's date can be its future auction, so it never tells two notices apart:
+    # there only the sale number does.
+    if job is not None or not twin or rules.county == "snohomish":
         return job
     # Charged under the other type, but its row is gone: only a filing recorded after that
     # day is certainly another one.
@@ -233,11 +268,11 @@ def _already_charged(row, charged: _Charged, record_type, *, cross: bool, same: 
     return "" if day and not (row["event_date"] and row["event_date"] > day) else None
 
 
-def _is_new(row, charged: _Charged, record_type) -> bool:
+def _is_new(row, charged: _Charged, record_type, rules: _Rules) -> bool:
     """A later filing on a property this account was charged for."""
     key, day = (record_type, row["dedup_hash"]), row["event_date"]
-    if not row["filing"] or day is None \
-            or _already_charged(row, charged, record_type, cross=True, same=True) is not None:
+    if not row["filing"] or day is None or _already_charged(
+            row, charged, record_type, replace(rules, cross=True, by_filing=True)) is not None:
         return False
     since = charged.unknown_since.get(key)
     # An auction date lies ahead of its notice, so it cannot date an unknown one.
@@ -260,6 +295,15 @@ def _set_rule(db, user_id, row_id, rule, *, charged_by=None) -> None:
         "WHERE id = CAST(:rid AS uuid) AND user_id = CAST(:uid AS uuid)"),
         {"k": RULE_KEY, "v": rule, "rid": str(row_id), "uid": str(user_id),
          **({} if charged_by is None else {"src": charged_by or None})})
+
+
+def _run_of(db, job_id, user_id):
+    """The run's county, state and record type, or None."""
+    return db.execute(sa_text(
+        "SELECT sc.county, sc.state, sc.record_type FROM jobs j JOIN scraper_configs sc "
+        "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id "
+        "WHERE j.id = CAST(:jid AS uuid) AND j.user_id = CAST(:uid AS uuid)"),
+        {"jid": str(job_id), "uid": str(user_id)}).first()
 
 
 def reset_marks(db, job_id, user_id) -> None:
@@ -286,19 +330,21 @@ def settle_filings(db, job_id, user_id, record_type) -> tuple[int, int]:
         sort_key_for,
     )
 
+    run = _run_of(db, job_id, user_id)
+    rules = _rules(run.county, run.state, record_type) if run else None
+    if rules is None:
+        return 0, 0
     _lock(db, user_id)
     if db.execute(sa_text("SELECT billing_applied_at IS NOT NULL FROM jobs WHERE id = CAST(:jid AS uuid)"),
                   {"jid": str(job_id)}).scalar():
         db.rollback()                      # charged already: its rows are settled
         return 0, 0
     rows = [dict(r) for r in db.execute(
-        sa_text(_OWN_ROWS), {"jid": str(job_id), "uid": str(user_id), "rt": record_type}).mappings()]
+        sa_text(_own_rows_sql(rules.county)), {"jid": str(job_id), "uid": str(user_id), "rt": record_type}).mappings()]
     if not rows:
         db.rollback()
         return 0, 0
-    certain, charged = _charged(db, user_id, job_id, record_type, rows)
-    cross = bool(settings.KING_DEATH_FILING_ONE_CLAIM)
-    by_filing = bool(settings.KING_FILING_ID_DEDUP)
+    certain, charged = _charged(db, user_id, job_id, record_type, rows, rules)
     rank = sort_key_for(record_type)
     groups: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
@@ -308,9 +354,9 @@ def settle_filings(db, job_id, user_id, record_type) -> tuple[int, int]:
         members = groups[dedup_hash]
         lead = next((m for m in members if not m["is_duplicate"]), None)
         if lead is None:
-            fresh = [m for m in members if by_filing and _is_new(m, charged, record_type)]
+            fresh = [m for m in members if rules.by_filing and _is_new(m, charged, record_type, rules)]
             if not fresh:
-                waiting = [m for m in members if by_filing and _is_new(m, certain, record_type)]
+                waiting = [m for m in members if rules.by_filing and _is_new(m, certain, record_type, rules)]
                 if waiting:
                     _set_rule(db, user_id, max(waiting, key=lambda m: m["event_date"])["id"], WAITING_NEW)
                 continue
@@ -320,23 +366,23 @@ def settle_filings(db, job_id, user_id, record_type) -> tuple[int, int]:
             _set_rule(db, user_id, fresh[0]["id"], NEW_FILING)
             delivered += 1
             continue
-        charged_by = _already_charged(lead, charged, record_type, cross=cross, same=by_filing)
+        charged_by = _already_charged(lead, charged, record_type, rules)
         if charged_by is not None:
             # The charge would be for the old filing: another filing of the group takes its
             # place if there is one, otherwise there is nothing to charge for.
             others = sorted((m for m in members if m is not lead and _already_charged(
-                m, charged, record_type, cross=cross, same=by_filing) is None), key=rank)
+                m, charged, record_type, rules) is None), key=rank)
             # None is free now, but one may be held only by an unfinished run: it waits for
             # that run's outcome, the lead itself before its siblings.
             waiting = [] if others else sorted((m for m in members if _already_charged(
-                m, certain, record_type, cross=cross, same=by_filing) is None),
+                m, certain, record_type, rules) is None),
                 key=lambda m: (m is not lead, rank(m)))
             waits = waiting[0] if waiting else None
             _set_rule(db, user_id, lead["id"], WAITING_LEAD if waits is lead else SAME_FILING,
                       charged_by=charged_by)
             if waits is not None and waits is not lead:
                 _set_rule(db, user_id, waits["id"], WAITING_LEAD, charged_by=_already_charged(
-                    waits, charged, record_type, cross=cross, same=by_filing))
+                    waits, charged, record_type, rules))
                 _repoint_claim_anchor(db, user_id, dedup_hash, waits["id"], [lead["id"]])
             if others:
                 # Late delivery finds a held row by its claim.
@@ -357,18 +403,15 @@ def record_charged(db, job_id, user_id, result_id=None) -> None:
     a run that is not handled here."""
     if not enabled():
         return
-    run = db.execute(sa_text(
-        "SELECT sc.county, sc.state, sc.record_type FROM jobs j JOIN scraper_configs sc "
-        "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id "
-        "WHERE j.id = CAST(:jid AS uuid) AND j.user_id = CAST(:uid AS uuid)"),
-        {"jid": str(job_id), "uid": str(user_id)}).first()
-    if run is None or not applies_to(run.county, run.state, run.record_type):
+    run = _run_of(db, job_id, user_id)
+    rules = _rules(run.county, run.state, run.record_type) if run else None
+    if rules is None:
         return
     db.execute(sa_text(f"""
         INSERT INTO king_filing_deliveries (user_id, filing_key, record_type, dedup_hash, event_date, job_id)
         SELECT DISTINCT ON (f.filing, f.dedup_hash) CAST(:uid AS uuid), left(f.filing, 160), CAST(:rt AS varchar),
                f.dedup_hash, f.event_date, CAST(:jid AS uuid)
-        FROM (SELECT r.dedup_hash, {filing_key_sql('r', 'CAST(:rt AS text)')} AS filing,
+        FROM (SELECT r.dedup_hash, {filing_key_sql('r', 'CAST(:rt AS text)', rules.county)} AS filing,
                      {_event_date_sql('r', 'CAST(:rt AS text)')} AS event_date
               FROM results r
               WHERE r.job_id = CAST(:jid AS uuid) AND r.user_id = CAST(:uid AS uuid)
@@ -390,24 +433,21 @@ def lock_for_late_delivery(db, user_id) -> None:
 
 
 def _one_row(db, job_id, user_id, result_id):
-    """(record type, row) of one row handled here, else None."""
-    run = db.execute(sa_text(
-        "SELECT sc.county, sc.state, sc.record_type FROM jobs j JOIN scraper_configs sc "
-        "ON sc.id = j.scraper_config_id WHERE j.id = CAST(:jid AS uuid) AND j.user_id = CAST(:uid AS uuid)"),
-        {"jid": str(job_id), "uid": str(user_id)}).first()
-    if run is None or not applies_to(run.county, run.state, run.record_type):
+    """(record type, row, rules) of one row handled here, else None."""
+    run = _run_of(db, job_id, user_id)
+    rules = _rules(run.county, run.state, run.record_type) if run else None
+    if rules is None:
         return None
-    row = db.execute(sa_text(_OWN_ROWS + " AND r.id = CAST(:rid AS uuid)"),
+    row = db.execute(sa_text(_own_rows_sql(rules.county) + " AND r.id = CAST(:rid AS uuid)"),
                      {"jid": str(job_id), "uid": str(user_id), "rt": run.record_type,
                       "rid": str(result_id)}).mappings().first()
-    return (run.record_type, dict(row)) if row else None
+    return (run.record_type, dict(row), rules) if row else None
 
 
-def _may_charge(row, charged: _Charged, record_type, *, as_new: bool) -> bool:
+def _may_charge(row, charged: _Charged, record_type, rules: _Rules, *, as_new: bool) -> bool:
     if as_new:
-        return bool(settings.KING_FILING_ID_DEDUP) and _is_new(row, charged, record_type)
-    return _already_charged(row, charged, record_type, cross=bool(settings.KING_DEATH_FILING_ONE_CLAIM),
-                            same=bool(settings.KING_FILING_ID_DEDUP)) is None
+        return rules.by_filing and _is_new(row, charged, record_type, rules)
+    return _already_charged(row, charged, record_type, rules) is None
 
 
 def settle_waiting(limit: int = 50) -> int:
@@ -440,13 +480,15 @@ def settle_waiting(limit: int = 50) -> int:
             if rule not in _WAITING:
                 db.rollback()
                 continue
-            record_type, row = one
+            record_type, row, rules = one
             as_new = rule == WAITING_NEW
-            certain, busy = _charged(db, item.uid, item.job, record_type, [row])
-            if not _may_charge(row, certain, record_type, as_new=as_new):
+            certain, busy = _charged(db, item.uid, item.job, record_type, [row], rules)
+            if not _may_charge(row, certain, record_type, rules, as_new=as_new):
                 _set_rule(db, item.uid, item.id, SAME_FILING)
-            elif _may_charge(row, busy, record_type, as_new=as_new):
-                reason = NOT_QUALIFIED if record_type == "code_violation" else NO_ADDRESS
+            elif _may_charge(row, busy, record_type, rules, as_new=as_new):
+                policy = (row["enrichment_data"] or {}).get(POLICY_KEY)
+                reason = (NOT_QUALIFIED if record_type == "code_violation" or policy == POLICY_SNOHOMISH
+                          else NO_ADDRESS)
                 db.execute(sa_text(
                     "UPDATE results SET is_duplicate = false, duplicate_reason = NULL, "
                     "  duplicate_source_job_id = NULL, duplicate_source_at = NULL, "
@@ -466,12 +508,12 @@ def hide_if_charged(db, job_id, user_id, result_id) -> bool:
     one = _one_row(db, job_id, user_id, result_id) if enabled() else None
     if one is None:
         return False
-    record_type, row = one
+    record_type, row, rules = one
     as_new = (row["enrichment_data"] or {}).get(RULE_KEY) == NEW_FILING
-    certain, busy = _charged(db, user_id, job_id, record_type, [row])
-    if _may_charge(row, busy, record_type, as_new=as_new):
+    certain, busy = _charged(db, user_id, job_id, record_type, [row], rules)
+    if _may_charge(row, busy, record_type, rules, as_new=as_new):
         return False
-    if _may_charge(row, certain, record_type, as_new=as_new):
+    if _may_charge(row, certain, record_type, rules, as_new=as_new):
         return True
     db.execute(sa_text(
         "UPDATE results SET is_duplicate = true, duplicate_reason = 'superseded' "

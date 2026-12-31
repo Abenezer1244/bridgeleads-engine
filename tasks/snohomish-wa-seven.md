@@ -444,3 +444,18 @@ automatic-delivery promise for snohomish_v1, isHeldBack mirrors not_qualified_co
   empty-tab redirect mid-run.
 - Still open (owner / counsel): O5 Tribune terms; O4 blocked sources (probate, divorce, death certificates, code
   violations, tax-foreclosure list; Everett / Mukilteo / Arlington / Monroe code portals need a terms review).
+
+## One charge per auction notice (owner, 2026-12-30: "Once")
+
+Snohomish pre_foreclosure and trustee_sale read the same Tribune notices, and since migration 180 each record type
+claims a property on its own, so one notice could be charged under both. Found on admin runs only.
+
+Plan: reuse the King filing rule (src/workers/tasks_helpers/king_filings.py), which already covers concurrent runs,
+held rows, late delivery, re-runs and purged rows. No migration.
+- [ ] Per-county rules in king_filings: Snohomish pairs pre_foreclosure with trustee_sale, keyed by the trustee's
+      sale number; a made-up number (REF-/APN-) is no key. King behaviour unchanged.
+- [ ] Switch SNOHOMISH_NOTICE_ONE_CHARGE (default off), in settings.py and .env.example.
+- [ ] A row waiting on another run goes to late delivery under the hold its policy releases.
+- [ ] Tests: both directions, held or failed first run not counted, other notice on the property still charged,
+      concurrent runs, late delivery, switch off, King suite unchanged.
+- [ ] Codex review, security review, then owner approval to push, merge and switch on.
