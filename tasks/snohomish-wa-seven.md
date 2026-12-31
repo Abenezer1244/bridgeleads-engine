@@ -459,9 +459,11 @@ held rows, late delivery, re-runs and purged rows. No migration.
 - [x] A row waiting on another run goes to late delivery under the hold its policy releases.
 - [x] Tests: both directions, held or failed first run not counted, other notice on the property still charged,
       concurrent runs, late delivery, switch off, King suite unchanged.
-- [x] Codex review, security review, then owner approval to push, merge and switch on.
+- [x] Codex review and security review.
+- [x] Owner approval to push and open the PR (2026-12-30).
+- [ ] Owner approval to merge, then to switch on.
 
-Result (2026-12-30): not pushed, switch off everywhere. Replayed read-only on the admin run af3b1d27: 6 of its 13
+Result (2026-12-30): not merged, switch off everywhere. Replayed read-only on the admin run af3b1d27: 6 of its 13
 billed leads would have been hidden, the same 6 already charged as pre_foreclosure; lookup 0.12 s. No customer
 account had a notice charged under both types. Codex r1 NO-GO (2 P1 on waiting rows, fixed; P2 scan cost, measured,
 no change), r2 GO. A same-type later notice on a delivered property stays under the property rule, as before.
