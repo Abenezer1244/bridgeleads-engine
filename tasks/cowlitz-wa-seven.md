@@ -215,7 +215,9 @@ billed before the rule do not change or bill again.
 
 ## 6. Trustee-sale matching and financial accuracy
 - All 34 notice images read. The approved sale date appears in the image text on 34/34 (3799007 is written
-  out in words) and the approved amount on 33/33.
+  out in words) and the approved amount on 32/33. On
+  3799890 OCR reads $467,298.78 through a watermark; the original note was $197,359.00, which fits the approved
+  $167,298.78, not the OCR.
 - 3799007: the borrower partly cured the default. The notice asks $5,384.54 to cure and states a total
   principal balance of $353,431.11. An operator should confirm it before it is entered.
 - 15 of 34 source links are dead since the recorder re-indexed. Links now use the recording's name.
