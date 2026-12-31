@@ -11,10 +11,11 @@ date). ``delinquent_amount`` is everything past due on the parcel today (the rea
 balance); ``bill_year`` is the oldest year owing, the same meaning the shared
 months-delinquent filter gives King's and Snohomish's.
 
-RECENCY CAP: Asotin is exempt from the product's 18-month cap (owner decision
-2026-12-31, TAX_CAP_EXEMPT_SOURCES in api/tax_filters). If that exemption is ever
-removed, a parcel past the cap is dropped here, before anything could bill a lead that
-every list hides. Columbia and Ferry share this reader and keep their own behaviour.
+RECENCY CAP: Asotin and Columbia are exempt from the product's 18-month cap (owner
+decisions 2026-12-31, TAX_CAP_EXEMPT_SOURCES in api/tax_filters). If an exemption is
+ever removed, that county's parcels past the cap are dropped here, before anything
+could bill a lead that every list hides (DROPS_CAPPED). Ferry shares this reader and
+keeps its own behaviour.
 
 NEVER A FALSE ZERO: the cache must cover at least 95% of the county's inventory with
 answers from the last 10 days, or the job fails loudly instead of returning a short
@@ -90,6 +91,8 @@ class AsotinWATaxDelinquentScraper(BridgeScraper):
 
     COUNTY = "asotin"
     SOURCE = SOURCE
+    # Drop a parcel past the recency cap unless its source is exempt (see RECENCY CAP).
+    DROPS_CAPPED = True
 
     @classmethod
     def collection_scope(cls, record_type: str):
@@ -146,7 +149,7 @@ class AsotinWATaxDelinquentScraper(BridgeScraper):
                 record_type=RECORD_TYPE,
             )
         capped = 0
-        if self.SOURCE == SOURCE and SOURCE not in TAX_CAP_EXEMPT_SOURCES:
+        if self.DROPS_CAPPED and self.SOURCE not in TAX_CAP_EXEMPT_SOURCES:
             min_year = tax_cap_min_year(datetime.now(UTC).date())
             shown = [r for r in rows if r.oldest_delinquent_year >= min_year]
             rows, capped = shown, len(rows) - len(shown)

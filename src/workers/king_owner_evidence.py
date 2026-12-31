@@ -121,7 +121,7 @@ def _evidence(row) -> dict:
     elif row.outcome != "found" or not (row.owner_name or "").strip():
         match = "absent"
     elif (ed.get(POLICY_RECORD_TYPE_KEY) in (*KING_FORECLOSURE_TYPES, "tax_delinquent")
-          and not _same_owner(row.owner_name, row.party_name, owner_matches_party)):
+          and not same_owner(row.owner_name, row.party_name, owner_matches_party)):
         match = "different"
     else:
         match = "verified"
@@ -130,7 +130,7 @@ def _evidence(row) -> dict:
             "observed_at": row.observed_at.isoformat() if row.observed_at else None}
 
 
-def _same_owner(owner: str, party: str | None, person_match) -> bool:
+def same_owner(owner: str, party: str | None, person_match) -> bool:
     """A person in common (whole names), or the same company, trust or estate name."""
     def key(name: str | None) -> str:
         return "".join(c for c in (name or "").upper() if c.isalnum())

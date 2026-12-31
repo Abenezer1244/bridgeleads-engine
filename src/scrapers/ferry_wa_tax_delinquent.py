@@ -35,3 +35,4 @@ class FerryWATaxDelinquentScraper(AsotinWATaxDelinquentScraper):
 
     COUNTY = "ferry"
     SOURCE = SOURCE
+    DROPS_CAPPED = False  # unchanged behaviour: Ferry has no owner decision on the cap

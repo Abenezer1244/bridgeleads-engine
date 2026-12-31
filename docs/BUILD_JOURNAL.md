@@ -19,6 +19,18 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-31 — Clark: an owner check, off by default
+
+**Built:** no migration, behind `CLARK_STRICT_QUALIFICATION` and `CLARK_STRICT_LATE_DELIVERY_ENABLED` (both off). A new Clark lead is delivered and billed only when the county's page for its own parcel names a matching owner. A death filing accepts any owner on record. Clark leads no longer fill "heirs". Unused Clark tax and divorce mappings and a dead scraper class are gone.
+
+**Tried / Decided:** the owner is judged in memory and only the verdict is kept, so there is no owner-name table to protect or erase. The first plan had one.
+
+**Caught & fixed:** Codex: the late-delivery switch alone stored verdicts on rows outside the policy. Browser check: the web app hides an error over 160 characters, so a held run said "try running the scraper again".
+
+**Facts learned:** a page check can pass with a pop-up covering the page; assert that no dialog is open. `test_rls_isolation.py` leaves its role's grants in the first database it runs in, and `test_shared_scrape.py` then fails there.
+
+---
+
 ## 2026-12-30 — A Snohomish auction notice is charged once
 
 **Built:** branch `feat/snohomish-one-charge-per-notice`, no migration, behind `SNOHOMISH_NOTICE_ONE_CHARGE` (default off). Pre-foreclosure and trustee sale read the same notices there, and each record type claims a property on its own, so one notice could be charged twice. The King filing rule (`king_filings.py`) now has rules per county: Snohomish pairs those two types, matched on the trustee's sale number, or on the deed's recording number plus the auction date when no sale number is printed (17 of 118 notices). A different notice on the property is still charged when it arrives under the other type. King's behaviour is unchanged.

@@ -62,6 +62,12 @@ POLICY_KING_STRICT = "king_strict_v1"
 # address and a mailing address, judged after enrichment (tasks/asotin-completion.md).
 POLICY_ASOTIN_STRICT = "asotin_strict_v1"
 ASOTIN_STRICT_TYPES = ("probate", "pre_foreclosure", "trustee_sale", "tax_delinquent")
+# Clark County, WA: an owner the county's own Fact Sheet names for the lead's parcel, a property
+# address and a mailing address. Stamped only while settings.CLARK_STRICT_QUALIFICATION is on
+# (src/workers/clark_owner_evidence.py).
+POLICY_CLARK_STRICT = "clark_strict_v1"
+CLARK_STRICT_TYPES = ("probate", "death_certificate", "pre_foreclosure", "trustee_sale")
+CLARK_EVIDENCE_SOURCE = "clark_pic"
 # Cowlitz County, WA: every live type and the tax list. A parcel the Assessor lists, its deed
 # holder verified as the lead's party, a property address and a mailing address. Stamped only
 # while settings.COWLITZ_STRICT_QUALIFICATION is on (src/workers/cowlitz_owner_evidence.py).
@@ -69,9 +75,10 @@ POLICY_COWLITZ_STRICT = "cowlitz_strict_v1"
 COWLITZ_STRICT_TYPES = ("probate", "death_certificate", "pre_foreclosure", "trustee_sale", "tax_delinquent")
 COWLITZ_EVIDENCE_SOURCE = "cowlitz_assessor"
 POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER, POLICY_KING_STRICT,
-            POLICY_ASOTIN_STRICT, POLICY_COWLITZ_STRICT)
+            POLICY_ASOTIN_STRICT, POLICY_CLARK_STRICT, POLICY_COWLITZ_STRICT)
 # The policies that hold a whole run's incomplete rows and rank a qualified row first.
-STRICT_POLICIES = (POLICY_SNOHOMISH, POLICY_KING_STRICT, POLICY_ASOTIN_STRICT, POLICY_COWLITZ_STRICT)
+STRICT_POLICIES = (POLICY_SNOHOMISH, POLICY_KING_STRICT, POLICY_ASOTIN_STRICT, POLICY_CLARK_STRICT,
+                   POLICY_COWLITZ_STRICT)
 KING_FORECLOSURE_TYPES = ("pre_foreclosure", "trustee_sale")
 KING_STRICT_TYPES = ("probate", "death_certificate", *KING_FORECLOSURE_TYPES, "tax_delinquent")
 KING_EVIDENCE_SOURCE = "king_parcel_owners"
@@ -276,6 +283,17 @@ def cowlitz_pin(parcel_id: Any) -> str | None:
     return pin if _COWLITZ_PIN_RE.fullmatch(pin) else None
 
 
+def clark_pin(parcel_id: Any) -> str | None:
+    """A Clark parcel as its digits (dashes, spaces and leading zeros dropped), else None.
+
+    The county's page answers for the number in this form and must echo it before any verdict
+    is stored, so a mistyped parcel is never verified."""
+    if not isinstance(parcel_id, str):
+        return None
+    pin = parcel_id.strip(_TRIM).replace("-", "").replace(" ", "")
+    return (pin.lstrip("0") or None) if pin.isascii() and pin.isdigit() else None
+
+
 def party_fingerprint(party_name: Any) -> str | None:
     """sha256 hex of the party name exactly as stored: evidence is valid only for it."""
     if not isinstance(party_name, str):
@@ -333,14 +351,18 @@ def _owner_match(row: Any, ed: dict, source: str, pin: str) -> str | None:
 
 
 def _king_reasons(row: Any, ed: dict) -> list[str]:
+    return _verified_owner_reasons(row, ed, KING_EVIDENCE_SOURCE, king_pin(_field(row, "parcel_id"), ed))
+
+
+def _verified_owner_reasons(row: Any, ed: dict, source: str, pin: str | None) -> list[str]:
+    """king_strict_v1 and clark_strict_v1: an owner verified for ``pin``, and both addresses."""
     reasons: list[str] = []
-    pin = king_pin(_field(row, "parcel_id"), ed)
     if pin is None:
         reasons.append(PARCEL_UNRESOLVED)
     if not _usable(_str(_field(row, "party_name"))):
         reasons.append(MISSING_OWNER)
     elif pin is not None:
-        match = _owner_match(row, ed, KING_EVIDENCE_SOURCE, pin)
+        match = _owner_match(row, ed, source, pin)
         if match != "verified":
             reasons.append({"different": OWNER_CONFLICT, "absent": OWNER_NOT_ON_RECORD}
                            .get(match, OWNER_PENDING))
@@ -394,6 +416,8 @@ def qualification_reasons(row: Any) -> list[str]:
         return _snohomish_reasons(row, ed)
     if policy == POLICY_KING_STRICT:
         return _king_reasons(row, ed)
+    if policy == POLICY_CLARK_STRICT:
+        return _verified_owner_reasons(row, ed, CLARK_EVIDENCE_SOURCE, clark_pin(_field(row, "parcel_id")))
     if policy == POLICY_ASOTIN_STRICT:
         return _asotin_reasons(row)
     if policy == POLICY_COWLITZ_STRICT:
@@ -496,6 +520,11 @@ def qualification_state(row: Any) -> str | None:
         ) or (MISSING_PROPERTY_ADDRESS in reasons
               and _str(ed.get("property_lookup_outcome")) in _PROPERTY_SETTLED)
         return ENRICHMENT_PENDING if set(reasons) <= waiting and not settled else NOT_QUALIFIED_STATE
+    if policy == POLICY_CLARK_STRICT:
+        # The mailing sweep brings the owner's verdict with the mailing address.
+        return (ENRICHMENT_PENDING if set(reasons) <= {OWNER_PENDING, MAILING_UNRESOLVED}
+                and not (MAILING_UNRESOLVED in reasons and _mailing_ended(ed))
+                else NOT_QUALIFIED_STATE)
     if policy in (POLICY_ASOTIN_STRICT, POLICY_COWLITZ_STRICT):
         # Only a mailing address can still arrive (the mailing sweep; a later run delivers it).
         return (ENRICHMENT_PENDING if reasons == [MAILING_UNRESOLVED] and not _mailing_ended(ed)
@@ -561,11 +590,17 @@ def king_pin_sql(alias: str) -> str:
             f"THEN {mapped} END)")
 
 
-def _king_checks_sql(alias: str) -> str:
-    """The king_strict_v1 checks (the SQL twin of _king_reasons returning [])."""
+def clark_pin_sql(alias: str) -> str:
+    """SQL twin of clark_pin; NULL for a row whose parcel is not a number."""
+    raw = f"replace(replace({_btrim(f'{alias}.parcel_id')}, '-', ''), ' ', '')"
+    return f"(CASE WHEN {raw} COLLATE \"C\" ~ '^[0-9]+$' THEN NULLIF(ltrim({raw}, '0'), '') END)"
+
+
+def _verified_owner_checks_sql(alias: str, source: str, pin_sql: str) -> str:
+    """The king_strict_v1 / clark_strict_v1 checks (SQL twin of _verified_owner_reasons == [])."""
     return " AND ".join((
         _usable_sql(f"{alias}.party_name"),
-        *_owner_verified_sql(alias, KING_EVIDENCE_SOURCE, king_pin_sql(alias)),
+        *_owner_verified_sql(alias, source, pin_sql),
         _known_address_sql(f"{alias}.property_address"),
         _known_address_sql(f"{alias}.mailing_address"),
     ))
@@ -682,7 +717,8 @@ def qualified_sql(alias: str) -> str:
     return (f"({policy} NOT IN ({policies}) "
             f"OR ({policy} = '{POLICY_CODE_VIOLATION}' AND COALESCE(({checks}), false)) "
             f"OR ({policy} = '{POLICY_SNOHOMISH}' AND COALESCE(({_snohomish_checks_sql(alias)}), false)) "
-            f"OR ({policy} = '{POLICY_KING_STRICT}' AND COALESCE(({_king_checks_sql(alias)}), false)) "
+            f"OR ({policy} = '{POLICY_KING_STRICT}' AND COALESCE(({_verified_owner_checks_sql(alias, KING_EVIDENCE_SOURCE, king_pin_sql(alias))}), false)) "
+            f"OR ({policy} = '{POLICY_CLARK_STRICT}' AND COALESCE(({_verified_owner_checks_sql(alias, CLARK_EVIDENCE_SOURCE, clark_pin_sql(alias))}), false)) "
             f"OR ({policy} = '{POLICY_ASOTIN_STRICT}' AND COALESCE(({_asotin_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_COWLITZ_STRICT}' AND COALESCE(({_cowlitz_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_TAX_OWNER}' "

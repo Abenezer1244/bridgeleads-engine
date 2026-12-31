@@ -128,7 +128,7 @@ def prepare_run(db, job_id: str, user_id: str, *, county: str | None, record_typ
 def judge(holders: set[str] | None, party: str | None) -> str:
     """``holders``: the names the layer shows for the parcel; None when it lists no such parcel."""
     from src.scrapers.enrichment.king_parcel_repair import owner_matches_party
-    from src.workers.king_owner_evidence import _same_owner
+    from src.workers.king_owner_evidence import same_owner
 
     if holders is None:
         return "no_parcel"
@@ -137,4 +137,4 @@ def judge(holders: set[str] | None, party: str | None) -> str:
         return "absent"
     if len(named) > 1:
         return "several"   # the layer contradicts itself: never pick one
-    return "verified" if _same_owner(next(iter(named)), party, owner_matches_party) else "different"
+    return "verified" if same_owner(next(iter(named)), party, owner_matches_party) else "different"

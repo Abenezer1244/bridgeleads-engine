@@ -19,6 +19,7 @@ from src.api.lead_qualification import (
     HOLD_KEY,
     POLICIES,
     POLICY_ASOTIN_STRICT,
+    POLICY_CLARK_STRICT,
     POLICY_COWLITZ_STRICT,
     POLICY_KEY,
     POLICY_KING_STRICT,
@@ -146,7 +147,7 @@ _HOLD_SIBLINGS_SQL = (  # splices only module constants; every value is bound
 )
 
 
-# A King, Asotin or Cowlitz prior-run copy (king_tax_owner_v1, king_strict_v1, asotin_strict_v1, cowlitz_strict_v1) of a lead whose claim holder is still HELD repeats a lead
+# A King, Asotin, Clark or Cowlitz prior-run copy (king_tax_owner_v1 and the strict policies) of a lead whose claim holder is still HELD repeats a lead
 # nobody delivered: it is held with the same mark, so it is listed as held back, never
 # as "already delivered" (Codex). Decided by the worker, which can read the claims; the
 # API role cannot. Frozen with the run like every hold. Only the claim that applies to
@@ -157,7 +158,7 @@ def _hold_copies_of_held_sql() -> str:
         "  || jsonb_build_object(CAST(:key AS text), CAST(:reason AS text)))::json "
         "WHERE r.job_id = :jid AND r.user_id = CAST(:uid AS uuid) "
         "  AND r.is_duplicate = true AND COALESCE(r.duplicate_reason, 'prior_run') = 'prior_run' "
-        f"  AND r.enrichment_data->>'{POLICY_KEY}' IN ('{POLICY_KING_TAX_OWNER}', '{POLICY_KING_STRICT}', '{POLICY_ASOTIN_STRICT}', '{POLICY_COWLITZ_STRICT}') "
+        f"  AND r.enrichment_data->>'{POLICY_KEY}' IN ('{POLICY_KING_TAX_OWNER}', '{POLICY_KING_STRICT}', '{POLICY_ASOTIN_STRICT}', '{POLICY_CLARK_STRICT}', '{POLICY_COWLITZ_STRICT}') "
         "  AND COALESCE(r.enrichment_data->>:key, '') = '' "
         "  AND EXISTS (SELECT 1 FROM delivered_records d JOIN results h ON h.id = d.first_result_id "
         "              JOIN jobs hj ON hj.id = h.job_id AND hj.user_id = h.user_id "
