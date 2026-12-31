@@ -628,20 +628,76 @@ class EagleWebScraper(BridgeScraper):
         and its evidence. Any lookup failure leaves the row as it was."""
         from src.scrapers.enrichment import pacs_parcel
 
-        rows = [r for r in records if r.enrichment_data.get("recording_apn_lookup") == "unreadable"
-                and len(getattr(r, "_index_parcel_prefix", None) or "") >= 10]
-        if not rows:
+        unread = [r for r in records if r.enrichment_data.get("recording_apn_lookup") == "unreadable"]
+        reviewed: list[tuple[ScrapedRecord, str]] = []
+
+        def candidate(record: ScrapedRecord, geo: str, how: str) -> None:
+            record.enrichment_data["recording_apn_lookup"] = "ambiguous"
+            record.enrichment_data["apn_candidates"] = [geo]
+            record.enrichment_data["recording_apn_evidence"] = (
+                f"{how} -> only parcel {geo} on the assessor roll (needs review)")
+            reviewed.append((record, geo))
+
+        rows = [r for r in unread if len(getattr(r, "_index_parcel_prefix", None) or "") >= 10]
+        if rows:
+            found = await asyncio.to_thread(pacs_parcel.resolve_prefixes, self.county,
+                                            [r._index_parcel_prefix for r in rows])
+            for r in rows:
+                if geo := found.get(r._index_parcel_prefix):
+                    candidate(r, geo, f"handwritten parcel; index prefix {r._index_parcel_prefix}")
+
+        # Benton: a shorter prefix, but a platted lot the assessor lists as exactly one parcel.
+        lots = {}
+        if self.county.lower() == "benton":
+            for r in unread:
+                lot = (pacs_parcel.platted_lot(getattr(r, "_index_text", "") or "")
+                       if "apn_candidates" not in r.enrichment_data else None)
+                if lot:
+                    lots[id(r)] = (r, lot)
+        if lots:
+            on_plat = await asyncio.to_thread(pacs_parcel.resolve_platted_lots, self.county,
+                                              [lot for _, lot in lots.values()])
+            for r, lot in lots.values():
+                geo = on_plat.get(lot)
+                shown = re.search(r"Parcel:\s*(\d{1,14})\.\.\.", r._index_text, re.I)
+                prefix = shown.group(1) if shown else ""
+                if geo and geo.startswith(prefix):
+                    candidate(r, geo, f"index legal lot {lot.lot} block {lot.block}; "
+                                      f"index prefix {prefix or 'none'}")
+        if reviewed:
+            await self._apply_review_decisions(reviewed)
+
+    async def _apply_review_decisions(self, reviewed: list[tuple[ScrapedRecord, str]]) -> None:
+        """An operator's decision on a recording (src/workers/parcel_review.py), applied before
+        the run saves the row, so claim, enrichment and billing stay the normal pipeline.
+
+        An approval counts only when THIS run found the same single candidate; the row then is
+        what a readable cover sheet gives. A rejection drops the candidate. Unreadable
+        decisions leave the candidate for review: nothing is ever attached on a doubt."""
+        from src.db.session import system_sync_session
+        from src.workers.parcel_review import decisions, instrument_of
+
+        def load() -> dict:
+            with system_sync_session() as db:
+                return decisions(db, self.state, self.county,
+                                 [instrument_of(r.doc_type) for r, _ in reviewed])
+
+        try:
+            decided = await asyncio.to_thread(load)
+        except Exception as exc:  # noqa: BLE001 -- still a review candidate, never attached
+            _logger.warning("%s: parcel review decisions not read: %s", self.county, type(exc).__name__)
             return
-        found = await asyncio.to_thread(pacs_parcel.resolve_prefixes, self.county,
-                                        [r._index_parcel_prefix for r in rows])
-        for r in rows:
-            geo = found.get(r._index_parcel_prefix)
-            if geo:
-                r.enrichment_data["recording_apn_lookup"] = "ambiguous"
-                r.enrichment_data["apn_candidates"] = [geo]
-                r.enrichment_data["recording_apn_evidence"] = (
-                    f"handwritten parcel; index prefix {r._index_parcel_prefix} -> only parcel {geo} "
-                    f"on the assessor roll (needs review)")
+        for record, geo in reviewed:
+            decision, parcel = decided.get(instrument_of(record.doc_type), (None, None))
+            ed = record.enrichment_data
+            if decision == "approved" and parcel == geo:
+                record.parcel_id = geo
+                ed["recording_apn_lookup"], ed["parcel_source"] = "found", "operator_review"
+                ed.pop("apn_candidates", None)
+            elif decision == "rejected":
+                ed["recording_apn_lookup"] = "unreadable"
+                ed["recording_apn_evidence"] = "operator review: the index's parcel was rejected"
+                ed.pop("apn_candidates", None)
 
     async def _read_cover_sheet(self, url: str, name: str, prefix: str | None, *, delay_first: bool,
                                 instrument: str | None = None):
@@ -1415,6 +1471,7 @@ class EagleWebScraper(BridgeScraper):
                 # 200 characters, so the cover-sheet check cannot rely on it (Codex P1).
                 _prefix = re.search(r"Parcel:\s*(\d{4,})\.\.\.", f"{summary} {desc}", re.I)
                 record._index_parcel_prefix = _prefix.group(1) if _prefix else None
+                record._index_text = f"{summary} {desc}"
 
                 # Parse date
                 date_match = re.search(r"(\d{1,2}/\d{1,2}/\d{4})", summary)

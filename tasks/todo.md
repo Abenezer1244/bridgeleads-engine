@@ -743,6 +743,50 @@ so recovering one marked type can relist a connector whose other marked type is 
 
 ---
 
+# Parcel review CLI (2026-11-24) — branch feat/parcel-review-cli
+
+Why: #675 leaves a handwritten-parcel match as a review candidate (`ambiguous` + `apn_candidates`),
+never attached. Owner chose a review tool over hand edits.
+
+Design (Codex consult 2026-11-24, reconciled): store the operator's decision PER RECORDING, and
+apply it in the scraper BEFORE the run inserts and dedups. Rejected: patching the finished row —
+its weak claim was already released (`release_parcelless_no_address_claims`), and adding a parcel
+changes `dedup_hash`, so it could bill a property already delivered under another key (Codex).
+
+## Phase 1 (≤5 files)
+- [x] Migration + model `parcel_review_decisions` (state, county, instrument_number, parcel_id,
+      decision approved|rejected, reason code, reviewed_by uuid, reviewed_at). Unique per
+      (state, county, instrument). RLS on, system role SELECT/INSERT only (write-once), no app
+      read (public-record fact, shared by every account).
+- [x] `src/workers/parcel_review.py`: scope WA/benton; eligible rows are #675 prefix-review rows
+      (exact evidence, one 15-digit candidate equal to the evidence's parcel and under its
+      prefix); EVERY ambiguous row of the recording must be eligible and name the same parcel;
+      approve first checks the parcel is that candidate (no GIS request otherwise), then looks
+      up its county GIS site address and refuses if there is none; the write re-checks the
+      candidates in the same statement; one write-once decision per recording; reject takes
+      fixed reason codes.
+- [x] scripts/apply_rls_cutover_policies.sql installs the table's SELECT/INSERT policies for a
+      cutover run after migrations (Codex round 6). Follow-up: migration 158
+      nts_recorder_documents has the same pre-existing gap.
+- [x] `scripts/parcel_review.py`: list / show / approve / reject, nts_review operator pattern
+      (DATABASE_URL_MIGRATE + privacy_operator_check, no names in `list`).
+- [x] Tests (real test DB, no mocks): 41 incl. two-transaction race and operator gate.
+
+## Phase 2
+- [x] `eagleweb._resolve_index_prefixes`: an approved decision for the row's instrument sets
+      `parcel_id` + outcome `found` (`parcel_source = operator_review`) before save; rejected
+      -> stays `unreadable` with no candidate. Tests.
+- [x] (documented in the CLI; needs a customer run) Davis-type rows outside the rolling window need a custom-date run to pick the decision up.
+- [x] Codex (Phase 1 review, High): apply an approval ONLY when the run freshly produces the same
+      eligible singleton (prefix evidence, one 15-digit candidate == approved parcel); then set
+      parcel_id and let normal enrichment fetch the situs, exactly like a cover-sheet `found` row,
+      so the dedup key matches the existing parcel path. Keep the pre-review raw_html_hash (source
+      fingerprint) unchanged. A same-job retry whose row was already saved keeps it untouched (the
+      fingerprint conflict skips it); the decision applies on a fresh job. Test both retry paths.
+
+## Out of scope
+AcclaimWeb / Laserfiche candidates (multi-parcel recordings need a different rule — Codex).
+
 ## 2026-11-24 — Cowlitz tax: read minimum bids by position (re-issued 11/5 listing)
 
 **Problem:** the Treasurer re-issued the listing PDF without changing its "Last Update 11/5"
