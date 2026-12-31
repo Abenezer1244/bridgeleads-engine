@@ -6,7 +6,7 @@ date for all parcels, except for parcel number 080980081, is December 7, 2026."
 """
 import importlib
 import importlib.util
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -98,6 +98,20 @@ def test_before_the_sale_every_listed_parcel_is_a_lead():
 def test_after_a_tentative_sale_date_the_run_fails_instead_of_a_quiet_zero():
     with pytest.raises(RuntimeError, match="has passed but 6 parcels are still listed"):
         ctd.build_records(_CYCLE, _listing(), date(2026, 12, 8), _HOLDERS)
+
+
+@pytest.mark.parametrize(("now", "day", "leads"), [
+    (datetime(2026, 12, 8, 7, 59, tzinfo=UTC), date(2026, 12, 7), True),   # 11:59 p.m. Pacific, sale day
+    (datetime(2026, 12, 8, 8, 0, tzinfo=UTC), date(2026, 12, 8), False),   # midnight Pacific: over
+    (datetime(2026, 7, 1, 6, 59, tzinfo=UTC), date(2026, 6, 30), None),    # daylight time
+])
+def test_the_sale_day_ends_at_midnight_pacific_not_utc(now, day, leads):
+    assert ctd.county_today(now) == day
+    if leads:
+        assert ctd.build_records(_CYCLE, _listing(), day, _HOLDERS)[0]
+    elif leads is False:
+        with pytest.raises(RuntimeError, match="has passed"):
+            ctd.build_records(_CYCLE, _listing(), day, _HOLDERS)
 
 
 def test_a_future_dated_or_other_cycle_listing_is_refused():
@@ -209,6 +223,99 @@ def test_the_export_puts_the_bid_in_its_own_column_never_under_balance_owed():
     # A SQL-fed row (segments, batch) passes the projected value instead of enrichment.
     projected = build_lead_export_row({"record_type": "tax_delinquent", "foreclosure_minimum_bid": "5000"})
     assert projected["foreclosure_minimum_bid"] == "5000.00"
+
+
+# ── the second auction (page and listing as published live 2026-12-31) ────────────
+
+_SECOND_PAGE = ("<p>A tax foreclosure auction was held on December 7, 2026, offering four parcels for "
+                "sale. Three parcels were successfully sold.</p><h3>January 11, 2027 Auction</h3>"
+                "<p>A second tax foreclosure auction is scheduled for January 11, 2027, and will be "
+                'conducted online.</p><a href="/DocumentCenter/View/38707/2026-Foreclosure-Property-'
+                'Information">here.</a>')
+
+
+def _second_items() -> list[tuple[float, float, str]]:
+    """The live 12/08 listing's page, owner names redacted, in the order the PDF draws it: the
+    bids now start just BELOW their parcel id, one id sits 1.3 left of its column, the link
+    list only 5.4 left, and a holder with no street shares a line with "Jurisdiction:"."""
+    gis = "https://gis.cowlitzwa.gov/ccportal/apps/x"
+    return [
+        (52.2, 494.7, "Parcel/Prop ID"), (124.2, 500.8, "Record Title Holder"), (503.5, 500.8, "Minimum Bid"),
+        (50.9, 418.2, "EF2102003"), (51.6, 409.2, "5966566"),
+        (122.9, 409.2, "SAMPLE OWNER6"), (212.3, 409.2, "Jurisdiction: COWLITZ"),
+        (213.6, 397.0, "Acres: 0.2500"),
+        (52.1, 477.3, "080980081"), (52.1, 466.3, "3031306"),
+        (122.0, 455.0, "SAMPLE OWNER4 4721 MERLIN ST"), (213.7, 442.0, "Jurisdiction: LONGVIEW"),
+        (521.0, 473.3, "13830.52"), (530.2, 415.3, "2,054.03"),
+        (188.0, 616.0, "Last Update 12/08/2026 4:01 PM Count = 2"), (230.0, 593.0, "Cause Number 26-2-00582-08"),
+        (46.8, 343.3, "080980081: " + gis), (92.4, 343.3, ":"), (97.4, 343.3, gis),
+        (46.8, 334.0, "0%3APARCNO%3D%27080980081%27&zoom_to_selection=true"),
+        (46.8, 314.0, "3031306: https://apps.co.cowlitz.wa.us/Foreclosures/2026/3031306_080980081.pdf"),
+        (46.8, 297.0, "EF2102003:"), (96.6, 297.0, gis),
+        (46.8, 289.2, "0%3APARCNO%3D%27EF2102003%27&zoom_to_selection=true"),
+        (46.8, 273.0, "5966566: https://apps.co.cowlitz.wa.us/Foreclosures/2026/5966566_EF2102003.pdf"),
+    ]
+
+
+# The same page as pypdf's text (live 2026-12-31, names redacted): a holder on its property
+# id's line, the office's letterhead between the rows, the bids after them.
+_SECOND_TEXT = """Parcel/Prop ID Record Title Holder
+Address
+Value Approximate Abbreviated Reference Minimum Bid
+EF2102003
+5966566 SAMPLE OWNER6 Jurisdiction: COWLITZ Acres: 0.2500
+Assd Val: 1530
+TREASURERForeclosure Department
+207 N 4th Ave
+Kelso, WA 98626-4124
+080980081
+3031306
+SAMPLE OWNER4 4721 MERLIN ST 
+LONGVIEW, WA 98632 
+Jurisdiction: LONGVIEW
+Acres: 0.0000
+13830.52
+2,054.03
+Foreclosure Property Information
+Last Update 12/08/2026 4:01 PM  -  Count = 2
+Cause Number 26-2-00582-08
+080980081:  https://gis.cowlitzwa.gov/ccportal/apps/experiencebuilder/experience/?id=x
+0%3APARCNO%3D%27080980081%27&zoom_to_selection=true  .
+3031306:  https://apps.co.cowlitz.wa.us/Foreclosures/2026/3031306_080980081.pdf
+EF2102003:  https://gis.cowlitzwa.gov/ccportal/apps/experiencebuilder/experience/?id=x
+0%3APARCNO%3D%27EF2102003%27&zoom_to_selection=true
+5966566:  https://apps.co.cowlitz.wa.us/Foreclosures/2026/5966566_EF2102003.pdf
+"""
+
+
+def test_the_second_auction_page_gives_its_scheduled_date():
+    cycle = ctd.parse_cycle(_SECOND_PAGE, 2026, "https://www.co.cowlitz.wa.us/3324/2026-Foreclosure")
+    assert (cycle.sale_date, cycle.scheduled, cycle.excepted) == (date(2027, 1, 11), True, set())
+
+
+@pytest.mark.parametrize("extra", [
+    "<p>A third tax foreclosure auction is scheduled for February 8, 2027.</p>",
+    "<p>The tentative auction date for all parcels, is December 7, 2026.</p>"])
+def test_a_page_with_two_auction_dates_is_refused(extra):
+    with pytest.raises(RuntimeError, match="more than one auction date"):
+        ctd.parse_cycle(_SECOND_PAGE + extra, 2026, "https://www.co.cowlitz.wa.us/3324/2026-Foreclosure")
+
+
+def test_the_second_auctions_parcels_are_leads_until_its_sale_day_is_over():
+    parcels = {"080980081": "3031306", "EF2102003": "5966566"}
+    items = [i for i in _second_items() if not i[2].startswith("080980081: ")] + [(46.8, 343.3, "080980081")]
+    bids = ctd.read_bids(extract_pdf_items(_pdf([items])), parcels, set())
+    assert bids == {"080980081": Decimal("13830.52"), "EF2102003": Decimal("2054.03")}
+    listing = ctd.parse_listing(_SECOND_TEXT, bids)
+    assert {p.parcel: (p.holder, p.situs) for p in listing.parcels} == {
+        "080980081": ("SAMPLE OWNER4", "4721 MERLIN ST"), "EF2102003": ("SAMPLE OWNER6", None)}
+    cycle = ctd.parse_cycle(_SECOND_PAGE, 2026, "https://www.co.cowlitz.wa.us/3324/2026-Foreclosure")
+    records, skipped = ctd.build_records(cycle, listing, date(2027, 1, 11), _HOLDERS)
+    assert len(records) == 2 and not skipped
+    assert {r.enrichment_data["foreclosure_status"] for r in records} == {"tax_foreclosure_sale_scheduled"}
+    assert records[0].enrichment_data["foreclosure_sale_dates"] == ["01/11/2027"]
+    with pytest.raises(RuntimeError, match="has passed but 2 parcels"):
+        ctd.build_records(cycle, listing, date(2027, 1, 12), _HOLDERS)
 
 
 # ── the bid is read by position (re-issued listing, live 2026-11-24) ──────────────
