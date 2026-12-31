@@ -2267,6 +2267,38 @@ class NtsRecorderDocument(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class ParcelReviewDecision(Base):
+    """An operator's decision on one recording's review-candidate parcel (migration 211).
+
+    Keyed by the recording (state, county, instrument), shared by every account and
+    system-only under RLS like nts_recorder_documents. Written by scripts/parcel_review.py
+    (src/workers/parcel_review.py). The recorder scraper applies it before its run saves the
+    row (eagleweb._apply_review_decisions). Names no person. Write-once."""
+
+    __tablename__ = "parcel_review_decisions"
+    __table_args__ = (
+        UniqueConstraint("state", "county", "instrument_number",
+                         name="uq_parcel_review_decisions_recording"),
+        CheckConstraint("decision IN ('approved', 'rejected')",
+                        name="ck_parcel_review_decisions_decision"),
+        CheckConstraint(
+            "(decision = 'approved' AND parcel_id IS NOT NULL AND reason IS NULL) OR "
+            "(decision = 'rejected' AND parcel_id IS NULL AND reason IS NOT NULL "
+            " AND reason IN ('wrong_parcel', 'not_determinable'))",
+            name="ck_parcel_review_decisions_shape",
+        ),
+    )
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    state = Column(String(2), nullable=False)
+    county = Column(String(64), nullable=False)
+    instrument_number = Column(String(32), nullable=False)
+    decision = Column(String(16), nullable=False)
+    parcel_id = Column(String(32), nullable=True)
+    reason = Column(String(32), nullable=True)
+    reviewed_by = Column(UUID(as_uuid=False), nullable=False)
+    reviewed_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
 class PacsTaxStatus(Base):
     """Per-parcel property-tax status read off a county's PACS page (migration 151).
 
