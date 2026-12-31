@@ -459,6 +459,24 @@ def test_the_same_recording_never_bills_twice_under_another_parcel(county):
     assert _run(uid, "probate").used == 2
 
 
+def test_a_lead_delivered_before_the_switch_stays_delivered(county, monkeypatch):
+    monkeypatch.setattr(settings, "BENTON_STRICT_QUALIFICATION", False)
+    county.missing = "mailing_address"                    # would be held today
+    uid = _user()
+    old = _run(uid, "pre_foreclosure")
+    assert (old.billed, old.used) == (1, 1), old
+
+    monkeypatch.setattr(settings, "BENTON_STRICT_QUALIFICATION", True)
+    monkeypatch.setattr(settings, "BENTON_STRICT_LATE_DELIVERY_ENABLED", True)
+    county.missing = None
+    recover_deferred_gis_mailing()
+    cv_late_delivery.deliver_completed_held_rows()
+    again = _run(uid, "pre_foreclosure")
+    assert (again.billed, again.used) == (0, 1), again
+    kept = _read(old.id)
+    assert kept.billed == 1 and not kept.rows[0].withheld and not kept.rows[0].is_duplicate
+
+
 def test_a_retry_after_the_switch_came_on_judges_the_rows_already_saved(county, monkeypatch):
     county.outcome = "parcel_not_found"
     uid = _user()
