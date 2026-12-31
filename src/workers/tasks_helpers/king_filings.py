@@ -69,12 +69,14 @@ def _place(county, state) -> str | None:
     return name if name in ("king", "snohomish") and (state or "").strip().upper() == "WA" else None
 
 
-def _rules(county, state, record_type) -> _Rules | None:
-    """The rules for this run, or None when its rows are not handled here."""
+def _rules(county, state, record_type, *, marked: bool = False) -> _Rules | None:
+    """The rules for this run, or None when its rows are not handled here. ``marked``: for a row
+    already waiting under the Snohomish rule, which must be settled even if it was since switched off."""
     if not is_filing_run(county, state, record_type):
         return None
     if _place(county, state) == "snohomish":
-        return _Rules("snohomish", _NOTICE_TWINS, True, False) if settings.SNOHOMISH_NOTICE_ONE_CHARGE else None
+        on = marked or settings.SNOHOMISH_NOTICE_ONE_CHARGE
+        return _Rules("snohomish", _NOTICE_TWINS, True, False) if on else None
     cross, by_filing = bool(settings.KING_DEATH_FILING_ONE_CLAIM), bool(settings.KING_FILING_ID_DEDUP)
     return _Rules("king", _TWINS, cross, by_filing) if by_filing or (cross and record_type in _TWINS) else None
 
@@ -432,10 +434,10 @@ def lock_for_late_delivery(db, user_id) -> None:
         _lock(db, user_id)
 
 
-def _one_row(db, job_id, user_id, result_id):
+def _one_row(db, job_id, user_id, result_id, *, marked: bool = False):
     """(record type, row, rules) of one row handled here, else None."""
     run = _run_of(db, job_id, user_id)
-    rules = _rules(run.county, run.state, run.record_type) if run else None
+    rules = _rules(run.county, run.state, run.record_type, marked=marked) if run else None
     if rules is None:
         return None
     row = db.execute(sa_text(_own_rows_sql(rules.county) + " AND r.id = CAST(:rid AS uuid)"),
@@ -457,8 +459,6 @@ def settle_waiting(limit: int = 50) -> int:
 
     The hold reuses the reason late delivery releases for the row's type: the row has all it
     needs, so the same tick delivers it, under every check of that path."""
-    if not enabled():
-        return 0
     from src.api.lead_actionability import DELIVERY_EXCLUDED_KEY, NO_ADDRESS, NOT_QUALIFIED
     from src.db.session import rls_sync_session, system_sync_session
 
@@ -475,7 +475,7 @@ def settle_waiting(limit: int = 50) -> int:
     for item in found:
         with rls_sync_session(item.uid) as db:
             _lock(db, item.uid)
-            one = _one_row(db, item.job, item.uid, item.id)
+            one = _one_row(db, item.job, item.uid, item.id, marked=True)
             rule = (one[1]["enrichment_data"] or {}).get(RULE_KEY) if one else None
             if rule not in _WAITING:
                 db.rollback()

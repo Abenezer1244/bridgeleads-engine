@@ -201,3 +201,32 @@ async def test_a_retry_after_switching_off_forgets_the_mark(rig, monkeypatch):  
     king_filings.reset_marks(rig.db, job, rig.uid)
     rig.db.commit()
     assert rig.row(rid) == (False, None, None, None)
+
+
+@BOTH_WAYS
+async def test_a_waiting_lead_is_settled_after_the_rule_is_switched_off(rig, first, second, late, monkeypatch):  # noqa: F811
+    waiting, rid = strict(rig, first)
+    other, _ = strict(rig, second)
+    rig.settle(waiting, first)
+    rig.finish(waiting)
+    monkeypatch.setattr(settings, "SNOHOMISH_NOTICE_ONE_CHARGE", False)
+    assert late()["delivered"] == 0, "the other run is still going"
+    rig.db.execute(text("UPDATE jobs SET status = 'failed' WHERE id = :j"), {"j": other})
+    rig.db.commit()
+    assert late()["delivered"] == 1
+    assert rig.row(rid)[:2] == (False, None)
+
+
+async def test_a_waiting_lead_is_shown_as_held_while_late_delivery_is_off(rig, late, monkeypatch):  # noqa: F811
+    for switch in ("CV", "NO_ADDRESS", "SNOHOMISH", "KING_TAX", "KING_STRICT"):
+        monkeypatch.setattr(settings, f"{switch}_LATE_DELIVERY_ENABLED", False)
+    waiting, rid = strict(rig, PF)
+    other, _ = strict(rig, TS_SALE)
+    rig.settle(waiting, PF)
+    rig.finish(waiting)
+    rig.db.execute(text("UPDATE jobs SET status = 'failed' WHERE id = :j"), {"j": other})
+    rig.db.commit()
+    assert late()["delivered"] == 0
+    assert not rig.row(rid).is_duplicate
+    monkeypatch.setattr(settings, "SNOHOMISH_LATE_DELIVERY_ENABLED", True)
+    assert late()["delivered"] == 1
