@@ -138,7 +138,7 @@ class County:
         self.mailing: str | None = None      # overrides the page's mailing address
         self.parcels: dict[str, str] = dict(_PARCEL)
         self.copies = 1                      # different properties in the run
-        self.down = False
+        self.down = self.empty = False
         self.files: list[bytes] = []
         page = (_FIX / "benton_pacs_detail_58808.html").read_text(encoding="utf-8")
         self._answer = pacs_parcel.parse_detail(page, _PAGE_PARCEL)
@@ -147,6 +147,8 @@ class County:
         monkeypatch.setattr(county_gis, "safe_get", self._layer)
 
         async def _scrape(*_a, record_type, **_k):
+            if self.empty:
+                return []
             if self.down:
                 raise ScraperExecutionError("benton", "EagleWeb", "the portal refused the search")
             return self._records(record_type)
@@ -407,6 +409,12 @@ def test_a_later_complete_run_delivers_a_held_lead_once(county):
     later = _run(uid, "probate")
     assert (later.billed, later.used) == (1, 1), later
     assert _read(held.id).rows[0].withheld and _read(held.id).billed == 0
+
+
+def test_a_window_with_no_filings_is_a_finished_run_with_nothing_billed(county):
+    county.empty = True
+    run = _run(_user(), "probate")
+    assert (run.status, run.billed, run.used, run.rows) == ("done", 0, 0, []), run
 
 
 @pytest.mark.parametrize("record_type", _TYPES)

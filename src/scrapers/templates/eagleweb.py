@@ -323,6 +323,7 @@ class EagleWebScraper(BridgeScraper):
         if require_parcel_id is None:
             require_parcel_id = self.active_record_type not in ("probate", "divorce", "death_certificate")
         self.require_parcel_id = require_parcel_id
+        self.scrape_warnings = []            # reset by every scrape()
 
         from urllib.parse import urlparse
         domain = urlparse(base_url).hostname
