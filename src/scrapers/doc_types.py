@@ -182,7 +182,7 @@ _AVAILABILITY: dict[tuple[str, str], dict] = {
             "lis_pendens": ["LIS PENDENS"],
             "notice_of_trustee_sale": ["NOTICE OF TRUSTEE", "TRUSTEE SALE", "TRUSTEE'S SALE"],
             "notice_of_default": ["NOTICE OF DEFAULT"],
-            "foreclosure": ["FORECLOSURE"],
+            "foreclosure": ["NOTICE OF FORECLOSURE"],   # never a foreclosure deed
         },
         "note": "Laserfiche WebLink recorder — best-effort document-type text match (client-side).",
     },

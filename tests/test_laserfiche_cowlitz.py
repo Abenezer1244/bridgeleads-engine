@@ -568,3 +568,13 @@ async def test_a_row_without_a_recording_number_fails_the_run(monkeypatch):
     _new_sessions(monkeypatch, s)
     with pytest.raises(ScraperExecutionError, match="has no recording number"):
         await s._read_entry(_row("Notice Of Trustees Sale", afn=" "))
+
+
+@pytest.mark.parametrize("label, kept", [
+    # Every distress label among 2,167 live recordings, 10/22-12/30/2026.
+    ("Notice Of Trustees Sale", True), ("Amended Notice Of Trustee Sale", True), ("Lis Pendens", True),
+    ("Substitution Of Trustee", False), ("Trustees Deed", False), ("Foreclosure Deed", False),
+    ("Transfer on Death Deed", False), ("Death Certificate", False),
+])
+def test_only_active_distress_is_pre_foreclosure(label, kept):
+    assert _scraper("pre_foreclosure")._type_matches(label) is kept

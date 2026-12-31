@@ -69,7 +69,8 @@ _DOC_TYPE_MAP = {
     "death_certificate": ["DEATH CERTIFICATE"],
     "pre_foreclosure": [
         "LIS PENDENS", "NOTICE OF TRUSTEE", "TRUSTEE SALE",
-        "TRUSTEE'S SALE", "NOTICE OF DEFAULT", "FORECLOSURE",
+        # Never bare "FORECLOSURE": a foreclosure deed records a sale that is over.
+        "TRUSTEE'S SALE", "NOTICE OF DEFAULT", "NOTICE OF FORECLOSURE",
     ],
     "tax_delinquent": [
         "TAX LIEN", "CERTIFICATE OF DELINQUENCY", "TAX DELINQUENT",
