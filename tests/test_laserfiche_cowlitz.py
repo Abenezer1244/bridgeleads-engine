@@ -485,3 +485,50 @@ async def test_a_document_that_never_settled_is_opened_again(monkeypatch):
     assert await s._persist(read, {"afn": "1-0"}) == {"Rec Doc AFN": ["1-0"]}
     assert opened == ["1-0", "1-0"]
     assert steps == [10, "new session"]
+
+
+async def test_a_page_the_browser_never_loads_is_asked_again_then_fails(monkeypatch):
+    """The browser's own timeout, not only the reader's error (live 2026-12-31: a hung
+    document page ended the run on its first failure)."""
+    from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+    from src.config import settings
+
+    s, tries = _FixturePortal({}), []
+    steps = _new_sessions(monkeypatch, s)
+
+    async def read(row, answers_on=2):
+        tries.append(row)
+        if len(tries) < answers_on:
+            raise PlaywrightTimeout("Page.goto: Timeout 30000ms exceeded.")
+        return {"ok": row}
+
+    assert await s._persist(read, "1-0") == {"ok": "1-0"}
+    assert steps == [10, "new session"]
+    tries.clear()
+    with pytest.raises(PlaywrightTimeout):
+        await s._persist(lambda row: read(row, answers_on=99), "1-0")
+    assert len(tries) == settings.MAX_RETRIES
+
+
+async def test_each_document_is_opened_in_its_own_session(monkeypatch):
+    s = _FixturePortal({})
+    steps = _new_sessions(monkeypatch, s)
+
+    class Page:
+        async def wait_for_timeout(self, _ms):
+            pass
+
+    async def navigate(url):
+        steps.append(url.rsplit("/", 1)[-1])
+
+    async def fields(afn):
+        return {"Rec Doc AFN": [afn], "Rec Doc Type Desc": ["Lis Pendens"]}
+
+    from src.scrapers.templates import laserfiche_weblink as lw
+
+    monkeypatch.setattr(lw, "entry_contradicts_row", lambda row, fields: None)
+    s.page, s.navigate, s._entry_fields = Page(), navigate, fields
+    for n in (1, 2):
+        await type(s).__mro__[1]._read_entry(s, {"afn": f"{n}", "href": f"DocView.aspx?id={n}"})
+    assert steps == ["new session", "DocView.aspx?id=1", "new session", "DocView.aspx?id=2"]

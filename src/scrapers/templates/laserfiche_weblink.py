@@ -25,6 +25,7 @@ from datetime import datetime, timedelta
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
+from playwright.async_api import Error as PlaywrightError
 
 from src.api.middleware.security import add_scrape_domain
 from src.config import settings
@@ -370,9 +371,9 @@ class LaserficheWebLinkScraper(BridgeScraper):
         for attempt in range(1, settings.MAX_RETRIES):
             try:
                 return await read(arg)
-            except ScraperExecutionError as exc:
+            except (ScraperExecutionError, PlaywrightError) as exc:
                 _logger.warning("Laserfiche %s: %s; asking again (%d/%d)", self.county,
-                                exc.reason, attempt + 1, settings.MAX_RETRIES)
+                                getattr(exc, "reason", type(exc).__name__), attempt + 1, settings.MAX_RETRIES)
                 await asyncio.sleep(_RETRY_PAUSE_S * attempt)
                 await self.reset_context()
         return await read(arg)
@@ -599,6 +600,10 @@ class LaserficheWebLinkScraper(BridgeScraper):
         href = row.get("href") or ""
         if "DocView.aspx" not in href:
             raise self._fail(f"result row {row.get('afn') or '?'} has no document link")
+        # Each document in its own session: the viewer keeps requests open after its page is
+        # read, and the next page waits behind them (live 2026-12-31: 1 of 8 hung in one
+        # session, 0 of 8 in new ones).
+        await self.reset_context()
         await self.navigate(urljoin(self.app_root + "/", href))
         await self.page.wait_for_timeout(1_000)
         fields = await self._entry_fields(row["afn"])
@@ -779,6 +784,7 @@ class LaserficheWebLinkScraper(BridgeScraper):
         from src.utils.safe_http import safe_download_to_file, same_origin
 
         afn = doc["instrument"]
+        await self.reset_context()   # its own session, as _read_entry
         await self.navigate(urljoin(self.app_root + "/", doc["href"]))
         await self._entry_fields(afn)
         context = self.page.context

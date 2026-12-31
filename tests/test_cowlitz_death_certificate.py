@@ -11,6 +11,7 @@ import pytest
 
 from src.scrapers.reliability import ScraperExecutionError
 from src.scrapers.templates.laserfiche_weblink import _DOC_TYPE_MAP, LaserficheWebLinkScraper
+from tests.test_laserfiche_cowlitz import _new_sessions
 
 _BASE = "https://www.cowlitzinfo.net/WLAudPublic/welcome.aspx?dbid=0&repo=CCIMAGES"
 _MIG = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "166_cowlitz_death_certificate.py"
@@ -113,11 +114,13 @@ async def test_scrape_keeps_one_parcel_holds_several_and_drops_none():
 
 
 @pytest.mark.asyncio
-async def test_scrape_fails_when_a_certificate_cannot_be_read():
+async def test_scrape_fails_when_a_certificate_cannot_be_read(monkeypatch):
     portal = _OneDayPortal([
         _entry("1-0", "Death Certificate", ["63174069"]),
         {"row": {**_row("Death Certificate"), "afn": "2-0"},
          "fields": ScraperExecutionError("cowlitz", "Laserfiche WebLink", "never settled")},
     ])
+    steps = _new_sessions(monkeypatch, portal)
     with pytest.raises(ScraperExecutionError, match="never settled"):
         await portal.scrape("11/10/2026", "11/10/2026")
+    assert steps == [10, "new session", 20, "new session"]      # asked three times, then the run fails
