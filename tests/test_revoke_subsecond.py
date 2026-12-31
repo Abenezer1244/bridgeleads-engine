@@ -10,9 +10,25 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import src.db.session as _db_session
 from src.api.auth import decode_secure_token
-from src.api.middleware.auth_hardening import TokenBlacklist, _epoch_ms, _get_redis
+from src.api.middleware.auth_hardening import _epoch_ms, cutoff_revokes, revoke_in_transaction
 from src.db.models import User
+
+
+async def revoked(user_id: str, issued_at: int, payload: dict) -> bool:
+    """What every caller does: judge against the committed cutoff on the user row."""
+    async with _db_session.AsyncSessionLocal() as s:
+        cutoff = (await s.execute(select(User.revoked_at).where(User.id == user_id))).scalar_one()
+    return cutoff_revokes(cutoff, issued_at, payload)
+
+
+async def _sign_out_everywhere(user_id: str):
+    """What logout-all commits; returns the stored cutoff."""
+    async with _db_session.AsyncSessionLocal() as s:
+        cutoff = await revoke_in_transaction(s, user_id)
+        await s.commit()
+    return cutoff
 
 
 def _token(iat_ms: int, legacy: bool = False) -> dict:
@@ -24,9 +40,8 @@ def _token(iat_ms: int, legacy: bool = False) -> dict:
 
 @pytest.mark.asyncio
 async def test_cutoff_is_millisecond_precise(starter_user: User) -> None:
-    cutoff = await TokenBlacklist.revoke_all_for_user(starter_user.id)
+    cutoff = await _sign_out_everywhere(starter_user.id)
     c = _epoch_ms(cutoff)
-    revoked = TokenBlacklist.is_revoked_by_user_logout_all
     assert await revoked(starter_user.id, 0, _token(c)), "a token at the cutoff must die"
     assert await revoked(starter_user.id, 0, _token(c - 1)), "a token before the cutoff must die"
     assert not await revoked(starter_user.id, 0, _token(c + 1)), "a token 1 ms later must live"
@@ -55,22 +70,11 @@ async def test_a_login_in_the_same_second_as_logout_all_works(
 
 
 @pytest.mark.asyncio
-async def test_a_legacy_whole_second_cache_value_is_not_trusted(
-    db: AsyncSession, starter_user: User
-) -> None:
-    cutoff = await TokenBlacklist.revoke_all_for_user(starter_user.id)
-    # An older container's truncated value (seconds) sitting in the cache.
-    await _get_redis().set(f"{TokenBlacklist._USER_REVOKE_PREFIX}{starter_user.id}",
-                           str(int(cutoff.timestamp())))
-    assert await TokenBlacklist.get_user_revoke_ms(starter_user.id) == _epoch_ms(cutoff)
-
-
-@pytest.mark.asyncio
 async def test_the_cutoff_never_moves_backward(db: AsyncSession, starter_user: User) -> None:
     later = datetime.now(UTC) + timedelta(minutes=5)  # e.g. stamped by a clock running ahead
     await db.execute(update(User).where(User.id == starter_user.id).values(revoked_at=later))
     await db.commit()
-    returned = await TokenBlacklist.revoke_all_for_user(starter_user.id)
+    returned = await _sign_out_everywhere(starter_user.id)
     stored = (await db.execute(
         select(User.revoked_at).where(User.id == starter_user.id)
         .execution_options(populate_existing=True)
@@ -79,22 +83,13 @@ async def test_the_cutoff_never_moves_backward(db: AsyncSession, starter_user: U
 
 
 @pytest.mark.asyncio
-async def test_an_older_cutoff_never_overwrites_a_newer_cached_one(starter_user: User) -> None:
-    from src.api.middleware.auth_hardening import _raise_revoke_cache
-    key = f"{TokenBlacklist._USER_REVOKE_PREFIX}{starter_user.id}"
-    r = _get_redis()
-    await _raise_revoke_cache(r, key, 2_000, 60)
-    await _raise_revoke_cache(r, key, 1_000, 60)  # late, older writer
-    assert (await r.get(key)) in (b"ms:2000", "ms:2000")
-    await _raise_revoke_cache(r, key, 3_000, 60)
-    assert (await r.get(key)) in (b"ms:3000", "ms:3000")
-
-
-@pytest.mark.asyncio
-async def test_a_legacy_cached_cutoff_is_kept_at_its_upper_bound(starter_user: User) -> None:
-    from src.api.middleware.auth_hardening import _raise_revoke_cache
-    key = f"{TokenBlacklist._USER_REVOKE_PREFIX}{starter_user.id}"
-    r = _get_redis()
-    await r.set(key, "5")  # older container: second 5, i.e. up to 5999 ms
-    await _raise_revoke_cache(r, key, 5_500, 60)
-    assert (await r.get(key)) in (b"ms:5999", "ms:5999")
+async def test_the_committed_cutoff_is_what_counts(db: AsyncSession, starter_user: User) -> None:
+    """No cache in front of it: a cutoff written in a transaction that rolls back
+    never revokes anything, and a committed one does at once."""
+    now_ms = _epoch_ms(datetime.now(UTC))
+    async with _db_session.AsyncSessionLocal() as s:
+        await revoke_in_transaction(s, starter_user.id)
+        await s.rollback()
+    assert not await revoked(starter_user.id, 0, _token(now_ms))
+    cutoff = await _sign_out_everywhere(starter_user.id)
+    assert await revoked(starter_user.id, 0, _token(_epoch_ms(cutoff)))

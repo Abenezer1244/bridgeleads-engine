@@ -29,6 +29,7 @@ import secrets as _secrets
 from fastapi import APIRouter, HTTPException, Request, status
 
 from src.api.middleware import rate_limit
+from src.api.task_publish import publish_durable
 from src.config import settings
 from src.utils.logger import setup_logger
 
@@ -144,7 +145,21 @@ async def _process_tracerfy_webhook(request: Request) -> dict:
     # P0-04b: the queue id only. The signed download link and the counts are
     # read from Tracerfy's own record by the task (audit #5 S3-15), so the
     # bearer link never sits in the broker.
-    ingest_tracerfy_batch.delay(queue_id=queue_id)
+    try:
+        # Not publish(): a lost message delays paid results until the dispatcher asks
+        # Tracerfy itself (30 min), so this waits out the broker's own retries, off the
+        # event loop, instead of giving up at 3 s.
+        await publish_durable(lambda: ingest_tracerfy_batch.delay(queue_id=queue_id))
+    except Exception as exc:
+        _logger.warning(
+            "Tracerfy webhook queue=%d: ingest publish failed (%s)",
+            queue_id, type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Temporarily unavailable. Please try again later.",
+            headers={"Retry-After": "60"},
+        ) from exc
 
     return {"received": True, "queue_id": queue_id}
 

@@ -64,7 +64,7 @@ def swap_engine(monkeypatch):
     """
 
     def _swap(engine):
-        monkeypatch.setattr(_db_session, "async_engine", engine)
+        monkeypatch.setattr(_db_session, "readiness_engine", engine)
 
     return _swap
 
@@ -185,7 +185,7 @@ async def test_concurrent_probes_open_only_one_connection(client: AsyncClient):
     """
     connections = 0
 
-    @event.listens_for(_db_session.async_engine.sync_engine, "connect")
+    @event.listens_for(_db_session.readiness_engine.sync_engine, "connect")
     def _count(dbapi_conn, record):
         nonlocal connections
         connections += 1
@@ -195,7 +195,7 @@ async def test_concurrent_probes_open_only_one_connection(client: AsyncClient):
             *(client.get("/ready") for _ in range(12))
         )
     finally:
-        event.remove(_db_session.async_engine.sync_engine, "connect", _count)
+        event.remove(_db_session.readiness_engine.sync_engine, "connect", _count)
 
     assert all(r.status_code == 200 for r in results)
     assert connections == 1, (

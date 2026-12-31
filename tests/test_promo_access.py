@@ -19,6 +19,7 @@ routes and the real webhook signature check.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -610,7 +611,8 @@ async def test_deleting_the_recorded_subscription_rebinds_to_a_surviving_one(
     )
     monkeypatch.setattr(
         b.stripe.Subscription, "retrieve",
-        lambda sid, **kw: _agency_subscription(sub_id=sid, discounts=[]),
+        lambda sid, **kw: _agency_subscription(
+            status="canceled" if sid == "sub_promo" else "active", sub_id=sid, discounts=[]),
     )
     user = await _trial_user(
         db, plan="agency", records_limit=-1, trial_ends_at=None, records_used=77,
@@ -806,12 +808,17 @@ async def test_a_recorded_event_is_acknowledged_without_running_its_handler_agai
 
 
 @pytest.mark.asyncio
-async def test_a_handler_row_lock_is_not_bound_by_the_event_lock_timeout(
-    client, db, monkeypatch
+@pytest.mark.parametrize(("api_ms", "shown"), [(None, None), (0, "0"), (700, "700ms")])
+async def test_a_handler_row_lock_keeps_the_connections_own_lock_timeout(
+    client, db, monkeypatch, api_lock_timeout, api_ms, shown
 ):
-    """lock_timeout is for the event lock only; ordinary row contention must wait."""
+    """The event lock's timeout is undone to what the connection had, not TO DEFAULT,
+    which would drop the API's per-connection bound for the rest of the event.
+    None: the suite engine's own bound, whatever API_DB_LOCK_TIMEOUT_MS this run has."""
     b = _billing()
     monkeypatch.setattr(b, "_WEBHOOK_LOCK_TIMEOUT", "1s")
+    if api_ms is not None:
+        await api_lock_timeout(api_ms)
     captured: list = []
 
     async def _spy(event_type, data, session):
@@ -829,7 +836,64 @@ async def test_a_handler_row_lock_is_not_bound_by_the_event_lock_timeout(
     )
 
     assert resp.status_code == 200, resp.text
-    assert captured == ["0"], captured
+    if shown is None:
+        from src.db.session import _pg_ms
+        assert [_pg_ms(c) for c in captured] == [settings.API_DB_LOCK_TIMEOUT_MS], captured
+    else:
+        assert captured == [shown], captured
+
+
+def _release_later(holder: AsyncSession, seconds: float = 6.0) -> asyncio.Task:
+    """Watchdog: a regression that waits without bound gets the lock back and fails
+    on its status instead of hanging the run."""
+    async def _release():
+        await asyncio.sleep(seconds)
+        await holder.rollback()
+    return asyncio.create_task(_release())
+
+
+@pytest.mark.asyncio
+async def test_a_handler_row_lock_timeout_is_a_retryable_503_not_a_duplicate_409(
+    client, db, monkeypatch, api_lock_timeout
+):
+    """Only the event lock means "another delivery has it". A user row held elsewhere
+    is ordinary contention: nothing is recorded, and the retry applies the event."""
+    b = _billing()
+    monkeypatch.setattr(settings, "STRIPE_WEBHOOK_SECRET", _WEBHOOK_SECRET)
+    sub = _agency_subscription()  # here, so a missing price skips instead of failing
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", lambda sid, **kw: sub)
+    user = await _trial_user(db)
+    uid = user.id
+    event_id = f"evt_{uuid.uuid4().hex}"
+    payload, sig = _signed(_checkout_event(uid, event_id))
+    await api_lock_timeout(500)
+
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(
+            text("SELECT id FROM users WHERE id = :u FOR UPDATE"), {"u": uid}
+        )
+        watchdog = _release_later(holder)
+        resp = await client.post(
+            "/billing/webhook", content=payload, headers={"stripe-signature": sig}
+        )
+        watchdog.cancel()
+        await holder.rollback()
+
+    assert resp.status_code == 503, resp.text
+    assert resp.headers["retry-after"] == "3"
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.json()["detail"] == "Service temporarily unavailable"
+    assert await _ledger_row(db, event_id) is None
+    assert (await _reload(db, uid)).plan == "pro"
+
+    retry = await client.post(
+        "/billing/webhook", content=payload, headers={"stripe-signature": sig}
+    )
+    assert retry.status_code == 200, retry.text
+    assert tuple(await _ledger_row(db, event_id)) == ("checkout.session.completed",)
+    assert (await _reload(db, uid)).plan == "agency"
 
 
 @pytest.mark.asyncio
@@ -862,12 +926,15 @@ async def test_a_failed_post_create_recheck_expires_the_new_session(client, db, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api_ms", [None, 500])
 async def test_a_duplicate_delivery_while_the_first_holds_the_event_lock_gets_409(
-    client, db, monkeypatch
+    client, db, monkeypatch, api_lock_timeout, api_ms
 ):
     """A 200 here would mark the event delivered while the first attempt can
     still roll back, and Stripe would never retry it."""
     b = _billing()
+    if api_ms is not None:
+        await api_lock_timeout(api_ms)
     monkeypatch.setattr(settings, "STRIPE_WEBHOOK_SECRET", _WEBHOOK_SECRET)
     monkeypatch.setattr(b, "_WEBHOOK_LOCK_TIMEOUT", "1s")
     user = await _trial_user(db)
@@ -882,9 +949,11 @@ async def test_a_duplicate_delivery_while_the_first_holds_the_event_lock_gets_40
             text("SELECT pg_advisory_xact_lock(4244, hashtext(:e))"), {"e": event_id}
         )
         payload, sig = _signed(_checkout_event(uid, event_id))
+        watchdog = _release_later(holder)
         resp = await client.post(
             "/billing/webhook", content=payload, headers={"stripe-signature": sig}
         )
+        watchdog.cancel()
         await holder.rollback()
 
     assert resp.status_code == 409, resp.text
@@ -978,6 +1047,186 @@ async def test_every_paid_checkout_offers_the_code_box(
     assert created[0]["allow_promotion_codes"] is True
     assert created[0]["payment_method_collection"] == "always"
     assert "discounts" not in created[0], "the backend must never apply a discount itself"
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_waiting_on_another_checkout_is_a_retryable_503_not_a_502(
+    client, db, monkeypatch, api_lock_timeout
+):
+    """The per-user checkout lock held elsewhere is contention, not a Stripe failure:
+    a 503 to retry, and no Customer or Session made while waiting."""
+    b = _billing()
+    created: list = []
+    _patch_checkout(monkeypatch, b, created=created)
+    customers: list = []
+    monkeypatch.setattr(
+        b.stripe.Customer, "create", lambda **kw: customers.append(kw) or {"id": "cus_x"}
+    )
+    user, token = await _starter_with_token(db)
+    price = _price("pro", "month")
+    await api_lock_timeout(500)
+
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(4243, hashtext(:u))"), {"u": str(user.id)}
+        )
+        watchdog = _release_later(holder)
+        r = await client.post(
+            "/billing/checkout", json={"price_id": price},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        watchdog.cancel()
+        await holder.rollback()
+
+    assert r.status_code == 503, r.text
+    assert r.headers["retry-after"] == "3"
+    assert r.headers["cache-control"] == "no-store"
+    assert created == [] and customers == []
+
+
+@pytest.mark.asyncio
+async def test_a_lock_timeout_saving_the_new_customer_expires_the_session_it_made(
+    client, db, monkeypatch, api_lock_timeout
+):
+    """The Session exists before the customer id is saved. A lock timeout on that
+    save certainly committed nothing, so the Session must not stay open for a
+    checkout that answered 503."""
+    b = _billing()
+    created: list = []
+    expired: list = []
+    _patch_checkout(monkeypatch, b, created=created, expired=expired)
+    user = await _trial_user(
+        db, plan="starter", records_limit=50, records_used=0, trial_ends_at=None,
+        stripe_customer_id=None,
+    )
+    token = create_secure_token(user.id)
+    price = _price("pro", "month")
+    await api_lock_timeout(500)
+
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(
+            text("SELECT id FROM users WHERE id = :u FOR UPDATE"), {"u": str(user.id)}
+        )
+        watchdog = _release_later(holder)
+        r = await client.post(
+            "/billing/checkout", json={"price_id": price},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        watchdog.cancel()
+        await holder.rollback()
+
+    assert r.status_code == 503, r.text
+    assert r.headers["retry-after"] == "3"
+    assert [c.get("customer") for c in created] == ["cus_promo"]
+    assert expired == ["cs_test_1"]
+    assert (await _reload(db, user.id)).stripe_customer_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_plan_change_that_waited_on_a_checkout_sees_the_customer_it_saved(
+    client, db, monkeypatch
+):
+    """The auth dependency loaded the user before the lock wait; the post-lock read
+    must return the committed row, not that pre-lock copy."""
+    b = _billing()
+    _stub_catalog_prices(monkeypatch, b)
+    asked: list = []
+
+    def _subs(**kw):
+        asked.append(kw.get("customer"))
+        return _List([])
+
+    monkeypatch.setattr(b.stripe.Subscription, "list", _subs)
+    user, token = await _starter_with_token(db)
+    await db.execute(
+        text("UPDATE users SET stripe_customer_id = NULL WHERE id = :u"), {"u": str(user.id)}
+    )
+    await db.commit()
+    from src.config.plans import get_plan
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as checkout:
+        await checkout.execute(
+            text("SELECT pg_advisory_xact_lock(4243, hashtext(:u))"), {"u": str(user.id)}
+        )
+        await checkout.execute(
+            text("UPDATE users SET stripe_customer_id = 'cus_saved' WHERE id = :u"),
+            {"u": str(user.id)},
+        )
+
+        async def _finish():
+            # Commit only once the plan change is queued on the lock, so its
+            # pre-lock copy of the user is the stale one the fix must refresh.
+            async with dbs.AsyncSessionLocal() as probe:
+                for _ in range(500):
+                    waiting = (await probe.execute(text(
+                        "SELECT count(*) FROM pg_locks "
+                        "WHERE locktype = 'advisory' AND NOT granted AND classid = 4243 "
+                        "  AND objid = ((hashtext(:u)::bigint + 4294967296) % 4294967296)::oid "
+                        "  AND database = (SELECT oid FROM pg_database "
+                        "                  WHERE datname = current_database())"
+                    ), {"u": str(user.id)})).scalar_one()
+                    if waiting:
+                        break
+                    await probe.rollback()
+                    await asyncio.sleep(0.01)
+                else:
+                    raise AssertionError("the plan change never waited on the lock")
+            await checkout.commit()
+
+        finisher = asyncio.create_task(_finish())
+        r = await client.post(
+            "/billing/change-plan",
+            json={"price_id": _price("agency", "month"),
+                  "expected_price": get_plan("agency")["price_monthly"]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        await finisher
+
+    assert asked == ["cus_saved"], (r.status_code, r.text, asked)
+
+
+@pytest.mark.asyncio
+async def test_a_plan_change_behind_a_held_billing_lock_is_a_503_and_touches_no_stripe(
+    client, db, monkeypatch, api_lock_timeout
+):
+    """With the default API lock bound, a plan change queued behind another billing
+    operation gives up with the retryable 503 before any Stripe read or write."""
+    from src.config.settings import Settings
+
+    # The shipped default, set here: a run with another API_DB_LOCK_TIMEOUT_MS (0) too.
+    await api_lock_timeout(Settings.model_fields["API_DB_LOCK_TIMEOUT_MS"].default)
+    b = _billing()
+    _stub_catalog_prices(monkeypatch, b)
+    stripe_calls: list = []
+    for name in ("list", "modify", "retrieve"):
+        monkeypatch.setattr(b.stripe.Subscription, name,
+                            lambda *a, _n=name, **kw: stripe_calls.append(_n))
+    user, token = await _starter_with_token(db)
+    from src.config.plans import get_plan
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(4243, hashtext(:u))"), {"u": str(user.id)}
+        )
+        watchdog = _release_later(holder)
+        r = await client.post(
+            "/billing/change-plan",
+            json={"price_id": _price("agency", "month"),
+                  "expected_price": get_plan("agency")["price_monthly"]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        watchdog.cancel()
+        await holder.rollback()
+
+    assert r.status_code == 503, r.text
+    assert r.headers["retry-after"] == "3"
+    assert stripe_calls == []
 
 
 @pytest.mark.asyncio
@@ -1401,3 +1650,206 @@ async def test_the_user_row_is_locked_before_stripe_is_asked(db, monkeypatch, ev
     await db.commit()
 
     assert locked_at_read and all(locked_at_read), locked_at_read
+
+
+# ─── checkout.session.completed arriving after the customer moved on ──────────
+
+async def _paying_business_user(db: AsyncSession, **overrides) -> User:
+    now = datetime.now(UTC)
+    return await _trial_user(db, **{
+        "plan": "business", "records_limit": 5000, "records_used": 2000,
+        "trial_ends_at": None, "trial_consumed_at": now - timedelta(days=9),
+        "quota_period_end": now + timedelta(days=21),
+        "stripe_subscription_id": "sub_promo", "subscription_status": "active",
+        "first_paid_at": now - timedelta(days=9), **overrides,
+    })
+
+
+def _plan_subscription(plan: str, sub_id: str = "sub_promo", **fields) -> dict:
+    sub = _agency_subscription(sub_id=sub_id)
+    return {**sub, "items": {"data": [{"id": "si", "price": {"id": _price(plan, "month")}}]},
+            **fields}
+
+
+async def _late_checkout(db, monkeypatch, user, sub: dict) -> User:
+    b = _billing()
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", lambda sid, **kw: sub)
+    await b._handle_checkout_completed(_zero_dollar_session(user.id, sub["id"]), db)
+    await db.commit()
+    return await _reload(db, user.id)
+
+
+@pytest.mark.asyncio
+async def test_a_late_checkout_event_keeps_a_parked_downgrade_parked(db, monkeypatch):
+    user = await _paying_business_user(db, pending_plan="pro", pending_records_limit=1000)
+    before = user.quota_period_end
+    user = await _late_checkout(db, monkeypatch, user, _plan_subscription("pro"))
+    assert (user.plan, user.records_limit, user.records_used) == ("business", 5000, 2000)
+    assert (user.pending_plan, user.pending_records_limit) == ("pro", 1000)
+    assert user.quota_period_end == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_period_end", [True, False])  # False: ends on a chosen date
+async def test_a_late_checkout_event_keeps_a_scheduled_cancellation(
+    db, monkeypatch, at_period_end
+):
+    ends = int(time.time()) + 21 * 86400
+    user = await _paying_business_user(db)
+    user = await _late_checkout(db, monkeypatch, user, _plan_subscription(
+        "business", cancel_at_period_end=at_period_end, cancel_at=ends))
+    assert int(user.entitlement_ends_at.timestamp()) == ends
+
+
+@pytest.mark.asyncio
+async def test_a_late_checkout_event_does_not_reset_a_payer_recorded_before_first_paid_at(
+    db, monkeypatch
+):
+    user = await _paying_business_user(db, first_paid_at=None)
+    user = await _late_checkout(db, monkeypatch, user, _plan_subscription("business"))
+    assert user.records_used == 2000
+
+
+def _two_subscriptions(monkeypatch, recorded: dict, second: dict) -> list:
+    """Stripe holding both; returns the alerts sent."""
+    b, alerts = _billing(), []
+    subs = {s["id"]: s for s in (recorded, second)}
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", lambda sid, **kw: subs[sid])
+    monkeypatch.setattr(b, "_alert_billing_gap", lambda *a, **kw: alerts.append((a, kw)))
+    return alerts
+
+
+async def _event(db, user_id, sub_id: str, kind: str) -> User:
+    b = _billing()
+    if kind == "checkout":
+        await b._handle_checkout_completed(_zero_dollar_session(user_id, sub_id), db)
+    else:
+        await b._handle_subscription_updated({"id": sub_id, "customer": "cus_promo"}, db)
+    await db.commit()
+    return await _reload(db, user_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["checkout", "updated"])
+async def test_a_second_live_subscription_leaves_the_larger_recorded_one_alone(
+    db, monkeypatch, kind
+):
+    ends = datetime.now(UTC) + timedelta(days=21)
+    uid = (await _paying_business_user(
+        db, first_paid_at=None, entitlement_ends_at=ends, stripe_customer_id="cus_promo")).id
+    alerts = _two_subscriptions(monkeypatch, _plan_subscription("business"),
+                                _plan_subscription("pro", "sub_second"))
+    user = await _event(db, uid, "sub_second", kind)
+    assert (user.plan, user.records_limit, user.records_used) == ("business", 5000, 2000)
+    assert (user.stripe_subscription_id, user.pending_plan) == ("sub_promo", None)
+    assert user.entitlement_ends_at == ends
+    assert len(alerts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_second_live_subscription_for_a_larger_plan_is_followed_in_any_order(
+    db, monkeypatch
+):
+    uid = (await _paying_business_user(db, stripe_customer_id="cus_promo")).id
+    alerts = _two_subscriptions(monkeypatch, _plan_subscription("business"),
+                                _agency_subscription(sub_id="sub_second"))
+    user = await _event(db, uid, "sub_second", "checkout")
+    assert (user.plan, user.stripe_subscription_id) == ("agency", "sub_second")
+    assert len(alerts) == 1
+    user = await _event(db, uid, "sub_promo", "updated")  # the smaller one speaks last
+    assert (user.plan, user.stripe_subscription_id) == ("agency", "sub_second")
+
+
+@pytest.mark.asyncio
+async def test_a_parked_downgrade_does_not_hide_a_larger_second_subscription(db, monkeypatch):
+    """Agency until the boundary, then the Business being paid for, not the Pro."""
+    uid = (await _paying_business_user(
+        db, plan="agency", records_limit=-1, stripe_customer_id="cus_promo",
+        pending_plan="pro", pending_records_limit=1000)).id
+    _two_subscriptions(monkeypatch, _plan_subscription("pro"),
+                       _plan_subscription("business", "sub_second"))
+    for sub_id in ("sub_second", "sub_promo"):  # whichever speaks last
+        user = await _event(db, uid, sub_id, "updated")
+        assert (user.plan, user.records_limit) == ("agency", -1)
+        assert (user.pending_plan, user.stripe_subscription_id) == ("business", "sub_second")
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_recorded_subscription_follows_the_largest_survivor(db, monkeypatch):
+    b = _billing()
+    subs = {s["id"]: s for s in (
+        _agency_subscription(status="canceled"), _plan_subscription("pro", "sub_pro"),
+        _plan_subscription("business", "sub_business"))}
+    monkeypatch.setattr(b.stripe.Subscription, "list", lambda **kw: _List(list(subs.values())))
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", lambda sid, **kw: subs[sid])
+    uid = (await _paying_business_user(
+        db, plan="agency", records_limit=-1, stripe_customer_id="cus_promo")).id
+    await b._handle_subscription_deleted({"id": "sub_promo", "customer": "cus_promo"}, db)
+    await db.commit()
+    user = await _reload(db, uid)
+    assert (user.stripe_subscription_id, user.pending_plan) == ("sub_business", "business")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["missing", "bad_request", "down"])
+async def test_only_a_subscription_stripe_says_is_gone_is_replaced_without_asking(
+    db, monkeypatch, answer
+):
+    """Anything else raises, which hands the event back to Stripe's retry."""
+    b = _billing()
+    uid, sub = (await _paying_business_user(db)).id, _plan_subscription("pro", "sub_second")
+    error = {
+        "missing": b.stripe.error.InvalidRequestError("gone", "id", code="resource_missing"),
+        "bad_request": b.stripe.error.InvalidRequestError("bad expand", "expand"),
+        "down": b.stripe.error.APIConnectionError("down"),
+    }[answer]
+
+    def _retrieve(sid, **kw):
+        if sid == "sub_promo":
+            raise error
+        return sub
+
+    monkeypatch.setattr(b.stripe.Subscription, "retrieve", _retrieve)
+    if answer == "missing":
+        await b._handle_checkout_completed(_zero_dollar_session(uid, "sub_second"), db)
+        await db.commit()
+    else:
+        with pytest.raises(type(error)):
+            await b._handle_checkout_completed(_zero_dollar_session(uid, "sub_second"), db)
+        await db.rollback()
+    expected = "sub_second" if answer == "missing" else "sub_promo"
+    assert (await _reload(db, uid)).stripe_subscription_id == expected
+
+
+@pytest.mark.asyncio
+async def test_a_first_conversion_already_set_to_cancel_keeps_its_end_date(db, monkeypatch):
+    ends = int(time.time()) + 21 * 86400
+    user = await _late_checkout(db, monkeypatch, await _trial_user(db), _plan_subscription(
+        "business", cancel_at_period_end=True, cancel_at=ends))
+    assert (user.plan, user.records_used) == ("business", 0)
+    assert int(user.entitlement_ends_at.timestamp()) == ends
+    # A paid month from the conversion, not what was left of the trial's window.
+    assert user.quota_period_end - user.quota_period_start >= timedelta(days=28)
+    assert user.quota_period_end > datetime.now(UTC) + timedelta(days=27)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sold, plan", [(True, "agency"), (False, "starter")])
+async def test_deleting_a_stray_leaves_a_late_payer_their_grace(db, monkeypatch, sold, plan):
+    """The recorded subscription is past due, not over: its own events end it. One on a
+    price we do not sell grants nothing, as anywhere else."""
+    b = _billing()
+    monkeypatch.setattr(b.stripe.Subscription, "list",
+                        lambda **kw: _List([_listed("sub_promo", "past_due", plan_price=sold)]))
+    grace = datetime.now(UTC) + timedelta(days=5)
+    user = await _trial_user(
+        db, plan="agency", records_limit=-1, trial_ends_at=None, stripe_subscription_id="sub_promo",
+        subscription_status="past_due", entitlement_grace_ends_at=grace)
+
+    await b._handle_subscription_deleted({"id": "sub_stray", "customer": "cus_promo"}, db)
+    await db.commit()
+
+    user = await _reload(db, user.id)
+    assert user.plan == plan
+    if sold:
+        assert (user.stripe_subscription_id, user.entitlement_grace_ends_at) == ("sub_promo", grace)

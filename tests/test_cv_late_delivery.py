@@ -69,8 +69,12 @@ async def _held_row(db, user, job, spec=None, *, claim=True, **kw) -> str:
     rid = await _row(db, job, user.id, spec or _held(), **kw)
     if claim:
         h = (await db.execute(text("SELECT dedup_hash FROM results WHERE id = :i"), {"i": rid})).scalar()
+        rt = (await db.execute(text(
+            "SELECT sc.record_type FROM jobs j JOIN scraper_configs sc "
+            "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id WHERE j.id = :j"),
+            {"j": job})).scalar_one()                     # the claiming run's type
         db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=user.id, dedup_hash=h,
-                               first_result_id=rid, first_job_id=job))
+                               first_result_id=rid, first_job_id=job, record_type=rt))
         await db.commit()
     return rid
 

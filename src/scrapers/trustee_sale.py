@@ -271,6 +271,8 @@ class _TrusteeSaleScraper(BridgeScraper):
         )
 
     async def scrape(self, date_from: str, date_to: str) -> list[ScrapedRecord]:
+        # Published by the worker as a job-log warning (enrich._run_scraper).
+        self.scrape_warnings: list[str] = []
         # The requested window is applied FORWARD, by LENGTH (2026-09-03).
         #
         # nts_notices is a snapshot of UPCOMING sales and a lead's date_recorded is its
@@ -355,9 +357,10 @@ class _TrusteeSaleScraper(BridgeScraper):
             )
 
         records = _named_leads([_record_from_notice(n) for n in notices], self.COUNTY)
-        stale = cache_staleness_reason(
+        unread = cache_staleness_reason(
             (heartbeat or {}).get("last_success_at"), last_fetched_at, datetime.now(UTC)
-        ) or source_gap
+        )
+        stale = unread or source_gap
         if stale and not records:
             # An empty result from a cache nobody is refreshing is not "no sales".
             raise ScraperExecutionError(
@@ -365,9 +368,16 @@ class _TrusteeSaleScraper(BridgeScraper):
                 f"0 auction leads, and {stale}. Refusing to report an empty list "
                 "that may only mean the crawler is failing",
                 record_type=RECORD_TYPE,
+                # Not read lately, or read and waiting for a person: different jobs to do.
+                health_state="source_unavailable" if unread else "data_quality_failure",
             )
         if stale:
-            # Real upcoming sales are still worth delivering; say the list may be short.
+            # Real upcoming sales are still worth delivering; say the list may be short,
+            # to the customer too (the detailed reason stays in the worker log).
+            self.scrape_warnings.append(
+                "Some upcoming trustee sales may be missing from these results: "
+                "our copy of the legal notices was not refreshed on schedule."
+            )
             _logger.warning(
                 "trustee_sale %s: delivering %d notice(s) from a stale cache: %s",
                 self.COUNTY, len(records), stale,

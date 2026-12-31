@@ -108,8 +108,8 @@ def _persist_ops_alert(kind: str, key: str, subject: str, outcome: str) -> None:
     for four weeks" is the shape of the question these rows exist to answer.
 
     ``outcome`` is e.g. ``[sent] [email:ok webhook:fail]``. The first bracket is
-    exactly ``[sent]`` or ``[undelivered]`` (the ops dashboard counts the latter); the
-    second names each route's result, because "e-mailed but Better Stack rejected it"
+    exactly ``[sent]``, ``[undelivered]`` (the ops dashboard counts these) or
+    ``[suppressed]`` (nothing failed, a cooldown held it back: already told); the second names each route's result, because "e-mailed but Better Stack rejected it"
     is a fact only the row can tell later.
 
     created_at is set client-side so the INSERT emits no RETURNING: under FORCE RLS the
@@ -231,8 +231,9 @@ def _route(name: str, send, kind: str, key: str, subject: str, body: str) -> str
     return "ok"
 
 
-def _send_and_record(kind: str, key: str, subject: str, body: str, webhook: bool = True) -> bool:
-    """Every configured route, then one durable row. True when any route delivered."""
+def _send_and_record(kind: str, key: str, subject: str, body: str, webhook: bool = True) -> dict[str, str]:
+    """Every configured route, then one durable row. Returns each route's result:
+    ok / fail / cooldown / off."""
     results = {"email": "off", "webhook": "off"}
     try:
         if settings.OPS_ALERT_EMAIL and settings.RESEND_API_KEY:
@@ -250,13 +251,15 @@ def _send_and_record(kind: str, key: str, subject: str, body: str, webhook: bool
     except Exception as exc:  # noqa: BLE001 — never fail the caller
         _logger.error("ops alert routing failed [%s:%s]: %s", kind, key, str(exc)[:200])
 
-    delivered = "ok" in results.values()
+    values = results.values()
     outcome = "[{}] [{}]".format(
-        "sent" if delivered else "undelivered",
+        "sent" if "ok" in values
+        else "suppressed" if "cooldown" in values and "fail" not in values
+        else "undelivered",
         " ".join(f"{route}:{result}" for route, result in results.items()),
     )
     _persist_ops_alert(kind, key, subject, outcome)
-    return delivered
+    return results
 
 
 def send_ops_alert(kind: str, key: str, subject: str, body: str, *, webhook: bool = True) -> bool:
@@ -298,7 +301,7 @@ def send_ops_alert(kind: str, key: str, subject: str, body: str, *, webhook: boo
         if loop is not None:
             loop.run_in_executor(None, _send_and_record, kind, key, subject, body, webhook)
             return False
-        return _send_and_record(kind, key, subject, body, webhook)
+        return "ok" in _send_and_record(kind, key, subject, body, webhook).values()
     except Exception as exc:  # noqa: BLE001 — never fail the caller
         _logger.error("ops alert dispatch failed [%s:%s]: %s", kind, key, str(exc)[:200])
         return False

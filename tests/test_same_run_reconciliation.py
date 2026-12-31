@@ -54,10 +54,12 @@ async def _row(db, job_id, user_id, dedup_hash, **kw) -> str:
     return rid
 
 
-async def _claim(db, user_id, dedup_hash, first_result_id, first_job_id) -> str:
+async def _claim(db, user_id, dedup_hash, first_result_id, first_job_id,
+                 record_type="probate") -> str:
     cid = str(uuid.uuid4())
     db.add(DeliveredRecord(id=cid, user_id=user_id, dedup_hash=dedup_hash,
-                           first_result_id=first_result_id, first_job_id=first_job_id))
+                           first_result_id=first_result_id, first_job_id=first_job_id,
+                           record_type=record_type))
     await db.commit()
     return cid
 

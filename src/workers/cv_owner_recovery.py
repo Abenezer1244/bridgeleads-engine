@@ -63,13 +63,12 @@ from sqlalchemy import text as sa_text
 from src.api.lead_actionability import NOT_QUALIFIED, actionable_sql, address_actionable_sql
 from src.api.lead_qualification import POLICY_CODE_VIOLATION, POLICY_KEY
 from src.config import settings
-from src.scrapers.king_cv_sources import PARCEL_AT_SCRAPE_SOURCES
+from src.scrapers.king_cv_sources import LOCATED_SOURCES, PARCEL_AT_SCRAPE_SOURCES
 from src.utils.located_parcel import located_parcel_id, shown_tier_sql
 from src.utils.logger import setup_logger
 
 _logger = setup_logger("worker.cv_owner_recovery")
 
-SDCI_SOURCE = "seattle_sdci_code_violations"
 ATTEMPTS_KEY = "cv_owner_recovery_attempts"
 LAST_AT_KEY = "cv_owner_recovery_last_at"
 RECOVERY_OUTCOME_KEY = "cv_owner_recovery_outcome"
@@ -96,6 +95,7 @@ _LOCK_TTL_S = 1200
 # Sources that print the King PIN into results.parcel_id at scrape, as a SQL list. The
 # keys are module constants with no quote characters.
 _PRINTED_SOURCES_SQL = ", ".join(f"'{k}'" for k in sorted(PARCEL_AT_SCRAPE_SOURCES))
+_LOCATED_SOURCES_SQL = ", ".join(f"'{k}'" for k in sorted(LOCATED_SOURCES))
 
 # The parcel a lead's owner is looked up for: the printed parcel_id for a printed-PIN
 # source, the located kc_pin for SDCI. The same expression selects, groups and guards.
@@ -116,7 +116,7 @@ _ELIGIBLE_ROW = """
   AND r.privacy_suppressed_at IS NULL
   AND jsonb_typeof(r.enrichment_data::jsonb) = 'object'
   AND (r.party_name IS NULL OR r.party_name ~ '^[[:space:]]*$')
-  AND ((r.enrichment_data::jsonb->>'source' = 'seattle_sdci_code_violations'
+""" + f"""  AND ((r.enrichment_data::jsonb->>'source' IN ({_LOCATED_SOURCES_SQL})
         AND r.enrichment_data::jsonb->>'kc_pin_status' = 'matched'
 """ + f"""        AND {shown_tier_sql("r.enrichment_data::jsonb")}
 """ + """        AND jsonb_typeof(r.enrichment_data::jsonb->'kc_pin') = 'string'

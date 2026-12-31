@@ -150,3 +150,24 @@ async def test_the_late_delivery_notice_can_be_turned_off(client, business_token
                             headers={"Authorization": f"Bearer {business_token}"})
     assert resp.status_code == 200, resp.text
     assert resp.json()["notification_prefs"]["late_delivery"] is False
+
+
+async def test_two_tabs_saving_different_toggles_keep_both(client, db, starter_user, starter_token):
+    """The second save waits for the first and merges into what it wrote."""
+    import asyncio
+
+    from src.db.session import SyncSessionLocal
+
+    headers = {"Authorization": f"Bearer {starter_token}"}
+    with SyncSessionLocal() as other:
+        other.execute(text("UPDATE users SET notification_prefs = CAST(:p AS json) WHERE id = :u"),
+                      {"p": '{"late_delivery": false}', "u": starter_user.id})
+        saving = asyncio.create_task(client.put(
+            "/auth/notification-preferences", json={"job_completed": False}, headers=headers))
+        await asyncio.sleep(0.7)
+        assert not saving.done(), "the save did not wait for the other tab's"
+        other.commit()
+    assert (await saving).status_code == 200
+    prefs = (await db.execute(text("SELECT notification_prefs FROM users WHERE id = :u"),
+                              {"u": starter_user.id})).scalar_one()
+    assert (prefs["late_delivery"], prefs["job_completed"]) == (False, False)

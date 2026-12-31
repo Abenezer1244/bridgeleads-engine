@@ -33,7 +33,7 @@ _RESET_TOKEN_ALGORITHM = "HS256"
 _RESET_TOKEN_EXPIRE_SECONDS = 30 * 60  # short-lived: ~30 minutes
 
 
-def _mint_reset_token(user_id: str) -> str:
+def _mint_reset_token(user_id: str, cg: int) -> str:
     """Mint a short-lived, single-use-able password-reset JWT (A3).
 
     Fresh jti so TokenBlacklist.consume_once can burn it exactly once on
@@ -51,6 +51,9 @@ def _mint_reset_token(user_id: str) -> str:
         "purpose": _RESET_TOKEN_PURPOSE,
         "iat": now,
         "exp": now + _RESET_TOKEN_EXPIRE_SECONDS,
+        # the generation the link was issued at: any revocation since (including
+        # another completed reset) kills it, by version rather than by clock
+        "cg": cg,
     }
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=_RESET_TOKEN_ALGORITHM)
 
@@ -166,7 +169,7 @@ def _decode_verify_token(token: str) -> dict:
 # with a valid 2nd factor. Like the reset token it uses the app SECRET_KEY/HS256
 # under a DISTINCT audience so the token families cannot cross over:
 #   - an access token (aud="bridgeleads-api") cannot redeem an MFA challenge
-#     (_decode_mfa_challenge_token pins aud="bridgeleads-mfa"), and
+#     (_decode_mfa_challenge_token pins aud=_MFA_CHALLENGE_AUDIENCE), and
 #   - a challenge token cannot authenticate an API request (get_current_user's
 #     decode_secure_token pins aud="bridgeleads-api").
 # Short-lived (~5 min): long enough to type a code, short enough to bound replay
@@ -174,14 +177,20 @@ def _decode_verify_token(token: str) -> dict:
 # many 2nd-factor guesses a single challenge (or rotating challenges) can drive.
 
 _MFA_CHALLENGE_PURPOSE = "mfa_challenge"
-_MFA_CHALLENGE_AUDIENCE = "bridgeleads-mfa"
+# v2 (migration 184): challenges claimed in Postgres. A different audience from the
+# Redis-claimed v1, so neither build accepts the other's challenges and one can
+# never be redeemed once in each store, rolling forward or back (Codex).
+_MFA_CHALLENGE_AUDIENCE = "bridgeleads-mfa-v2"
 _MFA_CHALLENGE_ISSUER = "bridgeleads"
 _MFA_CHALLENGE_ALGORITHM = "HS256"
 _MFA_CHALLENGE_EXPIRE_SECONDS = 5 * 60  # ~5 minutes
 
 
-def _mint_mfa_challenge_token(user_id: str) -> str:
-    """Mint a short-lived MFA login-challenge JWT (H2-P3). No access privilege."""
+def _mint_mfa_challenge_token(user_id: str, cg: int) -> str:
+    """Mint a short-lived MFA login-challenge JWT (H2-P3). No access privilege.
+
+    ``cg`` is the credential_generation read with the password hash this challenge
+    was earned against; the redeem refuses it once the generation has moved on."""
     import jwt
 
     now = int(time.time())
@@ -193,6 +202,7 @@ def _mint_mfa_challenge_token(user_id: str) -> str:
         "purpose": _MFA_CHALLENGE_PURPOSE,
         "iat": now,
         "exp": now + _MFA_CHALLENGE_EXPIRE_SECONDS,
+        "cg": cg,
     }
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=_MFA_CHALLENGE_ALGORITHM)
 

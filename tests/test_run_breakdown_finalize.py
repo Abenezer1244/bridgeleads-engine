@@ -46,10 +46,11 @@ def test_finalization_bills_and_freezes_from_one_partition():
 
 
 def test_run_scrape_job_logs_completion_from_the_frozen_breakdown():
-    from src.workers.tasks import run_scrape_job
+    from src.workers.tasks import _announce_done, run_scrape_job
 
     body = _live(inspect.getsource(run_scrape_job.__wrapped__))
-    assert "completion_message(display_count, _outcome.frozen)" in body
+    assert "_announce_done(db, r, job_id, user, display_count, _outcome.frozen)" in body
+    assert "completion_message(display_count, frozen)" in inspect.getsource(_announce_done)
     assert "duplicates filtered" not in body
 
 
@@ -111,7 +112,8 @@ def test_b_reclaims_first_so_stale_a_bills_and_freezes_nothing(finalizing, redis
         seen = _Candidate(id=finalizing["job_id"], status="enriching",
                           retry_count=a.retry_count, started_at=a.started_at,
                           user_id=str(finalizing["user_id"]),
-                          scraper_config_id=str(finalizing["config_id"]))
+                          scraper_config_id=str(finalizing["config_id"]),
+                          last_heartbeat_at=b.get(Job, finalizing["job_id"]).last_heartbeat_at)
         assert _recovery_cas(b, seen, status="pending", started_at=None,
                              records_found=None, retry_count=a.retry_count + 1)
         assert claim_attempt(b, finalizing["job_id"]) is not None

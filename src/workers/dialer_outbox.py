@@ -70,6 +70,51 @@ def _extract_contact_id(resp: requests.Response) -> str | None:
     return None
 
 
+def _claim(db, row) -> bool:
+    """Take ``row`` for this drain, durably, BEFORE its POST; False if another has it.
+
+    The row is then detached: nothing but _settle writes it, and only for this attempt.
+    """
+    from sqlalchemy import func, update
+
+    from src.db.models import DialerDelivery
+
+    attempt = db.execute(
+        update(DialerDelivery)
+        .where(DialerDelivery.id == row.id, DialerDelivery.status == "pending")
+        .values(status="sending", attempts=DialerDelivery.attempts + 1, touched_at=func.now())
+        .returning(DialerDelivery.attempts)
+        .execution_options(synchronize_session=False)
+    ).scalar_one_or_none()
+    db.commit()
+    db.expunge(row)
+    if attempt is None:
+        return False
+    row.attempts = attempt
+    return True
+
+
+def _settle(db, row) -> None:
+    """Store the outcome of the attempt this drain claimed, and only that attempt's."""
+    from sqlalchemy import update
+
+    from src.db.models import DialerDelivery
+
+    stored = db.execute(
+        update(DialerDelivery)
+        .where(DialerDelivery.id == row.id, DialerDelivery.status == "sending",
+               DialerDelivery.attempts == row.attempts)
+        .values(status=row.status, last_error=row.last_error,
+                vendor_response_code=row.vendor_response_code,
+                vendor_contact_id=row.vendor_contact_id, delivered_at=row.delivered_at)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    db.commit()
+    if not stored:
+        _logger.warning("dialer_outbox row %s: outcome '%s' not stored; the row moved on",
+                        str(row.id)[:8], row.status)
+
+
 def _hidden_reason(db, result_id) -> str:
     """Why an EXISTING row was hidden by the send-time read: the privacy flag, the
     actionability rule, or the tax cap (in that order). Honest reasons only."""
@@ -90,7 +135,7 @@ def _hidden_reason(db, result_id) -> str:
 @app.task(
     name="src.workers.dialer_outbox.process_dialer_outbox",
     # Only the rule load retries: it raises before any row changes. Exhausted, the
-    # rows stay pending for the next materialize or a manual replay to re-drive.
+    # rows stay pending for the sweep to re-drive.
     autoretry_for=(RuleSnapshotError,),
     max_retries=8,
     retry_backoff=True,
@@ -104,10 +149,11 @@ def process_dialer_outbox(job_id: str) -> None:
     marked 'failed' (not retried in-loop) and is replay-eligible; a delivered row
     is terminal so a replay never re-pushes it.
     """
-    from sqlalchemy import select
+    from sqlalchemy import select, update
 
     from src.api.tax_filters import tax_cap_condition
-    from src.db.models import DialerDelivery, Job, Result, ScraperConfig
+    from src.config.constants import BUSINESS_FEATURES_PLANS, normalize_plan
+    from src.db.models import DialerDelivery, Job, Result, ScraperConfig, User
     from src.db.session import system_sync_session
     from src.workers.dialer_connectors import get_connector
 
@@ -132,13 +178,21 @@ def process_dialer_outbox(job_id: str) -> None:
         deliver = config.deliver or {}
         connector = get_connector(deliver.get("dialer_type"))
 
+        # Asked again here: a replay or a late task can outlive the plan that allowed
+        # the push, or the vendor the rows were queued for. They stay pending, unsent.
+        plan = db.execute(select(User.plan).where(User.id == job.user_id)).scalar_one_or_none()
+        if normalize_plan(plan) not in BUSINESS_FEATURES_PLANS:
+            return
+        still_pending = (
+            DialerDelivery.job_id == job_id,
+            DialerDelivery.user_id == job.user_id,
+            DialerDelivery.vendor_id == connector.VENDOR_ID,
+            DialerDelivery.status == "pending",
+        )
+
         pending = db.execute(
             select(DialerDelivery)
-            .where(
-                DialerDelivery.job_id == job_id,
-                DialerDelivery.user_id == job.user_id,
-                DialerDelivery.status == "pending",
-            )
+            .where(*still_pending)
             .order_by(DialerDelivery.created_at)
             .limit(_CHUNK)
         ).scalars().all()
@@ -158,10 +212,13 @@ def process_dialer_outbox(job_id: str) -> None:
         try:
             connector.validate_config(deliver)
         except ValueError as exc:
-            for row in pending:
-                row.status = "failed"
-                row.attempts += 1
-                row.last_error = f"config invalid: {str(exc)[:180]}"
+            db.execute(
+                update(DialerDelivery)
+                .where(DialerDelivery.id.in_([row.id for row in pending]), *still_pending)
+                .values(status="failed", attempts=DialerDelivery.attempts + 1,
+                        last_error=f"config invalid: {str(exc)[:180]}")
+                .execution_options(synchronize_session=False)
+            )
             db.commit()
             _logger.warning(
                 "dialer_outbox job %s: config invalid (%s) — %d rows failed",
@@ -169,8 +226,11 @@ def process_dialer_outbox(job_id: str) -> None:
             )
             return
 
+        claimed = 0
         for row in pending:
-            row.attempts += 1
+            if not _claim(db, row):
+                continue
+            claimed += 1
             # tax_cap_condition is self-scoping: non-tax rows (NULL
             # delinquent_bill_year) pass untouched, so this only ever HIDES a
             # tax-delinquent lead whose oldest unpaid year is past the 18-month
@@ -205,7 +265,7 @@ def process_dialer_outbox(job_id: str) -> None:
                 else:
                     row.status = "failed"
                     row.last_error = "result row missing"
-                db.commit()
+                _settle(db, row)
                 continue
 
             decision = authorize(snapshot, result, record_type=config.record_type,
@@ -213,7 +273,7 @@ def process_dialer_outbox(job_id: str) -> None:
             if not decision.deliverable:
                 row.status = "skipped"
                 row.last_error = f"privacy {decision.outcome}"
-                db.commit()
+                _settle(db, row)
                 _logger.info("dialer_outbox row %s: privacy %s — skipped",
                              str(row.id)[:8], decision.outcome)
                 continue
@@ -245,29 +305,20 @@ def process_dialer_outbox(job_id: str) -> None:
             except Exception as exc:  # noqa: BLE001 — one bad row must not stall the chunk
                 row.status = "failed"
                 row.last_error = f"build error: {str(exc)[:180]}"
-                db.commit()
+                _settle(db, row)
                 continue
 
             _deliver_one(connector, req, row)
-            # COMMIT THIS ROW'S OUTCOME BEFORE THE NEXT EXTERNAL POST (Codex P2):
-            # if the worker is killed / the task is redelivered after a successful
-            # POST, the row is already durably 'delivered' so the next drain/replay
-            # won't re-POST it and duplicate a PhoneBurner contact. Per-row commit
-            # is the at-most-once-per-contact guarantee (the chunk is small).
-            db.commit()
+            # Claimed before the POST, settled after it, each committed: a worker killed
+            # in between leaves the row 'sending', which no drain re-POSTs. The sweep
+            # marks it 'unknown' later (redrive_stranded_dialer_rows).
+            _settle(db, row)
 
-        # More pending? Continue draining in a fresh task (bounded chunks).
-        remaining = db.execute(
-            select(DialerDelivery.id)
-            .where(
-                DialerDelivery.job_id == job_id,
-                DialerDelivery.user_id == job.user_id,
-                DialerDelivery.status == "pending",
-            )
-            .limit(1)
-        ).first()
+        # More pending? Continue draining in a fresh task (bounded chunks). Not if this
+        # drain claimed nothing: another has the job, and continues it.
+        remaining = db.execute(select(DialerDelivery.id).where(*still_pending).limit(1)).first()
 
-    if remaining is not None:
+    if claimed and remaining is not None:
         process_dialer_outbox.delay(job_id)
 
 

@@ -117,7 +117,7 @@ async def _floor(started: float) -> None:
 @router.post("/requests", status_code=status.HTTP_202_ACCEPTED,
              dependencies=[Depends(_gate)])
 async def submit_privacy_request(
-    body: PrivacyRequestIn, request: Request, db: AsyncSession = Depends(get_db),
+    body: PrivacyRequestIn, request: Request, db: AsyncSession = Depends(get_db, scope="function"),
 ) -> dict:
     started = time.monotonic()
     # The address that gets the email: the agent's when an agent submits.
@@ -151,7 +151,7 @@ async def submit_privacy_request(
 
 @router.post("/requests/confirm", dependencies=[Depends(_gate)])
 async def confirm_privacy_request(
-    body: ConfirmIn, db: AsyncSession = Depends(get_db),
+    body: ConfirmIn, db: AsyncSession = Depends(get_db, scope="function"),
 ) -> dict:
     started = time.monotonic()
     await db.execute(text("SELECT privacy_web_confirm(:h)"),

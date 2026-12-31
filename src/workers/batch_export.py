@@ -3,20 +3,20 @@
 When all of a batch's child jobs are terminal (done/failed/cancelled), the
 completion barrier (scheduler.batch_completion_sweep) claims the run and calls
 finalize_batch_run: build ONE combined, deduped, overlap-flagged CSV over the
-batch's job_ids (reusing Piece 1's write_lead_csv_with_overlap), upload to R2,
-mark the run done/partial, then send one delivery email (best-effort).
+batch's job_ids (reusing Piece 1's write_lead_csv_with_overlap) to prove it can be
+written (downloads are rebuilt from the database), mark the run done/partial, then send one delivery email (best-effort).
 
 Does NOT wait for async skip-trace — contacts (phone/email) fill in later; the
 CSV is re-downloadable once they land. The CSV is built on property identity,
 which is ready at child-job enrichment.
 """
-import io
+import contextlib
 import json
 import re
 import uuid
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import NamedTuple
 
 from sqlalchemy import select, text, update
 
@@ -30,6 +30,7 @@ from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
 # not a route, so both call sites can share the one map.
 from src.config.constants import record_type_label as _label
 from src.db.models import BatchRun, Job, ScraperBatch
+from src.scrapers.king_tax_state import stored_sql as _king_tax_sql
 from src.utils.contact_decode import clean_phone_type, decode_array, decode_scalar
 from src.utils.data_exporter import DataExporter
 from src.utils.lead_export import (
@@ -39,10 +40,13 @@ from src.utils.lead_export import (
 )
 from src.utils.located_parcel import shown_tier_sql
 from src.utils.logger import setup_logger
+from src.utils.owner_basis import KING_RUN_SQL, basis_sql
 
 _logger = setup_logger("worker.batch_export")
 
 EXPORT_CAP = 50_000
+# Rows per cursor fetch when a combined download is built.
+_DOWNLOAD_FETCH_ROWS = 500
 
 
 
@@ -75,6 +79,7 @@ WITH candidates AS (
            r.delinquent_amount, r.delinquent_bill_year,
            r.phone, r.phone_type, r.email, r.phones, r.emails,
            r.absentee_owner, r.out_of_state_owner, r.owner_state,
+           {basis_sql("r.party_name", "r.enrichment_data", KING_RUN_SQL)} AS owner_name_basis,
            r.auction_date, r.default_amount, r.enrichment_data,
            r.property_key, r.is_duplicate,
            -- The canonical "an EARLIER run delivered this" (results_category). Not
@@ -309,8 +314,9 @@ SELECT rk.id, rk.date_recorded, rk.date_recorded_parsed, rk.party_name, rk.heirs
        ts.src_delinquent_bill_year AS delinquent_bill_year,
        -- From the same tax row as the amount, whatever type represents the property.
        ts.tax_enrichment ->> 'foreclosure_minimum_bid' AS foreclosure_minimum_bid,
+       """ + _king_tax_sql("ts.tax_enrichment") + """ AS king_tax,
        rk.phone, rk.phone_type, rk.email, rk.phones, rk.emails,
-       rk.absentee_owner, rk.out_of_state_owner, rk.owner_state,
+       rk.absentee_owner, rk.out_of_state_owner, rk.owner_state, rk.owner_name_basis,
        aus.src_auction_date AS auction_date, aus.src_default_amount AS default_amount,
        rk.enrichment_data,
        -- Merged into a copy of enrichment_data by apply_group_sources().
@@ -425,9 +431,11 @@ SELECT
 # columns are native uuid — psycopg2 has no uuid=text operator without the cast).
 _FAILED_CHILDREN_SQL = """
 SELECT j.id::text AS job_id, j.status AS status,
-       sc.county AS county, sc.record_type AS record_type
+       sc.county AS county, sc.record_type AS record_type,
+       d.detail AS missing_sources
 FROM jobs j
 JOIN scraper_configs sc ON sc.id = j.scraper_config_id AND sc.user_id = CAST(:uid AS uuid)
+LEFT JOIN job_degradations d ON d.job_id = j.id AND d.reason = 'sources_missing'
 WHERE j.user_id = CAST(:uid AS uuid) AND j.id = ANY(CAST(:job_ids AS uuid[]))
 """
 
@@ -508,7 +516,24 @@ def _combined_pairs(
     limit: int | None = EXPORT_CAP,
     offset: int = 0,
 ) -> list[tuple]:
-    """Return (record_namespace, overlap_dict) pairs for the batch, hottest-first.
+    """_iter_combined_pairs as a list."""
+    return list(_iter_combined_pairs(db, user_id, job_ids, delivery_mode, limit, offset))
+
+
+def _iter_combined_pairs(
+    db,
+    user_id: str,
+    job_ids: list[str],
+    delivery_mode: str = "everything",
+    limit: int | None = EXPORT_CAP,
+    offset: int = 0,
+    fetch_rows: int | None = None,
+) -> Iterator[tuple]:
+    """Yield (record_namespace, overlap_dict) pairs for the batch, hottest-first.
+
+    `fetch_rows` reads through a server-side cursor that many rows at a time instead of
+    loading them all; it is still ONE statement, so one snapshot. Close the generator
+    (contextlib.closing) when it may not be read to its end.
 
     Ordering + mode filtering are SQL-side (deterministic; pagination-safe).
     `limit=None` binds SQL `LIMIT NULL` (unbounded — the whole set in one snapshot).
@@ -516,7 +541,7 @@ def _combined_pairs(
     EncryptedString type. matched_record_types are humanized for the `lists` col.
     """
     if not job_ids:
-        return []
+        return
     result = db.execute(
         text(_COMBINED_SQL),
         {
@@ -530,43 +555,40 @@ def _combined_pairs(
             **view_filter_params(),
             TAX_CAP_BIND: tax_cap_min_year(datetime.now(UTC).date()),
         },
+        execution_options={"yield_per": fetch_rows} if fetch_rows else {},
     )
-    rows = []
-    for r in result.fetchall():
-        data = dict(r._mapping)
-        # Raw text() SQL: no column type runs, so every contact goes through the one
-        # decoder (UX 3.8s2), exactly like segments._decrypt_pii_rows. An unreadable
-        # value is None + a WARNING naming the lead and field: a blank cell, never
-        # ciphertext in the file and never a failed render. The arrays feed
-        # phone_2/3 + email_2/3. The bucket was ranked over ciphertext, so a
-        # malformed representative reads blank; no sibling is substituted (accepted).
-        lead = str(data.get("id"))
-        apply_group_sources(data)
-        data["phone"], _ = decode_scalar(data.get("phone"), field="phone", lead_id=lead)
-        data["email"], _ = decode_scalar(data.get("email"), field="email", lead_id=lead)
-        data["phone_type"], _ = clean_phone_type(data.get("phone_type"), lead_id=lead)
-        for kind in ("phones", "emails"):
-            data[kind], _ = decode_array(data.get(kind), kind=kind, lead_id=lead)
-        # The winning row's own enrichment_data carries a lead_subtype, but the
-        # bucket-AGGREGATED subtype (a.lead_subtype via PROBATE_SUBTYPE_AGG_SQL) is
-        # authoritative — a bucket's representative row may be non-probate. Drop the
-        # per-row subtype from a COPY (never mutate the fetched row) so
-        # build_lead_export_row falls back to the aggregated scalar (Codex P2).
-        enr = data.get("enrichment_data")
-        if isinstance(enr, dict) and "lead_subtype" in enr:
-            data["enrichment_data"] = {k: v for k, v in enr.items() if k != "lead_subtype"}
-        rows.append(SimpleNamespace(**data))
-    return [
-        (
-            r,
-            {
-                "lists_count": r.overlap_count,
-                "lists": "; ".join(_label(t) for t in (r.matched_record_types or [])),
-                "counties": "; ".join(r.source_counties or []),
-            },
-        )
-        for r in rows
-    ]
+    try:
+        for r in result:
+            data = dict(r._mapping)
+            # Raw text() SQL: no column type runs, so every contact goes through the one
+            # decoder (UX 3.8s2), exactly like segments._decrypt_pii_rows. An unreadable
+            # value is None + a WARNING naming the lead and field: a blank cell, never
+            # ciphertext in the file and never a failed render. The arrays feed
+            # phone_2/3 + email_2/3. The bucket was ranked over ciphertext, so a
+            # malformed representative reads blank; no sibling is substituted (accepted).
+            lead = str(data.get("id"))
+            apply_group_sources(data)
+            data["phone"], _ = decode_scalar(data.get("phone"), field="phone", lead_id=lead)
+            data["email"], _ = decode_scalar(data.get("email"), field="email", lead_id=lead)
+            data["phone_type"], _ = clean_phone_type(data.get("phone_type"), lead_id=lead)
+            for kind in ("phones", "emails"):
+                data[kind], _ = decode_array(data.get(kind), kind=kind, lead_id=lead)
+            # The winning row's own enrichment_data carries a lead_subtype, but the
+            # bucket-AGGREGATED subtype (a.lead_subtype via PROBATE_SUBTYPE_AGG_SQL) is
+            # authoritative — a bucket's representative row may be non-probate. Drop the
+            # per-row subtype from a COPY (never mutate the fetched row) so
+            # build_lead_export_row falls back to the aggregated scalar (Codex P2).
+            enr = data.get("enrichment_data")
+            if isinstance(enr, dict) and "lead_subtype" in enr:
+                data["enrichment_data"] = {k: v for k, v in enr.items() if k != "lead_subtype"}
+            record = SimpleNamespace(**data)
+            yield record, {
+                "lists_count": record.overlap_count,
+                "lists": "; ".join(_label(t) for t in (record.matched_record_types or [])),
+                "counties": "; ".join(record.source_counties or []),
+            }
+    finally:
+        result.close()
 
 
 def _combined_pairs_all(
@@ -606,32 +628,19 @@ def compute_delivery_counts(db, user_id: str, job_ids: list[str]) -> dict[str, i
     }
 
 
-class RenderedCsv(NamedTuple):
-    """A rendered CSV and how many lead rows went into it.
-
-    The row count is returned rather than re-derived because the caller needs to
-    know whether the download carried any leads (it is the activation signal),
-    and the only other way to find out is to parse the bytes back. That parse was
-    a real bug: csv.reader refuses a field over 131,072 characters and
-    legal_description and heirs are uncapped, so an outsized lead turned a good
-    export into a 500 (#264). The renderer already has the number.
-    """
-
-    data: bytes
-    row_count: int
-
-
 def render_combined_csv(
     user_id: str,
     job_ids: list[str],
+    write: Callable[[bytes], object],
     hidden_fields: set[str] | None = None,
     delivery_mode: str = "everything",
-) -> RenderedCsv:
+) -> int:
     """Build the combined, deduped, overlap-flagged CSV ON DEMAND from the DB
-    (NOT the stored R2 snapshot). Used by the download endpoint so:
+    (nothing is stored), handing it to `write` row by row so the file is never
+    whole in memory. Returns how many leads it carries. Used by the download endpoint so:
       - a re-download reflects later async skip-trace fills (fresh contacts), and
       - the API never needs R2 access (R2_ACCOUNT_ID/keys live on the worker, not
-        the api — the stored object is only a 'barrier finished' marker).
+        the api — combined_export_key is only a 'barrier finished' marker).
     Opens its own SYNC psycopg2 session like the worker. Tenant isolation is the
     explicit user_id filter baked into _COMBINED_SQL — callers MUST pass the
     verified owner's id + that batch_run's own child_job_ids.
@@ -641,14 +650,12 @@ def render_combined_csv(
     """
     from src.db.session import system_sync_session
 
-    with system_sync_session() as db:
-        pairs = _combined_pairs_all(db, user_id, job_ids, delivery_mode=delivery_mode)
-        buf = io.StringIO()
-        write_lead_csv_with_overlap(
-            pairs, buf, hidden_fields=hidden_fields, columns=BATCH_LEAD_COLUMNS)
-        db.rollback()  # read-only
-        # One CSV row per pair, so len(pairs) IS the lead count in the file.
-        return RenderedCsv(buf.getvalue().encode("utf-8"), len(pairs))
+    out = SimpleNamespace(write=lambda line: write(line.encode("utf-8")))
+    with system_sync_session() as db, contextlib.closing(_iter_combined_pairs(
+        db, user_id, job_ids, delivery_mode, limit=None, fetch_rows=_DOWNLOAD_FETCH_ROWS,
+    )) as pairs:
+        return write_lead_csv_with_overlap(
+            pairs, out, hidden_fields=hidden_fields, columns=BATCH_LEAD_COLUMNS)
 
 
 def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = None) -> None:
@@ -666,8 +673,28 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     the lease TTL, another sweep can re-claim the run and run a concurrent
     finalize. Guarding the terminal write on claim_token ensures only the CURRENT
     lease owner commits the status + triggers delivery — a stale worker's write
-    no-ops (Codex P2). The R2 overwrite is idempotent (same key, deterministic
-    content), so a double upload is harmless."""
+    no-ops (Codex P2)."""
+    timed_out: set[str] = set()
+    if forced:
+        # Terminalize still-active children (Codex P2): force-finalize only RECORDS
+        # them as timed out, but the underlying jobs row stays pending/scraping. A
+        # lost child .delay() would leave a permanent active job, and a delayed
+        # broker message could claim + scrape + bill it AFTER the batch is terminal.
+        # Cancel them in this same txn so run_scrape_job's boot check / atomic claim
+        # short-circuits any late delivery (idempotent: only non-terminal rows flip).
+        # BEFORE the status read: a child that finished meanwhile is not cancelled
+        # (its row lock is waited on) and reads 'done', so the summary agrees with
+        # the CSV; only the rows cancelled here read 'timed out'.
+        timed_out = {str(r[0]) for r in db.execute(
+            update(Job)
+            .where(
+                Job.id.in_(run.child_job_ids or []),
+                Job.user_id == run.user_id,
+                Job.status.not_in(("done", "failed", "cancelled")),
+            )
+            .values(status="cancelled", finished_at=datetime.now(UTC))
+            .returning(Job.id)
+        )}
     # Per-child status -> failed_children summary.
     child_rows = db.execute(
         text(_FAILED_CHILDREN_SQL),
@@ -682,7 +709,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
                 "job_id": row.job_id,
                 "county": row.county,
                 "record_type": row.record_type,
-                "reason": row.status if row.status in ("failed", "cancelled") else "timed out",
+                "reason": "timed out" if str(row.job_id) in timed_out else row.status,
             }
             for row in child_rows
             if row.status != "done"
@@ -692,27 +719,20 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
             for jid in (run.child_job_ids or [])
             if jid not in present
         ]
-        # Terminalize still-active children (Codex P2): force-finalize only RECORDS
-        # them as timed out, but the underlying jobs row stays pending/scraping. A
-        # lost child .delay() would leave a permanent active job, and a delayed
-        # broker message could claim + scrape + bill it AFTER the batch is terminal.
-        # Cancel them in this same txn so run_scrape_job's boot check / atomic claim
-        # short-circuits any late delivery (idempotent: only non-terminal rows flip).
-        db.execute(
-            update(Job)
-            .where(
-                Job.id.in_(run.child_job_ids or []),
-                Job.user_id == run.user_id,
-                Job.status.not_in(("done", "failed", "cancelled")),
-            )
-            .values(status="cancelled", finished_at=datetime.now(UTC))
-        )
     else:
         failed = [
             {"job_id": row.job_id, "county": row.county, "record_type": row.record_type, "reason": row.status}
             for row in child_rows
             if row.status in ("failed", "cancelled")
         ]
+
+    # A finished run that could not collect one of its cities: its leads are in the file, and
+    # the batch says which city is not (207).
+    incomplete = [
+        {"job_id": row.job_id, "county": row.county, "record_type": row.record_type,
+         "code": "sources_missing", "reason": f"{row.missing_sources} not collected"}
+        for row in child_rows if row.status == "done" and row.missing_sources
+    ]
 
     # The parent batch owns output shape: delivery_mode (what the combined
     # export contains) + fields (hideable-column visibility).
@@ -734,8 +754,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
         # UNIQUE local temp name per finalize (Codex P2): if a finalize outruns its
         # lease and another reclaims, two finalizers can run at once. A shared name
         # would let one overwrite/unlink the other's file mid-upload. A per-call
-        # suffix (claim_token if present, else a uuid) isolates them; the R2 object
-        # key stays stable (idempotent overwrite of equivalent content).
+        # suffix (claim_token if present, else a uuid) isolates them.
         suffix = (claim_token or uuid.uuid4().hex)[:8]
         local_path = exporter.export_dir / f"batch_{run.id[:8]}_{suffix}.csv"
         exporter.export_dir.mkdir(parents=True, exist_ok=True)
@@ -743,9 +762,9 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
             with open(local_path, "w", newline="", encoding="utf-8") as fh:
                 write_lead_csv_with_overlap(
                     pairs, fh, hidden_fields=hidden_fields, columns=BATCH_LEAD_COLUMNS)
-            object_key = exporter.upload_to_r2(
-                local_path, f"exports/{run.user_id}/batch/{run.id}/combined.csv"
-            )
+            # Built to prove the leads can be written, then dropped: downloads are rebuilt
+            # from the database. The key only records that the run has leads to deliver.
+            object_key = f"exports/{run.user_id}/batch/{run.id}/combined.csv"
         finally:
             local_path.unlink(missing_ok=True)
 
@@ -766,7 +785,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     failed = prior_blocked + failed
 
     total_children = len(run.child_job_ids or []) + len(prior_blocked)
-    if not failed:
+    if not failed and not incomplete:
         new_status = "done"
     elif len(failed) >= total_children and total_children > 0:
         new_status = "failed"
@@ -783,7 +802,7 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
         .where(*guard)
         .values(
             combined_export_key=object_key,
-            failed_children=failed or None,
+            failed_children=(failed + incomplete) or None,
             status=new_status,
             completed_at=datetime.now(UTC),
             delivery_counts=counts,
@@ -801,7 +820,9 @@ def finalize_batch_run(db, run, forced: bool = False, claim_token: str | None = 
     _deliver(
         db, run, len(pairs), object_key,
         new_status=new_status,
-        summary=_delivery_summary(delivery_mode, counts),
+        summary=_delivery_summary(delivery_mode, counts) + "".join(
+            f" Not collected this run: {row.missing_sources}."
+            for row in child_rows if row.status == "done" and row.missing_sources),
     )
     _logger.info(
         "finalize_batch_run %s: %d leads, status=%s, failed_children=%d",
@@ -892,7 +913,7 @@ def _deliver(
             "summary_message": summary,
             "link_expires": False,  # in-app batch page — not a presigned URL (Codex P2)
         }))
-    except Exception as exc:  # enqueue is best-effort — the CSV is in R2 either way
+    except Exception as exc:  # enqueue is best-effort — the CSV is built on request either way
         # The delivery_started_at CAS above is already consumed, so no future
         # finalizer will retry this batch email — surface the miss to ops (the
         # per-job path alerts on the same failure mode).

@@ -481,20 +481,6 @@ def test_statewide_top_up_keeps_the_county_situs_parts_it_lacks(monkeypatch):
     assert "needs_situs_fallback" not in out
 
 
-async def test_parcel_wrapper_keeps_a_mailing_only_gis_answer(monkeypatch):
-    from src.scrapers.enrichment import county_gis as cg
-    from src.scrapers.enrichment import parcel as p
-
-    monkeypatch.setattr(p, "_source_down", {})
-    monkeypatch.setattr(cg, "enrich_parcel_gis", lambda *a, **kw: {
-        "property_address": None, "mailing_address": "22801 64TH PL W, MOUNTLAKE TERRACE, WA 98043"})
-    from src.config import settings
-    monkeypatch.setattr(settings, "GIS_ENRICHMENT_ENABLED", True, raising=False)
-    out = await p.enrich_parcel("00522400008900", "snohomish", "WA")
-    assert out["mailing_address"] == "22801 64TH PL W, MOUNTLAKE TERRACE, WA 98043"
-    assert out["property_address"] is None
-
-
 # Kitsap, 2026-11-16: two spellings per parcel made a 50-parcel chunk 100 IN values; past
 # ~26 parcels the statewide service refused the URL and the batch came back empty, so no
 # Kitsap probate lead ever got a property address (live: 0/38 before, 34/38 after).

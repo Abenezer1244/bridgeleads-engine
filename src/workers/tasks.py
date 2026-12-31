@@ -8,6 +8,7 @@ State machine:
 import asyncio
 import json
 import time
+import uuid
 from datetime import datetime
 
 from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
@@ -19,15 +20,25 @@ from src.api.lead_actionability import (
     deliverable_before_cap_sql,
     is_actionable,
 )
+from src.api.lead_qualification import (
+    POLICY_ASOTIN_STRICT,
+    POLICY_KING_TAX_OWNER,
+    asotin_strict_applies,
+)
 from src.api.lead_qualification import stamp as stamp_qualification_policy
+from src.api.lead_qualification import stamp_snohomish as stamp_snohomish_policy
 from src.api.quota_window import (
     window_cte_sql,
     window_set_sql,
 )
 from src.api.run_breakdown import completion_message
 from src.config.constants import (
+    API_TRIGGER,
+    DELIVERY_CHANNELS,
     RUN_SCRAPE_SOFT_TIME_LIMIT_S,
     RUN_SCRAPE_TIME_LIMIT_S,
+    SCRAPE_QUEUE_DEFAULT,
+    SCRAPE_QUEUE_PRIORITY,
     SCRAPE_TRANSIENT_BACKOFF_SECONDS,
     SCRAPE_TRANSIENT_MAX_RETRIES,
     scrape_queue_for_plan,
@@ -39,7 +50,8 @@ from src.scrapers.probate import (
 from src.utils.address_intel import compute_owner_flags
 from src.utils.celery_limits import reraise_time_limit
 from src.utils.logger import setup_logger
-from src.workers import app
+from src.utils.owner_pending import is_king_run, is_king_tax
+from src.workers import app, shared_scrape
 from src.workers.property_identity import (
     compute_property_key as _compute_property_key,  # noqa: F401  (re-export)
 )
@@ -85,6 +97,7 @@ from src.workers.tasks_helpers.finalize import (  # noqa: F401  (re-export)
 from src.workers.tasks_helpers.status import (
     _DELIVERY_TOKEN_TTL,  # noqa: F401  (re-export)
     _TERMINAL_STATUSES,
+    AtShare,
     HeartbeatThread,
     JobUpdateFields,  # noqa: F401  (re-export)
     _attempt_clauses,
@@ -97,46 +110,261 @@ from src.workers.tasks_helpers.status import (
     _set_progress,
     _set_stage,
     _set_status,
+    account_slot_cap,
+    account_slots_busy,
+    admit_next_scrape,
     attempt_state,
     claim_attempt,
+    delivery_snapshot,
     finalize_exit,
+    retry_due_clause,
+    retry_not_due,
     transient_retry_notice,
 )
 
 _logger = setup_logger("worker.task")
 
-# R2 export-upload retry policy. A failed upload means no deliverable (the local
-# file is deleted and both delivery paths need the object key), so we retry a few
-# times before failing the job rather than stranding a paying user.
-_R2_UPLOAD_ATTEMPTS = 3
-_R2_UPLOAD_BACKOFF = 2  # seconds, multiplied by attempt number (2s, 4s)
 
-
-def _upload_export_with_retry(exporter, local_file, object_key) -> tuple[bool, Exception | None]:
-    """Upload an export to R2 with bounded retries. Raises only a Celery time limit,
-    which belongs to the watchdog's retry path, not to an upload failure.
-
-    Returns ``(ok, last_exception)``: ``(True, None)`` on the first successful
-    upload, else ``(False, <last error>)`` after exhausting the attempts. R2
-    blips are usually transient, so a few spaced retries recover most of them
-    before the caller has to fail the job. Pure (no DB / no file deletion) so it
-    can be unit-tested without live R2 or Postgres.
-    """
-    last_exc: Exception | None = None
-    for attempt in range(1, _R2_UPLOAD_ATTEMPTS + 1):
+def _log_after_done(db, r, job_id: str, level: str, message: str) -> None:
+    """A job-log line for a run that is already done and billed. Never raises: the email
+    and webhook that follow must still be attempted (Codex)."""
+    try:
+        _publish_log(r, job_id, level, message, db=db)
+    except Exception as log_exc:  # noqa: BLE001
+        reraise_time_limit(log_exc)
         try:
-            exporter.upload_to_r2(local_file, object_key)
-            return True, None
-        except Exception as exc:
-            reraise_time_limit(exc)
-            last_exc = exc
-            _logger.warning(
-                "R2 upload attempt %d/%d failed: %s",
-                attempt, _R2_UPLOAD_ATTEMPTS, str(exc)[:200],
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        _logger.warning("Log line not recorded for finished job %s: %s",
+                        job_id, type(log_exc).__name__)
+
+
+def _announce_done(db, r, job_id: str, user, display_count: int, frozen) -> None:
+    """What a finished run's page shows first: any overage, the summary, the done event."""
+    if user.records_limit != -1 and user.records_used > user.records_limit:
+        overage = user.records_used - user.records_limit
+        _log_after_done(db, r, job_id, "warning",
+                        f"Plan limit exceeded by {overage} records. Upgrade to keep scraping.")
+    # Built from the frozen breakdown so the log, the page and the bill say the
+    # same thing; with no snapshot it states only the charge.
+    _log_after_done(db, r, job_id, "success", completion_message(display_count, frozen))
+    try:
+        r.publish(f"job_logs:{job_id}", json.dumps({"type": "done", "record_count": display_count}))
+    except Exception as exc:  # noqa: BLE001 -- the page reads the job's status as well
+        reraise_time_limit(exc)
+        _logger.warning("Done event not published for job %s: %s", job_id, type(exc).__name__)
+
+
+def _delivery_warning(db, r, job_id: str, message: str) -> None:
+    """Record a post-DONE delivery warning without ever raising."""
+    try:
+        db.rollback()  # a failed read or enqueue may have aborted the transaction
+    except Exception:  # noqa: BLE001
+        pass
+    _log_after_done(db, r, job_id, "warning", message)
+
+
+def _channel_settled(db, job, channel: str) -> None:
+    """This channel is queued, or has nothing to send: the sweep need not look at it."""
+    try:
+        db.execute(sa_text(
+            "UPDATE jobs SET delivery_channels = array_remove(delivery_channels, :c), "
+            " delivery_due_at = CASE WHEN array_remove(delivery_channels, :c) <> '{}' "
+            "                        THEN delivery_due_at END "
+            "WHERE id = CAST(:j AS uuid) AND user_id = CAST(:u AS uuid)"),
+            {"c": channel, "j": str(job.id), "u": str(job.user_id)})
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 -- it is queued; the sweep may repeat it
+        reraise_time_limit(exc)
+        db.rollback()
+        _logger.warning("Job %s: %s not marked as queued: %s", job.id, channel, type(exc).__name__)
+
+
+def _queue_deliveries(db, r, job, config, fmt: str, channels=DELIVERY_CHANNELS, *, again=False) -> None:
+    """Queue a finished run's email and webhook, settling each (delivery_channels) as it goes.
+
+    One that could not be queued, or a worker that dies in here, leaves its mark and
+    queue_missed_deliveries tries it ``again``: at worst that channel is sent twice, never
+    not at all. The customer's log gets a failure once."""
+    from src.workers.delivery import deliver_job_email
+
+    def warn(message: str) -> None:
+        db.rollback() if again else _delivery_warning(db, r, job_id, message)
+
+    job_id, object_key, display_count = str(job.id), job.export_key, job.record_count
+    # ── EMAIL DELIVERY ─────────────────────────────────────────────────────
+    # Build the tokenized 48h download link here (it needs the worker's
+    # exporter + API_BASE_URL), then enqueue the send on Celery so a transient
+    # Resend blip is RETRIED off the scrape task instead of dropped on the
+    # first failure (Fix 3). Building the URL can still raise in prod when
+    # API_BASE_URL is unset — that's a delivery-config failure, kept non-fatal
+    # for the (already-done) scrape job and surfaced to ops.
+    if object_key and "email" in channels:
+        try:
+            # Destinations and generation as they stand NOW, in one read; the
+            # export-time config is not consulted (Codex).
+            _deliver_now, _cg, _plan = delivery_snapshot(db, config.id, job.user_id)
+            db.commit()  # end the read before publishing (expire_on_commit=False)
+            emails = _deliver_now.get("emails", [])
+            if emails:
+                download_url = _delivery_download_url(job_id, job.user_id, _cg)
+                from src.utils.crypto import seal_task_args
+
+                # P0-04b: recipients and the tokenized link travel sealed; only
+                # the job id is readable in the broker.
+                deliver_job_email.delay(job_id=job_id, sealed=seal_task_args({
+                    "scraper_name": config.name,
+                    "record_count": display_count,
+                    "download_url": download_url,
+                    "recipient_emails": emails,
+                    "fmt": fmt,
+                }))
+            _channel_settled(db, job, "email")
+        except Exception as email_exc:
+            reraise_time_limit(email_exc)
+            # Most common cause: API_BASE_URL unset in prod (the URL builder
+            # raises). Was silently swallowed — now surfaced to ops so a
+            # configured-but-undelivered email is never invisible.
+            _logger.warning("Email delivery enqueue failed (non-fatal): %s", email_exc)
+            warn("Email delivery unavailable")
+            from src.workers.ops_alerts import send_ops_alert
+            send_ops_alert(
+                "email_enqueue", job_id,
+                "Lead email could not be queued",
+                f"Could not queue the delivery email for job {job_id}: "
+                f"{str(email_exc)[:200]}",
             )
-            if attempt < _R2_UPLOAD_ATTEMPTS:
-                time.sleep(_R2_UPLOAD_BACKOFF * attempt)
-    return False, last_exc
+
+    # ── SPRINT 6.5: WEBHOOK DELIVERY ───────────────────────────────────────
+    # Business+ plan feature (gated at scraper config creation time).
+    # Fire-and-forget via Celery so retries happen on the celery queue
+    # independently of the scrape job. Non-fatal: webhook failures
+    # must never mark the scrape job as errored.
+    from src.config.constants import BUSINESS_FEATURES_PLANS
+    # Same single fresh read as the email, and it alone decides (Codex).
+    webhook_url, webhook_secret, _wh_cg, _wh_plan = None, None, 0, "starter"
+    _wh_read = False
+    if object_key and "webhook" in channels:
+        try:
+            _deliver_now, _wh_cg, _wh_plan = delivery_snapshot(db, config.id, job.user_id)
+            db.commit()  # end the read before publishing (expire_on_commit=False)
+            webhook_url = _deliver_now.get("webhook_url")
+            webhook_secret = _deliver_now.get("webhook_secret")
+            _wh_read = True
+        except Exception as snap_exc:  # noqa: BLE001 -- never fails a delivered run
+            reraise_time_limit(snap_exc)
+            _logger.warning("Webhook destination read failed (non-fatal) for job %s: %s",
+                            job_id, type(snap_exc).__name__)
+            warn("Webhook queue unavailable. Your job completed successfully.")
+            try:
+                from src.workers.ops_alerts import send_ops_alert
+                send_ops_alert(
+                    "webhook_enqueue", job_id, "Webhook could not be queued",
+                    f"Could not read the webhook destination for job {job_id}: "
+                    f"{type(snap_exc).__name__}",
+                )
+            except Exception:  # noqa: BLE001 -- best effort; already logged
+                pass
+    _wh_plan_ok = _wh_plan.lower() in BUSINESS_FEATURES_PLANS
+    if webhook_url and object_key and not _wh_plan_ok:
+        warn("Webhook delivery skipped. Webhooks require the Business plan.")
+    if _wh_read and not (webhook_url and _wh_plan_ok):
+        _channel_settled(db, job, "webhook")
+    if webhook_url and object_key and _wh_plan_ok:
+        _wh_queued = False
+        try:
+            from src.workers.webhook_delivery import (
+                build_webhook_payload,
+                deliver_job_webhook,
+            )
+            signed_download = _delivery_download_url(job_id, job.user_id, _wh_cg)
+            payload = build_webhook_payload(
+                job_id=job_id,
+                scraper_config_id=str(config.id),
+                scraper_name=config.name,
+                county=config.county,
+                state=config.state,
+                record_type=config.record_type,
+                status="done",
+                # Same deliverable count as the job/email/UI (non-duplicate,
+                # actionable) — len(records) included duplicates and
+                # unactionable rows (Codex).
+                record_count=display_count,
+                started_at=job.started_at,
+                finished_at=job.finished_at,
+                export_key=object_key,
+                fmt=fmt,
+                download_url=signed_download,
+                webhook_secret=webhook_secret,
+            )
+            from src.utils.crypto import seal_task_args
+
+            # P0-04b: the URL (can carry a secret) and the signed download link
+            # in the payload travel sealed.
+            deliver_job_webhook.delay(
+                job_id, sealed=seal_task_args({"url": webhook_url, "payload": payload}))
+            _wh_queued = True
+        except Exception as webhook_exc:
+            reraise_time_limit(webhook_exc)
+            _logger.warning(
+                "Webhook enqueue failed (non-fatal) for job %s: %s",
+                job_id, str(webhook_exc)[:200],
+            )
+            warn("Webhook queue unavailable. Your job completed successfully.")
+            from src.workers.ops_alerts import send_ops_alert
+            send_ops_alert(
+                "webhook_enqueue", job_id,
+                "Webhook could not be queued",
+                f"Could not queue the completion webhook for job {job_id}: "
+                f"{str(webhook_exc)[:200]}",
+            )
+        if _wh_queued:
+            _channel_settled(db, job, "webhook")
+            # Outside the enqueue handler: a failed log write is not a failed
+            # enqueue (Codex). Host-only — a webhook URL can carry secrets in its
+            # path/query, and this line is surfaced to the user's job log (Codex).
+            try:
+                from src.utils.pinned_http import log_host
+
+                _log_after_done(db, r, job_id, "info",
+                                f"Webhook queued for delivery to {log_host(webhook_url)}")
+            except Exception as log_exc:  # noqa: BLE001
+                _logger.warning("Webhook queued but not logged for job %s: %s",
+                                job_id, type(log_exc).__name__)
+
+
+@app.task(name="src.workers.tasks.queue_missed_deliveries", ignore_result=True)
+def queue_missed_deliveries() -> int:
+    """Queue what finished runs still owe: their worker died before queueing it, or the
+    broker was down."""
+    from src.db.models import Job, ScraperConfig
+    from src.db.session import system_sync_session
+
+    r, queued = _redis(), 0
+    with system_sync_session() as db:
+        # Leased, so a crash in here is retried later, for a day: the link lasts two.
+        due = db.execute(sa_text(
+            "UPDATE jobs SET delivery_due_at = now() + interval '30 minutes' WHERE id IN ("
+            " SELECT id FROM jobs WHERE delivery_due_at <= now() AND status = 'done'"
+            "  AND finished_at > now() - interval '1 day'"
+            "  ORDER BY delivery_due_at LIMIT 100 FOR UPDATE SKIP LOCKED) RETURNING id")).scalars().all()
+        db.commit()
+        for job_id in due:
+            try:
+                job = db.get(Job, str(job_id))
+                config = db.get(ScraperConfig, job.scraper_config_id)
+                suffix = (job.export_key or "").rsplit(".", 1)[-1]
+                _queue_deliveries(db, r, job, config, "excel" if suffix == "xlsx" else suffix,
+                                  job.delivery_channels or DELIVERY_CHANNELS, again=True)
+                queued += 1
+            except Exception as exc:  # noqa: BLE001 -- one run must not stop the others
+                reraise_time_limit(exc)
+                db.rollback()
+                _logger.error("Missed delivery of job %s not queued: %s", job_id, type(exc).__name__)
+    if queued:
+        _logger.warning("Went over the email/webhook still owed by %d finished run(s)", queued)
+    return queued
 
 
 # Columns pulled off a persisted Result row to build a deliverable export dict. The
@@ -218,7 +446,7 @@ def account_charge_block(db, user_id, *, lock: str) -> str | None:
     return account_charge_state(db, user_id, lock=lock)[0]
 
 
-def reserve_job_quota(db, *, job_id: str, user_id, want: int) -> int | None:
+def reserve_job_quota(db, *, job_id: str, user_id, want: int, charge_state=None) -> int | None:
     """RESERVE this job's share of the account's record quota, do not merely read it.
 
     Returns the records granted, or None when this job already holds a
@@ -243,6 +471,7 @@ def reserve_job_quota(db, *, job_id: str, user_id, want: int) -> int | None:
     judged a reservation that waited across ``quota_period_end`` (another job
     reserving, billing settling) against the window that had already ended: the
     old counter, the old limit, and the old window recorded on the job.
+    ``charge_state``: see grant_records.
     """
     # 1. CAS-claim on the JOB. Only the attempt that flips reserved_at from NULL
     #    reserves, so a watchdog re-run of this same job reuses its grant instead
@@ -260,7 +489,8 @@ def reserve_job_quota(db, *, job_id: str, user_id, want: int) -> int | None:
 
     # 1b + 2. The user-locked grant (grant_records below): charge eligibility, lazy
     #    rollover and the atomic grant, judged at one post-lock clock.
-    granted, new_start, reserved_at, block = grant_records(db, user_id=user_id, want=want)
+    granted, new_start, reserved_at, block = grant_records(
+        db, user_id=user_id, want=want, charge_state=charge_state)
     if block:
         _logger.warning(
             "Job %s: account %s froze or ended during the run; granting 0 records",
@@ -289,7 +519,56 @@ def reserve_job_quota(db, *, job_id: str, user_id, want: int) -> int | None:
     return granted
 
 
-def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False):
+def run_grant(db, *, job_id: str, user_id, attempt_token, want: int) -> int:
+    """How many of this run's ``want`` leads the account gets, decided under the job and
+    users row locks (in that order), which the caller holds until it commits the cap.
+
+    Judged on the account as it is NOW: the user the run loaded at its start can be an
+    upgrade, a downgrade or a window end behind. Raises when the attempt lost the job.
+
+    An unlimited account gets everything WITHOUT a reservation and is charged at billing:
+    a retry that finds more leads must not be held to the first attempt's count.
+    """
+    from src.api.quota import effective_records_limit
+    from src.api.quota_window import should_roll
+    from src.db.models import Job, User
+
+    if not attempt_state(db, job_id, user_id, attempt_token).owned:
+        raise RuntimeError("attempt token changed during the plan cap")
+    # One clock for everything below: a second read could cross a grace deadline and freeze
+    # the account after its old reservation was already cleared (Codex).
+    state = block, now = account_charge_state(db, user_id, lock="FOR NO KEY UPDATE")
+    if block:  # before any reservation an earlier attempt left: billing hands that back
+        _logger.warning(
+            "Job %s: account %s froze or ended during the run; granting 0 records",
+            job_id, user_id,
+        )
+        return 0
+    user = db.get(User, user_id, populate_existing=True)
+    limit = effective_records_limit(user, now)
+    if limit == -1:
+        return want
+    granted = reserve_job_quota(db, job_id=job_id, user_id=user_id, want=want, charge_state=state)
+    if granted is not None:
+        return granted
+    # An earlier attempt of this job reserved. While its window is live the grant is reused, up
+    # to what the plan allows NOW beside the account's other usage (a downgrade may have come
+    # since; billing refunds the rest). One from an ended window was zeroed with it, so this
+    # window's limit decides afresh.
+    job = db.get(Job, job_id, populate_existing=True)
+    if job.quota_period_start is None or (
+        job.quota_period_start == user.quota_period_start and not should_roll(user, now)
+    ):
+        held = int(job.reserved_count or 0)
+        granted = min(held, max(0, limit - (user.records_used - held)))
+        _logger.info("Job %s: quota already reserved (%d) — reusing %d", job_id, held, granted)
+        return granted
+    db.execute(sa_text("UPDATE jobs SET reserved_at = NULL, reserved_count = 0 WHERE id = :j"),
+               {"j": job_id})
+    return reserve_job_quota(db, job_id=job_id, user_id=user_id, want=want, charge_state=state)
+
+
+def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False, charge_state=None):
     """Take up to ``want`` records from the account's quota under the users row lock.
 
     Returns ``(granted, window_start, at, block)``. Shared by reserve_job_quota (a
@@ -302,6 +581,9 @@ def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False):
     and charged for it. A run never reserves on an unlimited plan (it is charged at
     billing), so reserve_job_quota leaves this off and keeps its arithmetic; a late
     delivery is charged here or nowhere, so it turns it on.
+
+    ``charge_state``: the ``account_charge_state`` a caller already read under the users
+    row lock it still holds, so its own decision and the grant share one clock.
     """
     # 1b. The account may still be charged (S4-01, Codex 4a review). The
     #    pre-scrape check is a read, and a freeze or a term end can commit while
@@ -311,7 +593,7 @@ def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False):
     #    every row is capped, so nothing is delivered, billed or traced. `at` is
     #    the clock read under that lock: the decision, the window and the
     #    caller's record all use this one instant.
-    block, at = account_charge_state(db, user_id, lock="FOR UPDATE")
+    block, at = charge_state or account_charge_state(db, user_id, lock="FOR NO KEY UPDATE")
     if block:
         want = 0
     # 2. Compute the grant and consume it in ONE statement. FOR UPDATE serialises
@@ -333,7 +615,7 @@ def grant_records(db, *, user_id, want: int, unlimited_grants: bool = False):
             "         u.quota_period_end, u.subscription_status,"
             "         u.entitlement_grace_ends_at, u.entitlement_ends_at,"
             "         u.pending_plan, u.pending_records_limit"
-            "  FROM users u WHERE u.id = CAST(:uid AS uuid) FOR UPDATE"
+            "  FROM users u WHERE u.id = CAST(:uid AS uuid) FOR NO KEY UPDATE"
             "), w AS ("
             "  SELECT cur.*, " + window_cte_sql() + " FROM cur"
             "), g AS ("
@@ -490,7 +772,10 @@ class _RunScrapeJobTask(app.Task):
         # exceptions (which leave the job stuck non-terminal) terminalize here.
         if isinstance(exc, (SoftTimeLimitExceeded, TimeLimitExceeded)):
             return
-        job_id = args[0] if args else (kwargs or {}).get("job_id")
+        # The job this worker ran, which fair admission may have chosen over the
+        # delivered one; else the delivered one.
+        job_id = (getattr(self.request, "scrape_job_id", None)
+                  or (args[0] if args else (kwargs or {}).get("job_id")))
         if job_id:
             # started_at of THIS attempt, stashed on the request by run_scrape_job right
             # after it WON the claim. None if the crash happened before the claim — the
@@ -503,6 +788,136 @@ class _RunScrapeJobTask(app.Task):
             )
 
 
+def _king_strict(config) -> bool:
+    """King strict qualification applies to this run (switch on, a king_strict_v1 type)."""
+    from src.config import settings as _settings
+    from src.workers.king_owner_evidence import applies
+
+    return bool(_settings.KING_STRICT_QUALIFICATION) and applies(
+        config.county, config.record_type, config.state)
+
+
+def _snohomish_strict(config) -> bool:
+    """Snohomish strict qualification applies to new rows of this run (switch on, and a
+    Snohomish pre_foreclosure / trustee_sale / tax_delinquent config)."""
+    from src.config import settings as _settings
+    from src.workers.snohomish_owner_evidence import applies
+
+    return bool(_settings.SNOHOMISH_STRICT_QUALIFICATION) and applies(
+        config.county, config.record_type)
+
+
+# A job whose account already runs its share of the slots is offered again this
+# much later (plus jitter). Each offer costs one short task, so keep it well above
+# the time a declined offer takes.
+SHARE_RECHECK_S = 60
+# One waiting chain per job and retry generation. The lease key holds the token of
+# the ONE wake-up message allowed to carry the chain on; each wake-up uses its token
+# up and hands a fresh one to its successor, so a redelivered or duplicate copy
+# (same old token, a watchdog resend with none) ends instead of forking a loop.
+# KEYS[1] lease; ARGV[1] incoming token or ''; ARGV[2] successor token; ARGV[3] ttl.
+_SHARE_WAIT_LUA = """
+local v = redis.call('GET', KEYS[1])
+if (not v) or (ARGV[1] ~= '' and v == ARGV[1]) then
+  redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+  return 1
+end
+return 0
+"""
+_SHARE_WAIT_RELEASE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+"""
+
+
+# A full admission that found nothing to admit is remembered this long per queue: a
+# backlog of jobs whose accounts are all at their share is re-offered constantly, and
+# each re-offer of such a job then defers without the global admission lock.
+NOTHING_ADMISSIBLE_TTL_S = 5
+
+
+def _admit(r, db, job_id: str, cap: int, plan, generation: int | None, own_full: bool,
+           retry_count: int):
+    """admit_next_scrape, skipped when this delivery's own account is at its share and
+    a full admission just found nothing to admit (shortcut: an account that becomes
+    admissible meanwhile waits up to NOTHING_ADMISSIBLE_TTL_S for a delivery that runs
+    the full admission; any job below its share always does). Redis down: no shortcut."""
+    key = f"scrape-admission-none:{scrape_queue_for_plan(plan)}"
+    if own_full:
+        try:
+            if r.exists(key):
+                return AtShare(retry_count)
+        except Exception as exc:
+            reraise_time_limit(exc)
+            _logger.warning("Job %s: admission shortcut unavailable", job_id)
+    admitted = admit_next_scrape(db, job_id, cap, generation=generation)
+    if own_full and isinstance(admitted, AtShare):
+        try:
+            r.set(key, "1", ex=NOTHING_ADMISSIBLE_TTL_S)
+        except Exception as exc:
+            reraise_time_limit(exc)
+            _logger.warning("Job %s: could not record the admission shortcut", job_id)
+    return admitted
+
+
+def _offer_again(task, job_id: str, plan, share_wait: str | None) -> None:
+    """The delivered job lost its slot to a fairer one: publish it again at once, on
+    the queue it came from, carrying its share wake-up (if any) so that chain's lease
+    stays with a live message. A duplicate is harmless (the claim is a CAS); a failed
+    publish leaves it pending for the watchdog's resend."""
+    routed = (getattr(task.request, "delivery_info", None) or {}).get("routing_key")
+    queue = routed if routed in (SCRAPE_QUEUE_PRIORITY, SCRAPE_QUEUE_DEFAULT) else scrape_queue_for_plan(plan)
+    try:
+        run_scrape_job.apply_async(
+            args=[job_id], kwargs={"share_wait": share_wait} if share_wait else {}, queue=queue)
+    except Exception as exc:
+        reraise_time_limit(exc)
+        _logger.error("Job %s: re-offer publish failed; it stays pending for the watchdog",
+                      job_id, exc_info=True)
+
+
+def _defer_for_share(task, r, job_id: str, generation: int, plan, share_wait: str | None) -> None:
+    """Offer the still-pending job again later; call with no DB transaction open.
+
+    ``generation`` is the job's retry_count as just read; a wake-up minted for an
+    earlier generation ends here (the newer attempt has its own message)."""
+    import random
+    import uuid
+
+    if share_wait and not share_wait.startswith(f"{generation}:"):
+        _logger.info("Job %s: share wake-up from an earlier attempt; this one ends", job_id)
+        return
+    lease = f"scrape-share-wait:{job_id}:{generation}"
+    successor = f"{generation}:{uuid.uuid4().hex}"
+    try:
+        owns = r.eval(_SHARE_WAIT_LUA, 1, lease, share_wait or "", successor, SHARE_RECHECK_S * 3)
+    except Exception:
+        # Redis unreachable: keep the job moving; a duplicate chain is bounded by
+        # the watchdog's hourly resend.
+        _logger.warning("Job %s: share-wait lease unavailable; deferring anyway", job_id)
+        owns = 1
+    if not owns:
+        _logger.info("Job %s: another copy is already waiting for a slot; this one ends", job_id)
+        return
+    routed = (getattr(task.request, "delivery_info", None) or {}).get("routing_key")
+    queue = routed if routed in (SCRAPE_QUEUE_PRIORITY, SCRAPE_QUEUE_DEFAULT) else scrape_queue_for_plan(plan)
+    try:
+        run_scrape_job.apply_async(
+            args=[job_id], kwargs={"share_wait": successor}, queue=queue,
+            countdown=SHARE_RECHECK_S + random.uniform(0, 10))
+    except Exception:
+        # Free the lease so the watchdog's resend can start a new chain at once.
+        try:
+            r.eval(_SHARE_WAIT_RELEASE_LUA, 1, lease, successor)
+        except Exception:
+            _logger.warning("Job %s: could not free the share-wait lease", job_id)
+        _logger.error("Job %s: deferral publish failed; it stays pending for the watchdog",
+                      job_id, exc_info=True)
+        return
+    _logger.info("Job %s: account at its share of the scrape slots; offered again in ~%ss",
+                 job_id, SHARE_RECHECK_S)
+
+
 @app.task(
     name="src.workers.tasks.run_scrape_job",
     base=_RunScrapeJobTask,
@@ -513,8 +928,10 @@ class _RunScrapeJobTask(app.Task):
     soft_time_limit=RUN_SCRAPE_SOFT_TIME_LIMIT_S,
     time_limit=RUN_SCRAPE_TIME_LIMIT_S,
 )
-def run_scrape_job(self, job_id: str) -> None:
-    """Execute a full scrape job lifecycle for the given job_id."""
+def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
+    """Execute a full scrape job lifecycle for the given job_id.
+
+    ``share_wait`` is set only on a re-offer by _defer_for_share."""
     from sqlalchemy import func, select
 
     from src.api.middleware.security import register_connector_domains_from_db
@@ -526,15 +943,9 @@ def run_scrape_job(self, job_id: str) -> None:
         resolve_export_layout,
         resolve_hidden_output_fields,
     )
-    from src.workers.delivery import deliver_job_email
-
-    # Refresh the in-process SSRF allowlist from the connectors table before
-    # scraping. A connector added through POST /scrapers/connectors after this
-    # worker booted would otherwise still be missing from the frozenset that
-    # validate_scraping_target() checks. Idempotent and cheap.
-    register_connector_domains_from_db()
 
     r = _redis()
+    cap = account_slot_cap()
 
     # ── Bootstrap: look up user_id for this job_id without RLS ──────────────
     # We need the user_id BEFORE we can enter the RLS-scoped session, and
@@ -545,15 +956,75 @@ def run_scrape_job(self, job_id: str) -> None:
     # the caller already knows the job_id they're asking about.
     with system_sync_session() as _boot:
         boot_row = _boot.execute(
-            select(Job.user_id, Job.status).where(Job.id == job_id)
+            select(Job.user_id, Job.status, Job.retry_count, User.plan,
+                   retry_due_clause().label("due"))
+            .join(User, User.id == Job.user_id)
+            .where(Job.id == job_id)
         ).first()
         if boot_row is None:
             _logger.error("Job %s not found — aborting", job_id)
             return
-        _boot_user_id, _boot_status = boot_row
+        _boot_user_id, _boot_status, _boot_retry_count, _boot_plan, _boot_due = boot_row
         if _boot_status == "cancelled":
             _logger.info("Job %s was cancelled before worker picked it up", job_id)
             return
+        # Fair admission (item 14): this delivery is a free slot, given to the job of
+        # the account running the fewest scrapes (admit_next_scrape), which may not be
+        # the delivered one.
+        admitted = None
+        if cap is not None:
+            if share_wait and not share_wait.startswith(f"{int(_boot_retry_count or 0)}:"):
+                # A wake-up minted for an earlier attempt: a stale copy, not a slot.
+                _logger.info("Job %s: share wake-up from an earlier attempt; this one ends", job_id)
+                return
+            wake_gen = int(share_wait.split(":", 1)[0]) if share_wait else None
+            own_full = bool(_boot_status == "pending" and _boot_due
+                            and account_slots_busy(_boot, _boot_user_id) >= cap)
+            _boot.rollback()
+            admitted = _admit(r, _boot, job_id, cap, _boot_plan, wake_gen, own_full,
+                              int(_boot_retry_count or 0))
+    if isinstance(admitted, AtShare):
+        _defer_for_share(self, r, job_id, admitted.retry_count, _boot_plan, share_wait)
+        return
+    if cap is not None and admitted is None:
+        _logger.info("Job %s: nothing to admit (not pending, not yet due, or taken)", job_id)
+        return
+    _hb = HeartbeatThread(admitted.job_id if admitted is not None else job_id)
+    if admitted is not None:
+        # Claimed already, before the task body. Every exit from here on acknowledges
+        # it (a cancelled attempt then releases its slot), and the crash hook
+        # (on_failure) fails exactly this attempt, never a newer one.
+        _hb.arm(admitted.token)
+        try:
+            self.request.scrape_job_id = admitted.job_id
+            self.request.scrape_started_at = admitted.token
+        except Exception:  # request context unavailable (e.g. direct call) — non-fatal
+            pass
+    try:
+        if admitted is not None and admitted.job_id != job_id:
+            if _boot_status == "pending" and _boot_due:
+                _offer_again(self, job_id, _boot_plan, share_wait)
+            _logger.info("Job %s delivered; admitting job %s (fewest running first)",
+                         job_id, admitted.job_id)
+            job_id = admitted.job_id
+            with system_sync_session() as _boot:
+                _boot_user_id, _boot_plan = _boot.execute(
+                    select(Job.user_id, User.plan).join(User, User.id == Job.user_id)
+                    .where(Job.id == job_id)).one()
+        try:  # the crash hook (on_failure) must clean up the job this worker runs
+            self.request.scrape_job_id = job_id
+        except Exception:  # request context unavailable (e.g. direct call) — non-fatal
+            pass
+
+        # Refresh the in-process SSRF allowlist from the connectors table before
+        # scraping. A connector added through POST /scrapers/connectors after this
+        # worker booted would otherwise still be missing from the frozenset that
+        # validate_scraping_target() checks. Idempotent and cheap.
+        register_connector_domains_from_db()
+    except BaseException:
+        if admitted is not None:  # not yet inside the heartbeat context below
+            _hb.__exit__(None, None, None)
+        raise
 
     # Everything past this point runs with the RLS policies bound to
     # this job's user_id. Inserts into results, delivered_records,
@@ -566,7 +1037,7 @@ def run_scrape_job(self, job_id: str) -> None:
     # self-reap + lifetime cap are backups). It is constructed here but only
     # .start()ed after the claim below, so a job this worker doesn't own never
     # gets a heartbeat.
-    with HeartbeatThread(job_id) as _hb, rls_sync_session(_boot_user_id) as db:
+    with _hb, rls_sync_session(_boot_user_id) as db:
         # ── Load job ─────────────────────────────────────────────────────────
         job = db.execute(select(Job).where(Job.id == job_id)).scalar_one_or_none()
         if job is None:
@@ -608,8 +1079,22 @@ def run_scrape_job(self, job_id: str) -> None:
         # as started_at, so every attempt begins with a FRESH liveness observation
         # and can never be re-queued on the previous attempt's stale one. See that
         # helper for why the CAS lives there rather than inline here.
-        attempt_token = claim_attempt(db, job_id)
+        # A share wake-up claims only the retry generation it was minted for.
+        if admitted is not None:  # already claimed by the admission
+            attempt_token = admitted.token
+        else:
+            wake_gen = int(share_wait.split(":", 1)[0]) if share_wait else None
+            attempt_token = claim_attempt(db, job_id, user_id=_boot_user_id, cap=cap,
+                                          generation=wake_gen)
+        if isinstance(attempt_token, AtShare):  # claim_attempt rolled back: no transaction open
+            _defer_for_share(self, r, job_id, attempt_token.retry_count, _boot_plan, share_wait)
+            return
         if attempt_token is None:
+            if retry_not_due(db, job_id):
+                _logger.info(
+                    "Job %s retry not yet due — early delivery ignored; its countdown "
+                    "delivery (or the stranded-retry watchdog) starts it", job_id)
+                return
             _logger.info(
                 "Job %s not claimable (already in flight / not pending) — "
                 "skipping to avoid double-scrape",
@@ -641,6 +1126,12 @@ def run_scrape_job(self, job_id: str) -> None:
             if decision == "terminalized":
                 _terminal_cleanup(db, job_id, _boot_user_id)
             return False
+
+        def _owns_job() -> bool:
+            """Asked after each export; commits, so no lock spans what follows."""
+            owned = attempt_state(db, job_id, _boot_user_id, attempt_token).owned
+            db.commit()
+            return owned
 
         def _still_ours(landed: bool) -> bool:
             """After a stage write: carry on, or stop this attempt.
@@ -746,6 +1237,7 @@ def run_scrape_job(self, job_id: str) -> None:
         # owning worker can act — a duplicate/redelivered task would have returned at
         # `if not claimed` above and never reach this guard.
         from src.api.entitlements import ConfigRow, config_run_violation, should_block_run
+        from src.api.quota_window import effective_plan
         _active = db.execute(
             select(
                 ScraperConfig.id, ScraperConfig.state, ScraperConfig.county,
@@ -754,7 +1246,7 @@ def run_scrape_job(self, job_id: str) -> None:
             ).where(ScraperConfig.user_id == job.user_id, ScraperConfig.active)
         ).all()
         _violation = config_run_violation(
-            user.plan, config.state, config.county, config.record_type,
+            effective_plan(user), config.state, config.county, config.record_type,
             [ConfigRow(*r) for r in _active],
         )
         if should_block_run(_violation, user_id=str(job.user_id), plan=(user.plan or "starter"), context="worker_run"):
@@ -993,12 +1485,30 @@ def run_scrape_job(self, job_id: str) -> None:
             # Wrap scraper in a 30-minute timeout so a hung Playwright
             # session doesn't burn the full 60-min Celery soft_time_limit.
             _SCRAPE_TIMEOUT = 1800  # 30 minutes
-            records = asyncio.run(
-                asyncio.wait_for(
-                    _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage),
-                    timeout=_SCRAPE_TIMEOUT,
-                )
+            # Reuse today's scrape of this exact question, if one was saved (off by default).
+            _share = shared_scrape.key_for(
+                state=config.state, county=config.county, record_type=config.record_type,
+                doc_types=config.doc_types, date_from=date_from, date_to=date_to,
+                range_mode=range_mode, scraper_class=scraper_class,
             )
+            _covered_to = None
+            records = shared_scrape.load(_share)
+            if records is None:
+                _outcome: dict = {}
+                records = asyncio.run(
+                    asyncio.wait_for(
+                        _run_scraper(scraper_class, date_from, date_to, r, job_id, _on_progress, record_type=matched_record_type, doc_types=config.doc_types, on_stage=_on_stage, outcome=_outcome),
+                        timeout=_SCRAPE_TIMEOUT,
+                    )
+                )
+                if _share:
+                    shared_scrape.save(
+                        _share, records, complete=_outcome.get("complete", False))
+                _covered_to = _outcome.get("covered_to")
+                if config.record_type == "code_violation" and is_king_run(config.county, config.state):
+                    from src.workers.tasks_helpers.degradation import record_missing_sources
+                    record_missing_sources(
+                        db, job_id, _outcome.get("missing_sources") or [], attempt_token)
         except TimeoutError:
             _logger.error("Scraper timed out after %ds for job %s", _SCRAPE_TIMEOUT, job_id)
             try:
@@ -1145,6 +1655,9 @@ def run_scrape_job(self, job_id: str) -> None:
                 commit=False,
                 records_found=len(records),
                 last_progress_at=_now(),
+                # The county has published less than the window asked for: recorded as the
+                # window's end, so "since last run" comes back for the rest.
+                **({"date_to": _covered_to} if _covered_to else {}),
             )
             for _ in range(2)
         ):
@@ -1154,6 +1667,8 @@ def run_scrape_job(self, job_id: str) -> None:
                 "run it again."
             )
             return
+        if _covered_to:
+            set_committed_value(job, "date_to", _covered_to)
         _publish_log(r, job_id, "success", f"Scrape complete: {len(records)} records found", db=db)
 
         # ── Phase 3: honest probate output ────────────────────────────────────
@@ -1313,7 +1828,16 @@ def run_scrape_job(self, job_id: str) -> None:
         # as a tax lead (the Clark 2026-04 incident). No-op for non-tax types.
         validate_tax_delinquent_records(records, config.record_type)
 
+        # A filing already delivered without a parcel keeps that claim's key (billed once).
+        from src.workers.tasks_helpers.claim_scope import parcelless_claims_by_filing
+        _parcelless = parcelless_claims_by_filing(
+            db, user_id=str(job.user_id), county=config.county, state=config.state,
+            record_type=config.record_type,
+            instruments=[(rec.enrichment_data or {}).get("instrument_number") for rec in records if rec.parcel_id],
+        )
+
         batch_size = 1000
+        _saved_keys: set[str] = set()
         for i in range(0, len(records), batch_size):
             batch = records[i:i + batch_size]
             rows = []
@@ -1329,6 +1853,7 @@ def run_scrape_job(self, job_id: str) -> None:
                 # scrape-time identity tuple. Both are stable across re-runs, so
                 # ON CONFLICT skips an already-present row instead of appending.
                 _fingerprint = rec.raw_html_hash or _source_fingerprint(rec)
+                _saved_keys.add(_fingerprint)
                 # Tier 0 (057): best-effort owner-location flags at insert. mailing
                 # is usually NULL pre-enrichment (so absentee/out_of_state come back
                 # NULL here); the end-of-job recompute after _run_inline_enrichment
@@ -1359,6 +1884,16 @@ def run_scrape_job(self, job_id: str) -> None:
                     # address (src/api/lead_qualification.py). Stamped here, the single
                     # insert, so only rows created from now on are subject to it.
                     _enrichment = stamp_qualification_policy(_enrichment)
+                elif is_king_tax(config.county, config.record_type) and (config.state or "").upper() == "WA":
+                    # Held until the owner sweep names the owner (owner, 2026-11-30).
+                    _enrichment = stamp_qualification_policy(_enrichment, POLICY_KING_TAX_OWNER)
+                elif _snohomish_strict(config):
+                    # Snohomish strict qualification (snohomish_v1): delivered and billed
+                    # only with a verified owner of record, parcel, addresses and event.
+                    _enrichment = stamp_snohomish_policy(_enrichment, config.record_type)
+                # Its own statement: a probate row already took the subtype branch above.
+                if asotin_strict_applies(config.county, config.record_type, config.state):
+                    _enrichment = stamp_qualification_policy(_enrichment, POLICY_ASOTIN_STRICT)
                 rows.append({
                     "id": str(_uuid.uuid4()),
                     "job_id": job_id,
@@ -1377,7 +1912,8 @@ def run_scrape_job(self, job_id: str) -> None:
                     "source_fingerprint": _fingerprint,
                     # Sprint 6.4: dedup hash computed now, duplicate flag
                     # resolved in the post-insert dedup scan below
-                    "dedup_hash": _compute_dedup_hash(rec.parcel_id, rec.property_address, rec.party_name, rec.date_recorded),
+                    "dedup_hash": _parcelless.get(str(_enrichment.get("instrument_number") or ""))
+                    or _compute_dedup_hash(rec.parcel_id, rec.property_address, rec.party_name, rec.date_recorded),
                     "is_duplicate": False,
                     # Phase 4: NULL for everything except King structured tax rows.
                     "delinquent_amount": _tax_amount,
@@ -1420,6 +1956,10 @@ def run_scrape_job(self, job_id: str) -> None:
                                       commit=False)):
             return
         _publish_log(r, job_id, "info", "Checking for duplicate leads...", db=db)
+        from src.workers.tasks_helpers import king_filings
+        _king_filings = king_filings.applies_to(config.county, config.state, config.record_type)
+        if king_filings.is_filing_run(config.county, config.state, config.record_type):
+            king_filings.reset_marks(db, job_id, job.user_id)
         _logger.info("Job %s: dedup step 1 — SELECT fresh rows", job_id)
 
         # Step 1: pull the freshly-inserted results back so we have their
@@ -1438,56 +1978,16 @@ def run_scrape_job(self, job_id: str) -> None:
             _logger.info("Job %s: dedup step 2 — INSERT delivered_records", job_id)
             # Step 2: single batched upsert into delivered_records.
             # ON CONFLICT DO NOTHING is the atomic "claim first delivery"
-            # primitive — the unique (user_id, dedup_hash) constraint
-            # guarantees exactly one winner per lead per user.
+            # primitive — the claim's unique key (claim_scope.CONFLICT_TARGET)
+            # guarantees exactly one winner per lead, type and user.
             # RETURNING tells us which hashes were actually inserted
             # (the "first delivery" ones) so we can derive duplicates
             # via set difference.
-            insert_payload = [
-                {
-                    "id": str(_uuid.uuid4()),
-                    "user_id": str(job.user_id),
-                    "dedup_hash": row.dedup_hash,
-                    "first_result_id": str(row.id),
-                    "first_job_id": job_id,
-                    "parcel_id": row.parcel_id,
-                    "property_address": row.property_address,
-                }
-                for row in fresh_rows
-            ]
-            # Batch in groups of 500 to keep the SQL statement reasonable
-            claimed_hashes: set[str] = set()
-            for j in range(0, len(insert_payload), 500):
-                chunk = insert_payload[j:j + 500]
-                values_sql = ",".join(
-                    f"(:id_{k}, :user_id_{k}, :dedup_hash_{k}, :first_result_id_{k}, "
-                    f":first_job_id_{k}, :parcel_id_{k}, :property_address_{k}, NOW())"
-                    for k in range(len(chunk))
-                )
-                params = {}
-                for k, c in enumerate(chunk):
-                    params[f"id_{k}"] = c["id"]
-                    params[f"user_id_{k}"] = c["user_id"]
-                    params[f"dedup_hash_{k}"] = c["dedup_hash"]
-                    params[f"first_result_id_{k}"] = c["first_result_id"]
-                    params[f"first_job_id_{k}"] = c["first_job_id"]
-                    params[f"parcel_id_{k}"] = c["parcel_id"]
-                    params[f"property_address_{k}"] = c["property_address"]
-
-                result = db.execute(
-                    sa_text(f"""
-                        INSERT INTO delivered_records
-                            (id, user_id, dedup_hash, first_result_id,
-                             first_job_id, parcel_id, property_address,
-                             first_delivered_at)
-                        VALUES {values_sql}
-                        ON CONFLICT (user_id, dedup_hash) DO NOTHING
-                        RETURNING dedup_hash
-                    """),
-                    params,
-                )
-                for row in result.fetchall():
-                    claimed_hashes.add(row.dedup_hash)
+            from src.workers.tasks_helpers import claim_scope
+            claimed_hashes = claim_scope.insert_claims(
+                db, job_id=job_id, user_id=str(job.user_id),
+                record_type=config.record_type, rows=fresh_rows,
+            )
             _logger.info("Job %s: dedup step 2 INSERT done — committing", job_id)
             db.commit()
             _logger.info("Job %s: dedup step 2 committed — %d claimed", job_id, len(claimed_hashes))
@@ -1544,11 +2044,12 @@ def run_scrape_job(self, job_id: str) -> None:
                             "LEFT JOIN delivered_records dr "
                             "  ON dr.user_id = CAST(:uid AS uuid) "
                             " AND dr.dedup_hash = src.dedup_hash "
+                            f" AND {claim_scope.applies_sql('dr')} "
                             "WHERE r.id = src.id "
                             "  AND r.user_id = CAST(:uid AS uuid) "
                             "  AND src.id = ANY(CAST(:ids AS uuid[]))"
                         ),
-                        {"ids": chunk, "uid": str(job.user_id)},
+                        {"ids": chunk, "uid": str(job.user_id), "rt": config.record_type},
                     )
                 db.commit()
 
@@ -1571,7 +2072,7 @@ def run_scrape_job(self, job_id: str) -> None:
         # enrichment re-export so the delivered CSV carries auction data. FAIL-CLOSED
         # (Codex): never deliver an Auction Lead with blank auction/default/trustee
         # data. On failure, release this job's dedup claims (committed at the dedup
-        # step above) and fail loudly — mirrors the R2-upload-failure handler below.
+        # step above) and fail loudly — mirrors the re-export-failure handler below.
         if config.record_type == "trustee_sale":
             from src.workers.trustee_sale_finalize import finalize_trustee_sale_job
             try:
@@ -1701,7 +2202,7 @@ def run_scrape_job(self, job_id: str) -> None:
         # Lean per-record-type columns: a single scrape job is ONE record type, so
         # the emitted file drops columns that type can never populate (probate ships
         # no tax/code-violation/auction columns). Same subset for the enriched
-        # re-export below, keeping the R2 file and the in-app download identical. The
+        # re-export below, keeping the checked file and the in-app download identical. The
         # batch COMBINED export is a separate superset path (batch_export.py).
         # Same layout + source context as the in-app download (jobs.py), so the
         # delivered file and the downloaded file have identical headers and values.
@@ -1714,63 +2215,17 @@ def run_scrape_job(self, job_id: str) -> None:
         }
         exporter = DataExporter()
         local_file = exporter.export(
-            record_dicts, filename=f"job_{job_id[:8]}", fmt=fmt,
+            record_dicts, filename=f"job_{job_id[:8]}_{uuid.uuid4().hex[:8]}", fmt=fmt,
             hidden_fields=hidden_fields, columns=export_columns,
             labels=export_labels, context=export_context,
         )
 
+        # The file proves these leads can be written before anyone is billed, and is then
+        # dropped: every download is built from the database. The key only records that the
+        # run has a deliverable, and which format.
+        local_file.unlink(missing_ok=True)
         object_key = f"exports/{job.user_id}/{job_id}/leads.{local_file.suffix.lstrip('.')}"
-        # Upload the deliverable to R2 with a few retries (transient R2 blips are
-        # common). A FAILED upload is NOT non-fatal: the local file is deleted in
-        # `finally`, and BOTH delivery paths (email + in-app download) require
-        # object_key — so a swallowed failure marked the job done+billed with no
-        # deliverable anywhere, stranding a paying user (Codex High). Treat "no
-        # deliverable" as a job FAILURE instead (see the not-upload_ok branch).
-        try:
-            upload_ok, upload_exc = _upload_export_with_retry(
-                exporter, local_file, object_key
-            )
-        finally:
-            local_file.unlink(missing_ok=True)
-
-        if upload_ok:
-            _publish_log(r, job_id, "success", "Export uploaded to cloud storage", db=db)
-        else:
-            # No deliverable produced. Release this job's cross-job dedup claims
-            # (committed at the dedup step BEFORE export) so the never-delivered,
-            # unbilled leads are not treated as duplicates on a future re-scrape
-            # (Codex). Then fail loudly: billing has NOT run yet (it's below), so
-            # the user is not charged, and a FAILED job is visible + retryable.
-            _logger.error(
-                "Job %s: R2 upload failed after %d attempts — failing job (no deliverable): %s",
-                job_id, _R2_UPLOAD_ATTEMPTS, str(upload_exc)[:200],
-            )
-            try:
-                db.rollback()
-                # Tenant-scoped DELETE (user_id alongside first_job_id) per the
-                # repo's mandatory user_id-filter rule. NOTE: this needs DELETE on
-                # delivered_records for the worker role; granted to
-                # bridgeleads_system in provision_rls_roles.sql. Works today (prod
-                # role still BYPASSRLS); the grant covers the RLS cutover.
-                release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
-                db.commit()
-            except Exception as cleanup_exc:
-                db.rollback()
-                _logger.error(
-                    "Job %s: failed to release dedup claims after upload failure: %s",
-                    job_id, str(cleanup_exc)[:200],
-                )
-                _alert_dedup_release_failed(job_id, _boot_user_id, "upload_failure", cleanup_exc)
-            # Honest message: a FAILED job is terminal — the watchdog does NOT
-            # re-queue it (it only requeues stuck active/pending jobs). A
-            # scheduled scraper makes a fresh job on its next occurrence; a manual
-            # run must be re-triggered by the user. Don't promise auto-retry.
-            reason = (
-                "Export upload to cloud storage failed after multiple attempts. "
-                "No file was produced and you were not charged. Please run the "
-                "scraper again; contact support if it keeps failing."
-            )
-            _fail_attempt(reason)
+        if not (_owns_job() or _after_missed_write()):
             return
 
         # ── INLINE ENRICHMENT (BEFORE marking done) ──────────────────────────
@@ -1855,6 +2310,75 @@ def run_scrape_job(self, job_id: str) -> None:
                 _logger.warning("Job %s: NTS inline match failed: %s", job_id, type(exc).__name__)
                 record_degraded(db, r, job_id, "nts_match", exc)
 
+        # Snohomish strict qualification (tasks/snohomish-wa-seven.md, 2b): stamp every row
+        # of a run under snohomish_v1, then write owner evidence from the published owner
+        # index (never a download on this path). BEFORE the survivor re-election, which
+        # ranks qualified rows first, and the claim transfer, which reads actionability, so
+        # both and the hold see current evidence (Codex). A failure on a run under the
+        # policy (switch on, or any row already stamped) fails the attempt unbilled, like
+        # the hold step; if that cannot be told, it fails closed.
+        #
+        # A King run under king_strict_v1 is prepared at the same point, for the same reasons.
+        _snoho_policy = _king_policy = False
+        from src.workers import king_owner_evidence as _king_ev
+        from src.workers import snohomish_owner_evidence as _owner_ev
+
+        _is_snoho = _owner_ev.applies(config.county, config.record_type)
+        if not _is_snoho:
+            _owner_ev = _king_ev
+        _strict = _snohomish_strict if _is_snoho else _king_strict
+        if _is_snoho or _king_ev.applies(config.county, config.record_type, config.state):
+            try:
+                # Fenced: the job row is locked and this attempt's ownership checked, and
+                # the lock is held through the commit, so a superseded worker can never
+                # rewrite the stamps or evidence a replacement qualified and billed on.
+                # A terminal job (cancelled first) hands its claims and reservation back
+                # now; a job another attempt owns keeps them (as _after_missed_write).
+                _prep_exit = finalize_exit(
+                    attempt_state(db, job_id, _boot_user_id, attempt_token))
+                if _prep_exit is not None:
+                    db.rollback()
+                    _logger.warning("Job %s: stopping before qualification prep "
+                                    "(%s)", job_id, _prep_exit)
+                    if _prep_exit == "terminalized":
+                        _terminal_cleanup(db, job_id, _boot_user_id)
+                    return
+                _under = _owner_ev.prepare_run(
+                    db, job_id, str(job.user_id), county=config.county,
+                    record_type=config.record_type,
+                    enabled=_strict(config),
+                )
+                db.commit()
+                _snoho_policy, _king_policy = _under and _is_snoho, _under and not _is_snoho
+            except Exception as exc:
+                reraise_time_limit(exc)
+                db.rollback()
+                _logger.error("Job %s: qualification prep failed: %s", job_id,
+                              type(exc).__name__)
+                _under_policy = _strict(config)
+                if not _under_policy:
+                    try:
+                        _under_policy = _owner_ev.run_is_stamped(db, job_id, str(job.user_id))
+                    except Exception as check_exc:
+                        reraise_time_limit(check_exc)
+                        db.rollback()
+                        _under_policy = True   # cannot tell: fail closed
+                if _under_policy:
+                    try:
+                        release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
+                        db.commit()
+                    except Exception as cleanup_exc:
+                        reraise_time_limit(cleanup_exc)
+                        db.rollback()
+                        _alert_dedup_release_failed(job_id, _boot_user_id,
+                                                    "snohomish_qualification_prep" if _is_snoho
+                                                    else "king_qualification_prep", cleanup_exc)
+                    _fail_attempt(
+                        "Lead checks could not be completed, so no file was delivered and "
+                        "you were not charged. Please run the scraper again."
+                    )
+                    return
+
         # Re-elect each same-run group's survivor now that enrichment has
         # settled. collapse_same_run_siblings had to run before the export and
         # the billing count, so it ranked on the addresses as SCRAPED — and the
@@ -1927,6 +2451,11 @@ def run_scrape_job(self, job_id: str) -> None:
             )
             record_degraded(db, r, job_id, "claim_transfer", exc)
 
+        if _king_filings:
+            # Not caught: a charge decided without it could be a second one for the same
+            # filing. The attempt fails unbilled and is retried.
+            king_filings.settle_filings(db, job_id, job.user_id, config.record_type)
+
         # ── Phase 6 P5f: privacy gate over everything this job wrote (design section 6) ──
         # Every in-job writer that can add a subject or contact to a saved row has run by
         # now: inline enrichment (owner and assessor-owner fills, stored King answers,
@@ -1983,7 +2512,7 @@ def run_scrape_job(self, job_id: str) -> None:
 
         # Fetch post-enrichment rows ONCE; reused by re-export AND membership.
         # Same deterministic order as the in-app download (jobs.py) so the emailed/
-        # R2 CSV and the download are byte-identical, not just same-columns (Codex).
+        # checked CSV and the download are byte-identical, not just same-columns (Codex).
         # Earlier raw-SQL writes (duplicate reuse, claim transfer, the owner flags
         # below) do not update objects this session already holds, so every read
         # overwrites them from the DB: the plan cap and the re-export must read what
@@ -2056,18 +2585,34 @@ def run_scrape_job(self, job_id: str) -> None:
         )
 
         _is_cv = config.record_type == "code_violation"
+        # A Snohomish run under snohomish_v1 is held by the same step: its no-address rows
+        # are held as not qualified too (never as no_address, which late delivery could
+        # release without an owner check).
+        _asotin_policy = asotin_strict_applies(config.county, config.record_type, config.state)
+        _is_policy = _is_cv or _snoho_policy
         _held = 0
+        _owner_held = 0
         try:
-            if _is_cv:
+            if _is_policy:
                 _held = mark_not_qualified_rows(db, job_id=job_id, user_id=str(job.user_id))
             else:
-                mark_no_address_rows(db, job_id=job_id, user_id=str(job.user_id))
+                _no_address_held = mark_no_address_rows(
+                    db, job_id=job_id, user_id=str(job.user_id))
+                # King tax: rows with an address but no owner yet are held as not
+                # qualified (only stamped rows are subject; owner, 2026-11-30).
+                # An Asotin row must also have its owner, parcel and both addresses.
+                if (_king_policy or _asotin_policy
+                        or is_king_tax(config.county, config.record_type)):
+                    _owner_held = mark_not_qualified_rows(
+                        db, job_id=job_id, user_id=str(job.user_id))
+                if _asotin_policy:       # its log line covers every row held, either way
+                    _owner_held += _no_address_held
             db.commit()
         except Exception as exc:
             reraise_time_limit(exc)
             db.rollback()
             _logger.error("Job %s: holding %s failed: %s", job_id,
-                          "unqualified code violations" if _is_cv else "no-address rows",
+                          "unqualified leads" if _is_policy else "no-address rows",
                           type(exc).__name__)
             try:
                 release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
@@ -2075,14 +2620,46 @@ def run_scrape_job(self, job_id: str) -> None:
             except Exception as cleanup_exc:
                 db.rollback()
                 _alert_dedup_release_failed(job_id, _boot_user_id,
-                                            "qualification_hold" if _is_cv else "no_address_hold",
+                                            "qualification_hold" if _is_policy else "no_address_hold",
                                             cleanup_exc)
             _fail_attempt(
                 "Lead checks could not be completed, so no file was delivered and you "
                 "were not charged. Please run the scraper again."
             )
             return
-        if _held:  # code violations only: no-address rows already have their own log line
+        if _king_policy and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
+                "delivered and not billed, because the county's owner, the parcel, the property "
+                "address or the mailing address could not be confirmed yet.",
+                db=db,
+            )
+        elif not _is_cv and is_king_tax(config.county, config.record_type) and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} tax record{'s' if _owner_held != 1 else ''} held back: "
+                "not delivered and not billed yet, because the county has not given the "
+                "owner's name. Each is delivered and billed once the owner is found.",
+                db=db,
+            )
+        elif _asotin_policy and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
+                "delivered and not billed, because the owner, the parcel, the property address "
+                "or the mailing address is missing.",
+                db=db,
+            )
+        if _held and _snoho_policy:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_held:,} record{'s' if _held != 1 else ''} held back: not delivered and not "
+                "billed, because the county's owner of record, parcel, addresses or notice "
+                "details could not be confirmed for them.",
+                db=db,
+            )
+        elif _held:  # code violations only: no-address rows already have their own log line
             _publish_log(
                 r, job_id, "warning",
                 f"{_held:,} code violation record{'s' if _held != 1 else ''} held back: "
@@ -2103,154 +2680,125 @@ def run_scrape_job(self, job_id: str) -> None:
         # export would over-deliver. Fail before billing rather than guess —
         # same rule as the enriched re-export below.
         _capped_ids: list[str] = []
-        # EFFECTIVE limit, not the stored one: an Agency subscriber with a
-        # pending downgrade whose window has ended would otherwise skip the cap
-        # block entirely (records_limit == -1), export uncapped, and only then
-        # have settlement roll the window and apply the smaller limit — landing
-        # them at 5000/1000. (Codex)
-        from src.api.quota import effective_records_limit as _eff_limit
+        _cap_error: Exception | None = None
+        if refreshed is None:
+            _cap_error = RuntimeError("post-enrichment refetch failed")
+        else:
+            try:
+                _want = db.execute(
+                    sa_text(
+                        "SELECT count(*) FROM results "
+                        "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
+                        f"  AND is_duplicate = false AND {deliverable_before_cap_sql('results')}"
+                    ),
+                    {"jid": job_id, "uid": str(job.user_id)},
+                ).scalar() or 0
 
-        # An account that froze or ended during the run enters the cap block
-        # whatever its limit (S4-01, Codex 4a review round 2): an unlimited plan
-        # would otherwise skip it and deliver. Inside, the decision is re-made
-        # under the users row lock and grants 0 records. This first read is only
-        # the gate into the block; for an unlimited account that stays live it is
-        # the whole check, so a freeze committed after it and before delivery
-        # (the export that follows) is not caught here.
-        _charge_block = account_charge_block(db, job.user_id, lock="")
-        if _eff_limit(user) != -1 or _charge_block:
-            _cap_error: Exception | None = None
-            if refreshed is None:
-                _cap_error = RuntimeError("post-enrichment refetch failed")
-            else:
-                try:
-                    # RESERVE the quota before capping (reserve_job_quota: lock order,
-                    # window rollover and the watchdog re-run CAS are documented there).
-                    _want = db.execute(
-                        sa_text(
-                            "SELECT count(*) FROM results "
-                            "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
-                            f"  AND is_duplicate = false AND {deliverable_before_cap_sql('results')}"
-                        ),
-                        {"jid": job_id, "uid": str(job.user_id)},
-                    ).scalar() or 0
+                _remaining = run_grant(
+                    db, job_id=job_id, user_id=job.user_id,
+                    attempt_token=attempt_token, want=_want,
+                )
+                # Clear this job's previous marks first: on a watchdog re-run
+                # the ranking must start from the FULL actionable set, or each
+                # pass would renumber the survivors and mark a second batch,
+                # shrinking the delivered set every time.
+                db.execute(
+                    sa_text("UPDATE results SET enrichment_data = (CASE WHEN jsonb_typeof(COALESCE(enrichment_data, '{}')::jsonb) = 'object' THEN COALESCE(enrichment_data, '{}')::jsonb ELSE '{}'::jsonb END - :key)::json WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) AND enrichment_data->>:key = :reason"),
+                    {"jid": job_id, "uid": str(job.user_id),
+                     "key": DELIVERY_EXCLUDED_KEY, "reason": OVER_QUOTA},
+                )
+                # Tax delinquent ranks largest balance first and code violations
+                # open-then-newest (plan_cap.py); others keep party_name, date, id.
+                from src.workers.tasks_helpers.plan_cap import mark_over_quota_rows
 
-                    _remaining = reserve_job_quota(
-                        db, job_id=job_id, user_id=job.user_id, want=_want,
-                    )
-                    if _remaining is None:
-                        # Already reserved (watchdog re-run): reuse the grant.
-                        db.refresh(job)
-                        _remaining = int(job.reserved_count or 0)
-                        _logger.info(
-                            "Job %s: quota already reserved (%d) — reusing",
-                            job_id, _remaining,
-                        )
-                    # Clear this job's previous marks first: on a watchdog re-run
-                    # the ranking must start from the FULL actionable set, or each
-                    # pass would renumber the survivors and mark a second batch,
-                    # shrinking the delivered set every time.
-                    db.execute(
-                        sa_text("UPDATE results SET enrichment_data = (CASE WHEN jsonb_typeof(COALESCE(enrichment_data, '{}')::jsonb) = 'object' THEN COALESCE(enrichment_data, '{}')::jsonb ELSE '{}'::jsonb END - :key)::json WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) AND enrichment_data->>:key = :reason"),
-                        {"jid": job_id, "uid": str(job.user_id),
-                         "key": DELIVERY_EXCLUDED_KEY, "reason": OVER_QUOTA},
-                    )
-                    # Tax delinquent ranks largest balance first and code violations
-                    # open-then-newest (plan_cap.py); others keep party_name, date, id.
-                    from src.workers.tasks_helpers.plan_cap import mark_over_quota_rows
-
+                if _remaining < _want:  # else nothing is past the grant: skip the ranking
                     _capped_ids = mark_over_quota_rows(
                         db, job_id=job_id, user_id=str(job.user_id),
                         remaining=_remaining, record_type=config.record_type,
                     )
-                    if _capped_ids:
-                        # A capped row's SAME-RUN siblings must inherit the
-                        # exclusion (Codex P1). The cap ranks non-duplicates only,
-                        # so a sibling collapsed by collapse_same_run_siblings is
-                        # invisible here — and lists and the batch combined export
-                        # deliberately KEEP duplicates. Without this, a property
-                        # whose survivor was excluded for quota would still be
-                        # delivered through its sibling, unpaid, while the claim
-                        # release below frees the hash for yet another charge.
-                        db.execute(
-                            sa_text(
-                                "UPDATE results sib SET enrichment_data = "
-                                "  (CASE WHEN jsonb_typeof(COALESCE(sib.enrichment_data, '{}')::jsonb) = 'object' "
-                                "        THEN COALESCE(sib.enrichment_data, '{}')::jsonb "
-                                "        ELSE '{}'::jsonb END "
-                                "   || jsonb_build_object(:key, :reason))::json "
-                                "FROM results capped "
-                                "WHERE capped.id = ANY(CAST(:ids AS uuid[])) "
-                                "  AND capped.user_id = CAST(:uid AS uuid) "
-                                "  AND sib.job_id = :jid "
-                                "  AND sib.user_id = CAST(:uid AS uuid) "
-                                "  AND sib.dedup_hash = capped.dedup_hash "
-                                "  AND sib.dedup_hash IS NOT NULL "
-                                "  AND sib.duplicate_reason = 'same_run'"
-                            ),
-                            {"ids": _capped_ids, "uid": str(job.user_id),
-                             "jid": job_id, "key": DELIVERY_EXCLUDED_KEY,
-                             "reason": OVER_QUOTA},
-                        )
-                        # Release the dedup claims of rows we are NOT delivering,
-                        # so a later run (or next month's quota) can still deliver
-                        # them. Keeping the claim would make the lead permanently
-                        # unreachable — the same invariant the re-export failure
-                        # path protects.
-                        # Release what the cap excluded, KEEPING any claim a
-                        # surviving deliverable sibling in this job still needs.
-                        # The statement lives in tasks_helpers/dedup.py so the
-                        # tests can run the real one instead of a copy (Codex).
-                        from src.workers.tasks_helpers.dedup import (
-                            release_capped_dedup_claims,
-                        )
-                        # Only while this attempt still owns the job: the claims are
-                        # keyed by job, which a replacement attempt shares. A lost
-                        # attempt stops here through the cap's own error path.
-                        if not attempt_state(db, job_id, _boot_user_id, attempt_token).owned:
-                            raise RuntimeError("attempt token changed during the plan cap")
-                        release_capped_dedup_claims(
-                            db, str(job.user_id), job_id, _capped_ids
-                        )
-                    db.commit()
-                except Exception as exc:
-                    reraise_time_limit(exc)
-                    db.rollback()
-                    _cap_error = exc
-
-            if _cap_error is not None:
-                _logger.error(
-                    "Job %s: plan cap failed — failing job before billing: %s",
-                    job_id, str(_cap_error)[:200],
-                )
-                try:
-                    db.rollback()
-                    release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
-                    db.commit()
-                except Exception as cleanup_exc:
-                    db.rollback()
-                    _logger.error(
-                        "Job %s: failed to release dedup claims after cap failure: %s",
-                        job_id, str(cleanup_exc)[:200],
+                if _capped_ids:
+                    # A capped row's SAME-RUN siblings must inherit the
+                    # exclusion (Codex P1). The cap ranks non-duplicates only,
+                    # so a sibling collapsed by collapse_same_run_siblings is
+                    # invisible here — and lists and the batch combined export
+                    # deliberately KEEP duplicates. Without this, a property
+                    # whose survivor was excluded for quota would still be
+                    # delivered through its sibling, unpaid, while the claim
+                    # release below frees the hash for yet another charge.
+                    db.execute(
+                        sa_text(
+                            "UPDATE results sib SET enrichment_data = "
+                            "  (CASE WHEN jsonb_typeof(COALESCE(sib.enrichment_data, '{}')::jsonb) = 'object' "
+                            "        THEN COALESCE(sib.enrichment_data, '{}')::jsonb "
+                            "        ELSE '{}'::jsonb END "
+                            "   || jsonb_build_object(:key, :reason))::json "
+                            "FROM results capped "
+                            "WHERE capped.id = ANY(CAST(:ids AS uuid[])) "
+                            "  AND capped.user_id = CAST(:uid AS uuid) "
+                            "  AND sib.job_id = :jid "
+                            "  AND sib.user_id = CAST(:uid AS uuid) "
+                            "  AND sib.dedup_hash = capped.dedup_hash "
+                            "  AND sib.dedup_hash IS NOT NULL "
+                            "  AND sib.duplicate_reason = 'same_run'"
+                        ),
+                        {"ids": _capped_ids, "uid": str(job.user_id),
+                         "jid": job_id, "key": DELIVERY_EXCLUDED_KEY,
+                         "reason": OVER_QUOTA},
                     )
-                    _alert_dedup_release_failed(job_id, _boot_user_id, "plan_cap_failure", cleanup_exc)
-                reason = (
-                    'The lead list could not be re-read after enrichment, so your plan quota could not be applied. No file was delivered and you were not charged. Please run the scraper again; contact support if it keeps failing.' if refreshed is None else 'Your plan quota could not be applied to this run. No file was delivered and you were not charged. Please run the scraper again; contact support if it keeps failing.'
-                )
-                _fail_attempt(reason)
-                return
+                    # Release the dedup claims of rows we are NOT delivering,
+                    # so a later run (or next month's quota) can still deliver
+                    # them. Keeping the claim would make the lead permanently
+                    # unreachable — the same invariant the re-export failure
+                    # path protects.
+                    # Release what the cap excluded, KEEPING any claim a
+                    # surviving deliverable sibling in this job still needs.
+                    # The statement lives in tasks_helpers/dedup.py so the
+                    # tests can run the real one instead of a copy (Codex).
+                    from src.workers.tasks_helpers.dedup import (
+                        release_capped_dedup_claims,
+                    )
+                    release_capped_dedup_claims(
+                        db, str(job.user_id), job_id, _capped_ids
+                    )
+                db.commit()
+            except Exception as exc:
+                reraise_time_limit(exc)
+                db.rollback()
+                _cap_error = exc
 
-            if _capped_ids:
-                _publish_log(
-                    r, job_id, "warning",
-                    f"Plan limit: delivering {_remaining} of "
-                    f"{_remaining + len(_capped_ids)} leads. Upgrade for more.",
-                    db=db,
+        if _cap_error is not None:
+            _logger.error(
+                "Job %s: plan cap failed — failing job before billing: %s",
+                job_id, str(_cap_error)[:200],
+            )
+            try:
+                db.rollback()
+                release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
+                db.commit()
+            except Exception as cleanup_exc:
+                db.rollback()
+                _logger.error(
+                    "Job %s: failed to release dedup claims after cap failure: %s",
+                    job_id, str(cleanup_exc)[:200],
                 )
-                _logger.info(
-                    "Job %s: plan cap excluded %d actionable rows (remaining=%d)",
-                    job_id, len(_capped_ids), _remaining,
-                )
+                _alert_dedup_release_failed(job_id, _boot_user_id, "plan_cap_failure", cleanup_exc)
+            reason = (
+                'The lead list could not be re-read after enrichment, so your plan quota could not be applied. No file was delivered and you were not charged. Please run the scraper again; contact support if it keeps failing.' if refreshed is None else 'Your plan quota could not be applied to this run. No file was delivered and you were not charged. Please run the scraper again; contact support if it keeps failing.'
+            )
+            _fail_attempt(reason)
+            return
+
+        if _capped_ids:
+            _publish_log(
+                r, job_id, "warning",
+                f"Plan limit: delivering {_remaining} of "
+                f"{_remaining + len(_capped_ids)} leads. Upgrade for more.",
+                db=db,
+            )
+            _logger.info(
+                "Job %s: plan cap excluded %d actionable rows (remaining=%d)",
+                job_id, len(_capped_ids), _remaining,
+            )
 
         # ── SKIP TRACE ENQUEUE (once delivery is decided) ────────────────────
         # Only here, after the survivor re-election and the plan cap, which are
@@ -2320,7 +2868,7 @@ def run_scrape_job(self, job_id: str) -> None:
             ).scalars().all()
 
         # Re-export CSV with enriched data. A refetch that FAILED is a re-export
-        # failure too, for every plan: the R2 object is still the pre-enrichment
+        # failure too, for every plan: the file checked so far is the pre-enrichment
         # file, while billing below counts the rows as they are now, including any
         # that enrichment made actionable or the claim transfer promoted. Finite
         # plans already failed on this before the cap; unlimited plans used to skip
@@ -2340,31 +2888,26 @@ def run_scrape_job(self, job_id: str) -> None:
                      if is_actionable(res) and not res.is_duplicate]
                 )
                 enriched_file = exporter.export(
-                    record_dicts, filename=f"job_{job_id[:8]}", fmt=fmt,
+                    record_dicts, filename=f"job_{job_id[:8]}_{uuid.uuid4().hex[:8]}", fmt=fmt,
                     hidden_fields=resolve_hidden_output_fields(config.fields),
                     columns=export_columns,
                     labels=export_labels, context=export_context,
                 )
-                if object_key:
-                    upload_ok, upload_exc = _upload_export_with_retry(
-                        exporter, enriched_file, object_key
-                    )
-                    if upload_ok:
-                        _logger.info("Re-exported CSV with enriched data")
-                    else:
-                        reexport_error = upload_exc
+                _logger.info("Rebuilt the export with enriched data")
             except Exception as exc:
                 reraise_time_limit(exc)
                 reexport_error = exc
             finally:
                 if enriched_file:
                     enriched_file.unlink(missing_ok=True)
+        if reexport_error is None and not (_owns_job() or _after_missed_write()):
+            return
         if reexport_error is not None:
-            # The R2 object is the PRE-enrichment deliverable, which (by the
+            # The file checked so far is the PRE-enrichment one, which (by the
             # actionability rule) omits rows that enrichment has since made
             # actionable — and those rows are about to be billed. A bill that
             # does not match the delivered file is never acceptable, so this is
-            # fatal exactly like the first upload: release the dedup claims,
+            # fatal: release the dedup claims,
             # fail before billing, and let the user re-run (Codex).
             _logger.error(
                 "Job %s: enriched re-export failed — failing job before billing: %s",
@@ -2453,10 +2996,39 @@ def run_scrape_job(self, job_id: str) -> None:
             db, r, job=job, user=user, config=config, job_id=job_id,
             attempt_token=attempt_token, object_key=object_key,
             boot_user_id=_boot_user_id,
+            expected_keys=_saved_keys if is_king_run(config.county, config.state) else None,
         )
+        if _outcome.kind is FinalizeKind.NOT_RECONCILED:
+            try:
+                release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)
+                db.commit()
+            except Exception as exc:
+                reraise_time_limit(exc)
+                db.rollback()
+                _alert_dedup_release_failed(job_id, _boot_user_id, "not_reconciled", exc)
+            _fail_attempt(
+                "The number of records saved did not match the number collected, so no file "
+                "was delivered and you were not charged. Please run the scraper again."
+            )
+            return
         if _outcome.kind is not FinalizeKind.DONE:
             return
         display_count = _outcome.display_count
+
+        # Snohomish shadow owner evidence (tasks/snohomish-wa-seven.md, 2a): is each lead's
+        # party the Assessor's owner of record for its own parcel? Queued only once the run
+        # is committed DONE, so a run that fails never publishes it; never held or billed on,
+        # and a publish failure (broker down: no retry) is logged and changes nothing.
+        try:
+            from src.workers import snohomish_owner_evidence as _owner_evidence
+
+            # A run under snohomish_v1 already has its evidence, frozen with the run.
+            if _owner_evidence.applies(config.county, config.record_type) and not _snoho_policy:
+                _owner_evidence.record_owner_evidence_task.apply_async(
+                    args=[job_id, str(job.user_id)], retry=False)
+        except Exception as exc:
+            reraise_time_limit(exc)
+            _logger.warning("Job %s: owner evidence not queued: %s", job_id, type(exc).__name__)
 
 
         # A parcel-less filing this run could not address keeps no claim, or every
@@ -2491,123 +3063,21 @@ def run_scrape_job(self, job_id: str) -> None:
                     f"({type(exc).__name__}) and the degraded marker could not be written.",
                 )
 
-        if user.records_limit != -1 and user.records_used > user.records_limit:
-            overage = user.records_used - user.records_limit
-            _publish_log(r, job_id, "warning", f"Plan limit exceeded by {overage} records. Upgrade to keep scraping.", db=db)
-        # Built from the frozen breakdown so the log, the page and the bill say the
-        # same thing; with no snapshot it states only the charge.
-        _publish_log(r, job_id, "success", completion_message(display_count, _outcome.frozen), db=db)
-        r.publish(f"job_logs:{job_id}", json.dumps({"type": "done", "record_count": display_count}))
+        _announce_done(db, r, job_id, user, display_count, _outcome.frozen)
 
         # ── IN-APP NOTIFICATION (best-effort; gated by CAS already confirmed above) ──
         emit_job_completed(job, config, job_id, display_count)
 
-        # ── EMAIL DELIVERY ─────────────────────────────────────────────────────
-        # Build the tokenized 48h download link here (it needs the worker's
-        # exporter + API_BASE_URL), then enqueue the send on Celery so a transient
-        # Resend blip is RETRIED off the scrape task instead of dropped on the
-        # first failure (Fix 3). Building the URL can still raise in prod when
-        # API_BASE_URL is unset — that's a delivery-config failure, kept non-fatal
-        # for the (already-done) scrape job and surfaced to ops.
-        emails = deliver_config.get("emails", [])
-        if emails and object_key:
-            try:
-                download_url = _delivery_download_url(job_id, job.user_id, object_key, exporter)
-                from src.utils.crypto import seal_task_args
+        # An API run only scrapes (API_TRIGGER): no email, no webhook below, and the
+        # skip-trace enqueue above refused it on its own.
+        _api_run = job.trigger == API_TRIGGER
+        if _api_run:
+            _log_after_done(db, r, job_id, "info",
+                            "Started through the API: leads are not emailed, sent to a "
+                            "webhook or dialer, or looked up.")
 
-                # P0-04b: recipients and the tokenized link travel sealed; only
-                # the job id is readable in the broker.
-                deliver_job_email.delay(job_id=job_id, sealed=seal_task_args({
-                    "scraper_name": config.name,
-                    "record_count": display_count,
-                    "download_url": download_url,
-                    "recipient_emails": emails,
-                    "fmt": fmt,
-                }))
-            except Exception as email_exc:
-                # Most common cause: API_BASE_URL unset in prod (the URL builder
-                # raises). Was silently swallowed — now surfaced to ops so a
-                # configured-but-undelivered email is never invisible.
-                _logger.warning("Email delivery enqueue failed (non-fatal): %s", email_exc)
-                _publish_log(r, job_id, "warning", "Email delivery unavailable", db=db)
-                from src.workers.ops_alerts import send_ops_alert
-                send_ops_alert(
-                    "email_enqueue", job_id,
-                    "Lead email could not be queued",
-                    f"Could not queue the delivery email for job {job_id}: "
-                    f"{str(email_exc)[:200]}",
-                )
-
-        # ── SPRINT 6.5: WEBHOOK DELIVERY ───────────────────────────────────────
-        # Business+ plan feature (gated at scraper config creation time).
-        # Fire-and-forget via Celery so retries happen on the celery queue
-        # independently of the scrape job. Non-fatal: webhook failures
-        # must never mark the scrape job as errored.
-        from src.config.constants import BUSINESS_FEATURES_PLANS
-        webhook_url = deliver_config.get("webhook_url")
-        _wh_plan_ok = (user.plan or "starter").lower() in BUSINESS_FEATURES_PLANS
-        if webhook_url and object_key and not _wh_plan_ok:
-            _publish_log(r, job_id, "warning",
-                         "Webhook delivery skipped. Webhooks require the Business plan.", db=db)
-        if webhook_url and object_key and _wh_plan_ok:
-            try:
-                from src.workers.webhook_delivery import (
-                    build_webhook_payload,
-                    deliver_job_webhook,
-                )
-                signed_download = _delivery_download_url(job_id, job.user_id, object_key, exporter)
-                webhook_secret = deliver_config.get("webhook_secret")
-                payload = build_webhook_payload(
-                    job_id=job_id,
-                    scraper_config_id=str(config.id),
-                    scraper_name=config.name,
-                    county=config.county,
-                    state=config.state,
-                    record_type=config.record_type,
-                    status="done",
-                    # Same deliverable count as the job/email/UI (non-duplicate,
-                    # actionable) — len(records) included duplicates and
-                    # unactionable rows (Codex).
-                    record_count=display_count,
-                    started_at=job.started_at,
-                    finished_at=_now(),
-                    export_key=object_key,
-                    fmt=fmt,
-                    download_url=signed_download,
-                    webhook_secret=webhook_secret,
-                )
-                from src.utils.crypto import seal_task_args
-
-                # P0-04b: the URL (can carry a secret) and the signed download link
-                # in the payload travel sealed.
-                deliver_job_webhook.delay(
-                    job_id, sealed=seal_task_args({"url": webhook_url, "payload": payload}))
-                # Host-only — a webhook URL can carry secrets in its path/query,
-                # and this log line is surfaced to the user's job log (Codex).
-                from urllib.parse import urlparse
-                _wh_host = urlparse(webhook_url).hostname or "the configured endpoint"
-                _publish_log(
-                    r, job_id, "info",
-                    f"Webhook queued for delivery to {_wh_host}",
-                    db=db,
-                )
-            except Exception as webhook_exc:
-                _logger.warning(
-                    "Webhook enqueue failed (non-fatal) for job %s: %s",
-                    job_id, str(webhook_exc)[:200],
-                )
-                _publish_log(
-                    r, job_id, "warning",
-                    "Webhook queue unavailable. Your job completed successfully.",
-                    db=db,
-                )
-                from src.workers.ops_alerts import send_ops_alert
-                send_ops_alert(
-                    "webhook_enqueue", job_id,
-                    "Webhook could not be queued",
-                    f"Could not queue the completion webhook for job {job_id}: "
-                    f"{str(webhook_exc)[:200]}",
-                )
+        if not _api_run:
+            _queue_deliveries(db, r, job, config, fmt)
 
         # ── PHASE 5: DIALER PUSH ──────────────────────────────────────────────
         # NOT triggered here. Skip-trace is async (cache-miss rows are filled in

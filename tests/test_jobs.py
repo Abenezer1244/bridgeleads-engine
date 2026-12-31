@@ -87,6 +87,54 @@ async def test_list_jobs_exposes_batch_id(
     assert child_job.id not in excluded
 
 
+async def test_list_jobs_scraper_filter_applies_before_the_limit(
+    client: AsyncClient,
+    db: AsyncSession,
+    starter_user: User,
+    starter_token: str,
+    business_user: User,
+):
+    """?scraper_config_id= finds a scraper's old run even when 100 newer runs of
+    another scraper fill the unfiltered window (the dashboard's Quick start
+    recovery relies on it), and never returns another user's runs."""
+    def cfg(user_id: str, name: str) -> ScraperConfig:
+        return ScraperConfig(
+            id=str(uuid.uuid4()), user_id=user_id, name=name,
+            county="pierce", state="WA", record_type="probate",
+            fields=[], enrichment=[], schedule={}, deliver={},
+        )
+    busy, quiet, foreign = cfg(starter_user.id, "Busy"), cfg(starter_user.id, "Quiet"), cfg(business_user.id, "Theirs")
+    db.add_all([busy, quiet, foreign])
+    await db.flush()
+    old = Job(
+        id=str(uuid.uuid4()), user_id=starter_user.id, scraper_config_id=quiet.id,
+        status="done", trigger="manual", created_at=text("now() - interval '1 day'"),
+    )
+    theirs = Job(
+        id=str(uuid.uuid4()), user_id=business_user.id, scraper_config_id=foreign.id,
+        status="done", trigger="manual",
+    )
+    newer = [
+        Job(id=str(uuid.uuid4()), user_id=starter_user.id, scraper_config_id=busy.id,
+            status="done", trigger="manual")
+        for _ in range(100)
+    ]
+    db.add_all([old, theirs, *newer])
+    await db.commit()
+    auth = {"Authorization": f"Bearer {starter_token}"}
+
+    unfiltered = {j["id"] for j in (await client.get("/jobs", headers=auth)).json()}
+    assert old.id not in unfiltered  # pushed out of the newest-100 window
+
+    filtered = (await client.get(f"/jobs?scraper_config_id={quiet.id}", headers=auth)).json()
+    assert [j["id"] for j in filtered] == [old.id]
+
+    # Another user's scraper id answers nothing, not their runs.
+    assert (await client.get(f"/jobs?scraper_config_id={foreign.id}", headers=auth)).json() == []
+    # Not a UUID: refused as a bad parameter.
+    assert (await client.get("/jobs?scraper_config_id=nope", headers=auth)).status_code == 422
+
+
 # ─── Get single job ───────────────────────────────────────────────────────────
 
 async def test_get_job(

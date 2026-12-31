@@ -56,8 +56,13 @@ async def _held_row(db, user, job, *, parcel=None, claim=True, ed=None, **kw) ->
                   enrichment_data={DELIVERY_EXCLUDED_KEY: NO_ADDRESS, **(ed or {})}, **kw))
     await db.commit()
     if claim:
+        rt = (await db.execute(text(
+            "SELECT sc.record_type FROM jobs j JOIN scraper_configs sc "
+            "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id WHERE j.id = :j"),
+            {"j": job})).scalar_one()                     # the claiming run's type
         db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=user.id, dedup_hash=h,
-                               first_result_id=rid, first_job_id=job, parcel_id=parcel))
+                               first_result_id=rid, first_job_id=job, parcel_id=parcel,
+                               record_type=rt))
         await db.commit()
     return rid
 
@@ -149,6 +154,23 @@ async def test_rows_that_must_not_be_delivered_are_left_alone(db, business_user)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [None, "asotin_strict_v1"])
+async def test_an_asotin_strict_row_is_never_delivered_late(db, business_user, policy):
+    """A held Asotin lead waits for a later complete run: an address found by a sweep
+    releases a row without the policy, and never one that carries it."""
+    cfg = await _config(db, business_user)
+    job = await _job(db, business_user, cfg)
+    rid = await _held_row(db, business_user, job,
+                          ed={"qualification_policy": policy} if policy else None)
+    before = await _used(db, business_user)
+    await _recover(db, rid, situs=SITUS)
+    late.deliver_completed_held_rows()
+    released = policy is None
+    assert ((await _ed(db, rid)).get(DELIVERY_EXCLUDED_KEY) is None) is released
+    assert await _used(db, business_user) == before + (1 if released else 0)
+
+
+@pytest.mark.asyncio
 async def test_no_quota_left_keeps_it_held(db, business_user):
     cfg = await _config(db, business_user)
     job = await _job(db, business_user, cfg)
@@ -208,6 +230,7 @@ async def test_both_switches_off_still_finish_rows_already_delivered(db, busines
     await _recover(db, waiting)
     monkeypatch.setattr(settings, "CV_LATE_DELIVERY_ENABLED", False)
     monkeypatch.setattr(settings, "NO_ADDRESS_LATE_DELIVERY_ENABLED", False)
+    monkeypatch.setattr(settings, "KING_TAX_LATE_DELIVERY_ENABLED", False)
 
     stats = late.deliver_completed_held_rows()
 

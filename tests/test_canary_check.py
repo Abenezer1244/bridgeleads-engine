@@ -255,9 +255,9 @@ def test_a_run_stopped_by_its_time_limit_keeps_and_pages_what_it_finished(connec
     stopped = False
     real_record = health._record_unit
 
-    def record(c):
+    def record(c, *rest):
         nonlocal stopped
-        ok = real_record(c)
+        ok = real_record(c, *rest)
         stopped = True                     # the next unit runs out of time
         return ok
 
@@ -278,10 +278,10 @@ def test_a_failed_write_loses_only_its_own_unit(connector, monkeypatch):
     sent = _run_only(monkeypatch, [(a, "probate"), (b, "probate")])
     real_record = health._record_unit
 
-    def record(c):
+    def record(c, *rest):
         if c.id == b.id:
             raise ConnectionError("pooler dropped the connection")
-        return real_record(c)
+        return real_record(c, *rest)
 
     monkeypatch.setattr(health, "_record_unit", record)
 
@@ -333,7 +333,7 @@ def _row(n, record_types=("probate",), status="healthy", checked=True):
     from types import SimpleNamespace
 
     return SimpleNamespace(id=f"c{n}", county=f"c{n}", record_types=list(record_types), health_status=status,
-                           last_checked=datetime.now(UTC) if checked else None)
+                           last_checked=datetime.now(UTC) if checked else None, type_health={})
 
 
 def test_a_connector_never_checked_is_probed_on_the_next_tick():
@@ -481,6 +481,66 @@ def test_a_type_that_failed_this_tick_keeps_its_connector_down(connector, monkey
     health._canary_check_impl()
 
     assert _status(c) == "down"
+
+
+def _tick(rows, now, hangs=frozenset()):
+    """One tick over in-memory rows, recorded as _record_unit does; a hanging probe records
+    nothing and ends the tick, as the time limit does. Returns the pairs recorded."""
+    done = []
+    for c, rt in health._canary_units(rows):
+        if (c.id, rt) in hangs:
+            break
+        c.type_health = {**c.type_health, rt: {"checked_at": now.isoformat()}}
+        done.append((c.id, rt))
+    return done
+
+
+def test_the_routine_slots_go_to_the_longest_unchecked_pairs():
+    """2026-12-27: 38 of 70 pairs had no result 12 hours after a deploy."""
+    now = datetime.now(UTC)
+    rows = [_row(i, ("probate", "pre_foreclosure")) for i in range(30)]
+    for i, c in enumerate(rows):
+        c.type_health = {"probate": {"checked_at": (now - timedelta(hours=i)).isoformat()}}
+    never = {(c.id, "pre_foreclosure") for c in rows}
+    for _ in range(20):
+        assert {(c.id, rt) for c, rt in health._canary_units(rows)} <= never
+
+
+def test_every_pair_comes_round_before_its_verdict_is_stale():
+    """Production's shape: 6 connectors stay down and take three slots of every tick."""
+    from src.workers.scheduler_helpers import type_health as th
+
+    now = datetime.now(UTC)
+    rows = [_row(i, ("probate", "pre_foreclosure")) for i in range(32)] + [_down(f"d{i}") for i in range(6)]
+    seen = {p for h in range(int(th.STALE_AFTER.total_seconds() // 3600))
+            for p in _tick(rows, now + timedelta(hours=h))}
+    assert seen == {(c.id, rt) for c in rows for rt in c.record_types}
+
+
+def test_a_routine_probe_that_never_records_does_not_hold_up_the_rest():
+    now = datetime.now(UTC)
+    rows = [_row(i) for i in range(40)]
+    seen = {p for h in range(72) for p in _tick(rows, now + timedelta(hours=h), {("c0", "probate")})}
+    assert seen == {(f"c{i}", "probate") for i in range(1, 40)}
+
+
+def test_a_probe_that_runs_out_of_time_goes_to_the_back_of_the_rotation(connector, monkeypatch):
+    """It used to record nothing, so it stayed longest unchecked and ended run after run."""
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    c = connector(status="healthy")
+    _portal(monkeypatch, now=SoftTimeLimitExceeded(), history=[])
+    sent = _run_only(monkeypatch, [(c, "probate")])
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        health._canary_check_impl()
+
+    with SyncSessionLocal() as s:
+        entry, checked = s.execute(text("SELECT type_health -> 'probate', last_checked FROM county_connectors "
+                                        "WHERE id = :i"), {"i": c.id}).one()
+    assert (entry["state"], entry["detail"]) == ("unknown", "the last check ran out of time")
+    assert entry["checked_at"]
+    assert (_status(c), checked, sent) == ("healthy", None, [])   # nothing said about the source
 
 
 def test_no_pair_is_probed_twice_in_a_tick():

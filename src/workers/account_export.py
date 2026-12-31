@@ -32,7 +32,7 @@ import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import select, text
+from sqlalchemy import Text, select, text, type_coerce
 
 from src.config import settings
 from src.utils.logger import setup_logger
@@ -55,6 +55,8 @@ scrapers.json   your scrapers: counties, record types, fields, schedules, delive
                 settings (webhook secrets and access tokens are never included)
 batches.json    your batch scrapes
 runs.json       every run, with the lead file it produced (lead_file)
+webhooks.json   your webhook addresses: host, events and status (never the full address
+                or its signing secret)
 legal_acceptances.json  each Terms / Privacy version you accepted, how, and when
 leads/          one CSV per finished run: the same file its Download button gives you
 
@@ -120,7 +122,16 @@ def _build_zip(user_id: str, zip_path: Path) -> None:
     """Write the account's ZIP to zip_path. Raises _TooLargeError over the row cap."""
     from src.api.results_category import download_rows_select
     from src.api.schemas import ScraperConfigResponse
-    from src.db.models import BatchRun, Job, LegalAcceptance, ScraperBatch, ScraperConfig, User
+    from src.api.webhook_endpoints import url_origin
+    from src.db.models import (
+        BatchRun,
+        Job,
+        LegalAcceptance,
+        ScraperBatch,
+        ScraperConfig,
+        User,
+        WebhookEndpoint,
+    )
     from src.db.session import rls_sync_session
     from src.utils.data_exporter import DataExporter
     from src.utils.lead_export import config_export_options
@@ -148,6 +159,15 @@ def _build_zip(user_id: str, zip_path: Path) -> None:
         zf.writestr("scrapers.json", _json(
             [ScraperConfigResponse.model_validate(c).model_dump(mode="json") for c in configs]))
         zf.writestr("batches.json", _json([_batch(b) for b in batches]))
+        zf.writestr("webhooks.json", _json([
+            {"id": w.id, "url_origin": url_origin(w.url), "event_types": w.event_types,
+             "enabled": w.enabled, "disabled_reason": w.disabled_reason,
+             "verified_at": w.verified_at, "created_at": w.created_at}
+            for w in db.execute(select(
+                WebhookEndpoint.id, type_coerce(WebhookEndpoint.url, Text).label("url"),
+                WebhookEndpoint.event_types, WebhookEndpoint.enabled, WebhookEndpoint.disabled_reason,
+                WebhookEndpoint.verified_at, WebhookEndpoint.created_at).where(WebhookEndpoint.user_id == user_id)
+                .order_by(WebhookEndpoint.created_at))]))
         acceptances = db.scalars(select(LegalAcceptance)
                                  .where(LegalAcceptance.user_id == user_id)
                                  .order_by(LegalAcceptance.accepted_at)).all()
@@ -366,13 +386,48 @@ def _send_export_ready(to: str, link: str, expires_at: datetime) -> None:
     _send(to, subject, preheader, lines, cta=cta)
 
 
+def export_link(db, export_id, *, unsent_only: bool = True) -> tuple[str, str] | None:
+    """(owner's current address, download link) for one ready export, or None.
+
+    Read-only: one read just before minting checks the owner is still active and not
+    being deleted and the export still ready and not near expiry (and, for the send
+    loop, still unsent). The link carries the owner's generation from that same read,
+    so a deletion requested after it bumps the generation and the link dies even if
+    the account is later restored (Codex). Also the operator canary's entry point
+    (unsent_only=False): it sends nothing and marks nothing."""
+    from sqlalchemy import DateTime, column, table
+
+    from src.api.download_tokens import mint_account_export_token
+    from src.db.models import User
+
+    e = table("account_exports", column("id"), column("user_id"), column("status"),
+              column("email_sent_at"), column("expires_at", DateTime(timezone=True)))
+    conds = [e.c.id == str(export_id), e.c.status == "ready",
+             e.c.expires_at > text("now() + interval '1 hour'"),
+             User.is_active, User.deletion_state.is_(None)]
+    if unsent_only:
+        conds.append(e.c.email_sent_at.is_(None))
+    row = db.execute(
+        select(User, e.c.expires_at).join(e, e.c.user_id == User.id).where(*conds)
+        .execution_options(populate_existing=True)
+    ).first()
+    if row is None:
+        db.rollback()
+        return None
+    owner, expires_at = row
+    # ORM: the decrypted, CURRENT address.
+    email, cg, user_id = owner.email, owner.credential_generation, str(owner.id)
+    db.rollback()
+    ttl = int((expires_at - datetime.now(UTC)).total_seconds())
+    token = mint_account_export_token(user_id, str(export_id), ttl_seconds=ttl, cg=cg)
+    return email, f"{settings.API_BASE_URL.rstrip('/')}/auth/export/{export_id}/download?token={token}"
+
+
 def _send_links(db, send) -> int:
     if not settings.RESEND_API_KEY or not settings.API_BASE_URL:
         # A config error, not a delivery failure: leave the emails owed.
         _logger.error("RESEND_API_KEY or API_BASE_URL unset: export emails left pending")
         return 0
-    from src.api.download_tokens import mint_account_export_token
-    from src.db.models import User
     from src.workers.delivery import _email_error_summary
 
     rows = db.execute(text("""
@@ -386,11 +441,10 @@ def _send_links(db, send) -> int:
     """), {"max": _EMAIL_MAX_ATTEMPTS, "n": _BATCH}).all()
     sent = 0
     for row in rows:
-        email = db.get(User, row.user_id).email  # ORM: decrypted, the CURRENT address
-        db.rollback()
-        ttl = int((row.expires_at - datetime.now(UTC)).total_seconds())
-        token = mint_account_export_token(str(row.user_id), str(row.id), ttl_seconds=ttl)
-        link = f"{settings.API_BASE_URL.rstrip('/')}/auth/export/{row.id}/download?token={token}"
+        found = export_link(db, row.id)  # re-checked in one read just before minting
+        if found is None:
+            continue
+        email, link = found
         try:
             send(email, link, row.expires_at)
         except Exception as exc:  # noqa: BLE001 - recorded and retried with backoff

@@ -49,16 +49,78 @@ def _ssl_connect_args(url: str, *, async_driver: bool) -> dict:
 # Force port 5432 (direct connection) for asyncpg compatibility.
 _async_url = settings.DATABASE_URL.replace(":6543/", ":5432/")
 
-async_engine = create_async_engine(
-    _async_url,
-    poolclass=NullPool,
-    echo=settings.DEBUG,
-    hide_parameters=True,  # P0-04: bound values (names, addresses) never reach error text or logs
-    connect_args={
+# Seconds asyncpg may spend opening one connection (DNS, TCP, TLS, auth); its own
+# default is 60, which let a stalled pooler pin a request for a minute.
+_CONNECT_TIMEOUT_S = 10
+
+
+def api_pool_args(per_process: int, wait_s: float) -> dict:
+    """Pool settings for the API engine (D4).
+
+    0: NullPool, a connection per session and nothing bounds how many are open.
+    N: at most N per process (session mode holds one server connection per client,
+    so this bounds the API's share of the pooler); a request waits up to ``wait_s``
+    for one, then the checkout TimeoutError answers 503 (DatabaseUnavailableMiddleware).
+    Size N so that replicas x 2 (deploy overlap) x (N + 1, the /ready probe) fits the
+    Supavisor session pool, with headroom for other session-mode clients."""
+    if per_process <= 0:
+        return {"poolclass": NullPool}
+    return {"pool_size": per_process, "max_overflow": 0, "pool_timeout": wait_s,
+            "pool_pre_ping": True, "pool_recycle": 300}
+
+
+# Postgres prints a ms-unit setting in the largest unit that divides it exactly.
+_PG_MS_UNITS = {"ms": 1, "s": 1000, "min": 60_000, "h": 3_600_000, "d": 86_400_000}
+
+
+def _pg_ms(shown: str) -> int:
+    """'2s' -> 2000, '2500ms' -> 2500, '0' -> 0 (Postgres's display of a ms setting)."""
+    digits = shown.rstrip("abcdefghijklmnopqrstuvwxyz")
+    return int(digits) * _PG_MS_UNITS.get(shown[len(digits):] or "ms", 0) if digits else -1
+
+
+def install_lock_timeout(engine, ms: int, init_timeout_s: float = _CONNECT_TIMEOUT_S) -> None:
+    """Bound each lock wait on ``engine``'s connections to ``ms`` (0: leave unchanged).
+
+    Set on each new physical connection, not as a startup parameter: Supavisor
+    builds its own upstream startup options and need not forward lock_timeout.
+    Session level (is_local false), outside any transaction, so no rollback undoes
+    it. The value Postgres reports back is checked: a connection that did not take
+    the bound fails here, rather than being used unbounded. The query has its own
+    timeout: asyncpg's connect timeout ends with the handshake, and a pooler that
+    accepted the connection and then stalled would otherwise hold it for ever."""
+    if ms <= 0:
+        return
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _bound_lock_waits(dbapi_connection, _record) -> None:
+        shown = dbapi_connection.run_async(
+            lambda conn: conn.fetchval("SELECT set_config('lock_timeout', $1, false)", f"{ms}ms",
+                                       timeout=init_timeout_s))
+        if _pg_ms(shown) != ms:
+            raise RuntimeError(f"lock_timeout not applied: wanted {ms}ms, server shows {shown!r}")
+
+
+_async_engine_args = {
+    "echo": settings.DEBUG,
+    "hide_parameters": True,  # P0-04: bound values (names, addresses) never reach error text or logs
+    "connect_args": {
         "statement_cache_size": 0,
+        "timeout": _CONNECT_TIMEOUT_S,
         **_ssl_connect_args(_async_url, async_driver=True),
     },
+}
+
+async_engine = create_async_engine(
+    _async_url,
+    **api_pool_args(settings.API_DB_CONNECTIONS_PER_PROCESS, settings.API_DB_CONNECT_WAIT_S),
+    **_async_engine_args,
 )
+install_lock_timeout(async_engine, settings.API_DB_LOCK_TIMEOUT_MS)
+
+# /ready asks "can the database be reached", so it never queues behind a full
+# request pool: its own unpooled connection, at most one per probe window.
+readiness_engine = create_async_engine(_async_url, poolclass=NullPool, **_async_engine_args)
 
 AsyncSessionLocal = async_sessionmaker(
     async_engine,

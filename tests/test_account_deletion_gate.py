@@ -106,7 +106,7 @@ async def test_no_download_link_works_for_a_pending_account(
     # Minted more than a second AFTER the request: download tokens are cut off at
     # whole-second precision, so only the deletion_state belt can refuse this one.
     await asyncio.sleep(1.2)
-    token = mint_download_token(str(business_user.id), job_id, ttl_seconds=60)
+    token = mint_download_token(str(business_user.id), job_id, ttl_seconds=60, cg=0)
     r = await client.get(f"/jobs/{job_id}/download", params={"token": token})
     assert (r.status_code, r.json()["detail"]) == (401, "User not found"), r.text
 

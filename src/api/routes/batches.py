@@ -7,7 +7,8 @@ delivery + schedule are SUPPRESSED. The BatchRun + child Jobs are created async
 by the dispatch worker (system-written), so this route only persists the parent
 + children, then kicks off the fan-out.
 """
-import io
+import hashlib
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -15,11 +16,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
 from src.api.auth import CurrentUser
 from src.api.deps import get_rls_db
+from src.api.download_spool import DownloadSpool, spooled_csv
 from src.api.download_tracking import mark_leads_downloaded
 from src.api.entitlements import (
     Violation,
@@ -40,8 +43,10 @@ from src.api.lead_actionability import (
     not_privacy_suppressed_condition,
     shown_condition,
 )
+from src.api.middleware import audit_log
 from src.api.middleware.rate_limit import rate_limit
 from src.api.results_category import already_delivered_condition
+from src.api.routes.auth_helpers.registration import _integrity_error_fields
 from src.api.schemas import (
     RUN_START_402_RESPONSES,
     BatchAttention,
@@ -55,7 +60,11 @@ from src.api.schemas import (
     BatchQuality,
     BatchRunResponse,
     BatchSummaryResponse,
+    IdempotencyKeyReusedResponse,
+    PlainRefusalResponse,
+    RequestValidationErrorResponse,
 )
+from src.api.task_publish import publish
 from src.api.tax_filters import TAX_CAP_BIND, tax_cap_condition, tax_cap_min_year
 from src.config.constants import (
     BATCH_HARD_CEILING,
@@ -67,6 +76,7 @@ from src.config.constants import (
 )
 from src.db import CountyConnector
 from src.db.models import BatchRun, Job, Result, ScraperBatch, ScraperConfig
+from src.scrapers.king_tax_state import shown_fields
 from src.scrapers.probate import new_probate_config_tod_default
 from src.utils.contact_decode import clean_phone_type, decode_array, decode_scalar
 from src.utils.lead_export import HIDEABLE_OUTPUT_FIELDS, resolve_hidden_output_fields
@@ -183,11 +193,86 @@ def derive_batch_child_name(batch_name: str | None, county: str, record_type: st
     return f"{clean[:keep].rstrip()} - {suffix}"
 
 
+_BATCH_IDEMPOTENCY_INDEX = "uq_scraper_batches_user_idempotency_key"
+
+
+def _request_fingerprint(body: BatchCreateRequest) -> str:
+    """sha256 of the request without its key: a replay matches, another request
+    reusing the key does not. Taken after validation (counties and record types are
+    already sorted and deduped) and of the fields the client SENT only, because an
+    omitted field is not the same request as its default sent explicitly: an omitted
+    delivery_mode is coerced below Business, the explicit default is refused."""
+    payload = body.model_dump(mode="json", exclude_unset=True, exclude={"idempotency_key"})
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+async def _keyed_batch_replay(
+    db: AsyncSession, user_id: str, key: str, fingerprint: str
+) -> BatchCreateResponse | None:
+    """The batch this user already created with ``key``, as the response a replay
+    returns; None when there is none. Owner-scoped on every read (RLS is the belt).
+
+    The original comes back whatever happened since (its run finished, the plan or
+    quota changed), because the request it answers was already accepted, and
+    nothing is enqueued again: the batch's pending run is durable and the recovery
+    sweep owns it. A different request under the same key is a client bug: 422.
+    """
+    batch = (await db.execute(
+        select(ScraperBatch.id, ScraperBatch.request_fingerprint).where(
+            ScraperBatch.user_id == user_id, ScraperBatch.idempotency_key == key
+        )
+    )).first()
+    if batch is None:
+        return None
+    if batch.request_fingerprint != fingerprint:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "idempotency_key_reused",
+                "message": "This idempotency key was already used for a different batch request.",
+            },
+        )
+    child_count = (await db.execute(
+        select(func.count()).select_from(ScraperConfig).where(
+            ScraperConfig.batch_id == batch.id, ScraperConfig.user_id == user_id
+        )
+    )).scalar_one()
+    run_status = (await db.execute(
+        select(BatchRun.status)
+        .where(BatchRun.batch_id == batch.id, BatchRun.user_id == user_id)
+        .order_by(BatchRun.created_at.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    return BatchCreateResponse(
+        batch_id=batch.id, child_count=child_count, status=run_status or "pending"
+    )
+
+
 @router.post(
     "",
     response_model=BatchCreateResponse,
     status_code=status.HTTP_201_CREATED,
-    responses=RUN_START_402_RESPONSES,
+    responses={
+        **RUN_START_402_RESPONSES,
+        422: {
+            "model": (
+                RequestValidationErrorResponse | IdempotencyKeyReusedResponse | PlainRefusalResponse
+            ),
+            "description": (
+                "A malformed body (validation list); the idempotency key already used "
+                "for a different batch request (`idempotency_key_reused`); or a sentence "
+                "for a refused batch (size cap, delivery, unsupported counties)."
+            ),
+        },
+    },
+    description=(
+        "Create a batch and start its first run. With `idempotency_key`, a repeat of "
+        "the same request returns the batch it already created, with its current run "
+        "status, and starts nothing; keys are scoped to the account for the life of "
+        "the batch."
+    ),
 )
 async def create_batch(
     body: BatchCreateRequest,
@@ -195,7 +280,31 @@ async def create_batch(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_rls_db),
 ) -> BatchCreateResponse:
-    await rate_limit(request, zone="general", identifier=current_user.id)
+    # Plain values, read before any rollback below expires the ORM user.
+    user_id = str(current_user.id)
+    key = body.idempotency_key
+    fingerprint = _request_fingerprint(body) if key else ""
+    # `writes`, not `general`: a create fans out into paid scrapes, so it must stay
+    # throttled (per process) while Redis is down.
+    try:
+        await rate_limit(request, zone="writes", identifier=current_user.id)
+    except HTTPException as exc:
+        # The same request's twin may have committed: a 429 must not hide the
+        # batch this key already has.
+        if key and exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            replay = await _keyed_batch_replay(db, user_id, key, fingerprint)
+            if replay is not None:
+                audit_log(request, "batch_create_replayed", user_id, f"batch_id={replay.batch_id}")
+                return replay
+        raise
+    # Idempotent replay (migration 187) BEFORE every gate (plan, size, quota,
+    # connectors): a client retrying a create whose response was lost gets the
+    # batch it already has, even if those changed since.
+    if key:
+        replay = await _keyed_batch_replay(db, user_id, key, fingerprint)
+        if replay is not None:
+            audit_log(request, "batch_create_replayed", user_id, f"batch_id={replay.batch_id}")
+            return replay
     plan = normalize_plan(current_user.plan)
 
     # 1. Plan gate — batch is Pro+ (fans out into many paid scrapes).
@@ -366,9 +475,28 @@ async def create_batch(
         deliver=body.deliver.model_dump(),
         status="active",
         delivery_mode=effective_delivery_mode,
+        idempotency_key=key,
+        request_fingerprint=fingerprint or None,
     )
     db.add(batch)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        # Only this key's index means "a concurrent create with the same key
+        # committed first"; any other violation is a real error.
+        fields = _integrity_error_fields(exc)
+        if not (
+            key
+            and fields.get("sqlstate") == "23505"
+            and _BATCH_IDEMPOTENCY_INDEX in (fields.get("constraint_name") or "")
+        ):
+            raise
+        await db.rollback()
+        replay = await _keyed_batch_replay(db, user_id, key, fingerprint)
+        if replay is None:
+            raise RuntimeError("batch idempotency index fired but no keyed batch is visible") from None
+        audit_log(request, "batch_create_replayed", user_id, f"batch_id={replay.batch_id}")
+        return replay
     for county in body.counties:
         for rt in body.record_types:
             db.add(
@@ -428,11 +556,12 @@ async def create_batch(
     try:
         # 2B: dispatch is RUN-scoped (runs are plural per batch; the run id is the
         # unambiguous durable intent the worker materializes).
-        dispatch_batch_run.delay(run.id)
+        run_id = run.id
+        await publish(lambda: dispatch_batch_run.delay(run_id))
     except Exception as exc:  # noqa: BLE001 — any broker failure is recoverable here
         _logger.warning(
             "batch %s: dispatch enqueue failed (recovery sweep will pick it up): %s",
-            batch.id, str(exc)[:200],
+            batch.id, f"{type(exc).__name__}: {exc}"[:200],
         )
     _logger.info("batch %s created for user %s: %d scrapes", batch.id, current_user.id, combos)
     return BatchCreateResponse(batch_id=batch.id, child_count=combos, status="pending")
@@ -508,8 +637,8 @@ async def _execution_facts(
     pinned to the user and to the runs' own child_job_ids, so one batch's jobs can
     never be counted in another's row."""
     job_ids = list(dict.fromkeys(str(j) for r in runs for j in (r.child_job_ids or [])))
-    if not job_ids:
-        return {}
+    # No early return on an empty list: a run whose every child was refused as
+    # unavailable has no jobs and still has failures to report (D1).
     # A job counts only for the batch its config belongs to, so a stale or wrong
     # id in child_job_ids (even the same user's other batch) adds nothing.
     jobs = {
@@ -525,7 +654,7 @@ async def _execution_facts(
                 Job.id.in_(job_ids),
             )
         )).all()
-    }
+    } if job_ids else {}
     # (shown, bought) per job. `shown` is the contacts_looked_up figure: like every number
     # on this page it skips a privacy-withheld row. `bought` keeps every lookup the account
     # paid for, so the lookup_while_off alert (a billing/configuration signal) never loses
@@ -543,7 +672,7 @@ async def _execution_facts(
             )
             .group_by(Result.job_id)
         )).all()
-    }
+    } if job_ids else {}
     # Field coverage of each DONE child's NEW leads (the same per-row rules as its
     # record_count: actionable, inside the tax cap, not a duplicate). An empty
     # string is not a value.
@@ -598,6 +727,12 @@ async def _execution_facts(
                 off_lookups += bought
         if off_lookups:
             f["attention"].append(BatchAttention(code="lookup_while_off", have=off_lookups))
+        # Children refused at fan-out because no connector serves their record type
+        # never became jobs; they used to be failed jobs and still are failed scrapes.
+        unavailable = {str(c.get("config_id")) for c in (run.failed_children or [])
+                       if isinstance(c, dict) and c.get("code") == "type_unavailable"}
+        f["children_failed"] += len(unavailable)
+        counted += len(unavailable)
         if f["children_failed"]:
             f["attention"].insert(0, BatchAttention(
                 code="scrapes_failed", have=f["children_failed"], of=counted))
@@ -904,6 +1039,7 @@ async def download_batch(
         await rate_limit(request, zone="export", identifier=current_user.id)
         batch = await _owned_batch(db, batch_id, current_user.id)  # 404s if not the owner
         run = await _run_for(db, batch_id, current_user.id)
+        await db.commit()  # the build uses its own connection; do not hold this one too
         return await _stream_run_csv(batch_id, run, batch.fields, batch.delivery_mode or "everything")
 
 
@@ -929,13 +1065,24 @@ async def _stream_run_csv(
     from src.workers.batch_export import render_combined_csv
 
     hidden_fields = resolve_hidden_output_fields(batch_fields)
+    owner_id, job_ids = run.user_id, list(run.child_job_ids or [])
+
+    def build() -> tuple[DownloadSpool, int]:
+        spool = DownloadSpool()
+        try:
+            rows = render_combined_csv(owner_id, job_ids, spool.write, hidden_fields, delivery_mode)
+            spool.file.seek(0)
+            return spool, rows
+        except BaseException:
+            spool.close()
+            raise
+
     try:
         # render_combined_csv opens a sync session + builds the CSV — run off the
         # event loop so the DB/CSV work can't block other requests.
-        rendered = await run_in_threadpool(
-            render_combined_csv, run.user_id, run.child_job_ids or [],
-            hidden_fields, delivery_mode,
-        )
+        spool, row_count = await run_in_threadpool(build)
+    except HTTPException:  # too many downloads waiting: its own 503 + Retry-After
+        raise
     except Exception as exc:  # build failure — surface a clean 503
         _logger.error("batch %s download failed: %s", batch_id, str(exc)[:200])
         raise HTTPException(
@@ -944,15 +1091,9 @@ async def _stream_run_csv(
         ) from exc
     # Run-suffixed so files from different occurrences don't overwrite each other.
     filename = f"batch-{batch_id[:8]}-{run.id[:8]}.csv"
-    return StreamingResponse(
-        io.BytesIO(rendered.data),
-        media_type="text/csv",
-        # no-store: lead contacts in the file; both download routes' errors get it
-        # from no_store_errors().
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "no-store",
-        },
+
+    return spooled_csv(
+        spool, filename,
         # Both batch download routes come through here, so recording once at the
         # response covers them both. Stamped on the OWNER, not on the run's child
         # jobs: the combined CSV is a filtered, deduplicated selection across
@@ -963,7 +1104,7 @@ async def _stream_run_csv(
         # bytes back to find out is what could 500 the download (#264).
         background=(
             BackgroundTask(mark_leads_downloaded, str(run.user_id))
-            if rendered.row_count else None
+            if row_count else None
         ),
     )
 
@@ -1044,6 +1185,7 @@ async def download_batch_run(
         ).scalar_one_or_none()
         if run is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+        await db.commit()  # the build uses its own connection; do not hold this one too
         return await _stream_run_csv(batch_id, run, batch.fields, batch.delivery_mode or "everything")
 
 
@@ -1220,6 +1362,7 @@ async def _leads_page(
             and all(is_king_tax(c, data.get("record_type")) for c in counties)
             and owner_name_pending(data.get("party_name"), data.get("parcel_id"), enrichment)
         )
+        data.update(shown_fields(data.pop("king_tax", None), auction_today))
         data["skip_trace_status"] = data.get("skip_trace_status") or "not_attempted"
         data["contact_reused"] = data.pop("skip_trace_source", None) == "reused"
         leads.append(BatchLeadRow(**data))

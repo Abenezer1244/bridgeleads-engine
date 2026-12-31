@@ -1,6 +1,8 @@
 """Scraper config routes: CRUD for user's scraper configurations."""
 
+import asyncio
 import re
+import time
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -39,6 +41,7 @@ from src.api.schemas import (
     ScraperConfigUpdate,
     mask_webhook_url,
 )
+from src.api.task_publish import publish_durable
 from src.config.constants import (
     ACTIVE_STATUSES,
     BUSINESS_FEATURES_PLANS,
@@ -57,15 +60,25 @@ router = APIRouter(prefix="/scrapers", tags=["scrapers"])
 _TOD_TOGGLE_RECORD_TYPE = "probate"
 
 
+class ScraperCreateRefusal(HTTPException):
+    """A create-time refusal: the dashboard's own status and sentence, plus a stable
+    ``code``. The public API maps the code to fixed text and never forwards the
+    sentence, which quotes the request (county, record types, doc types)."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+        self.code = code
+
+
 def _validate_tod_toggle(record_type: str, include_living_owner_tod: bool | None) -> None:
     """422 if include_living_owner_tod is explicitly set on a non-probate config.
 
     Mirrors _validate_doc_types: the flag only governs probate output, so an explicit
     value on any other record type is a client error, not a silent no-op."""
     if include_living_owner_tod is not None and record_type != _TOD_TOGGLE_RECORD_TYPE:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="include_living_owner_tod is only valid for the probate record type",
+        raise ScraperCreateRefusal(
+            "invalid_tod_toggle",
+            "include_living_owner_tod is only valid for the probate record type",
         )
 
 
@@ -73,8 +86,49 @@ def _validate_tod_toggle(record_type: str, include_living_owner_tod: bool | None
 _COUNT_LABEL = re.compile(r"\d{1,7}(?:[.,]\d{1,3})*K?\+")
 
 
+# The public routes read the database at most once a minute per process: their sources change
+# hourly (sample) or on the canary's schedule (connectors), and anonymous traffic must not
+# become one database connection per request (R1b, Codex 2026-12-12). get_db opens its
+# connection on first use, so a cache hit, or a caller waiting for the one load, holds none.
+_PUBLIC_TTL_S = 60.0
+_PUBLIC_RETRY_S = 10.0
+_public_cache: dict[str, tuple[float, object]] = {}
+_public_failed_until: dict[str, float] = {}
+_public_locks: dict[str, asyncio.Lock] = {}
+
+
+async def _cached_public(name: str, load):
+    """``await load()`` at most once per _PUBLIC_TTL_S per process; concurrent callers wait for
+    the one load. A failed load serves the last good value for _PUBLIC_RETRY_S more; with none,
+    that caller gets the error and later ones a 503 for _PUBLIC_RETRY_S instead of each
+    retrying the database."""
+    hit = _public_cache.get(name)
+    if hit is not None and hit[0] > time.monotonic():
+        return hit[1]
+    async with _public_locks.setdefault(name, asyncio.Lock()):
+        now = time.monotonic()
+        hit = _public_cache.get(name)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+        if hit is None and _public_failed_until.get(name, 0.0) > now:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "Temporarily unavailable. Please try again shortly.",
+                                headers={"Retry-After": str(int(_PUBLIC_RETRY_S))})
+        try:
+            value = await load()
+        except Exception:
+            failed = time.monotonic()  # the pause starts when the load gave up, not began
+            if hit is not None:  # stale beats an error page; retried after _PUBLIC_RETRY_S
+                _public_cache[name] = (failed + _PUBLIC_RETRY_S, hit[1])
+                return hit[1]
+            _public_failed_until[name] = failed + _PUBLIC_RETRY_S
+            raise
+        _public_cache[name] = (time.monotonic() + _PUBLIC_TTL_S, value)
+        return value
+
+
 @router.get("/sample")
-async def sample_records(db: AsyncSession = Depends(get_db)) -> dict:
+async def sample_records(db: AsyncSession = Depends(get_db, scope="function")) -> dict:
     """Public endpoint: returns precomputed, sanitized sample records.
 
     Reads ONLY the public_sample_cache singleton (refreshed hourly by the
@@ -90,10 +144,13 @@ async def sample_records(db: AsyncSession = Depends(get_db)) -> dict:
 
     from src.workers.scheduler_helpers.public_cache import example_sample_records
 
-    row = await db.execute(
-        text("SELECT payload FROM public.public_sample_cache WHERE id = 1")
-    )
-    cached = row.scalar_one_or_none()
+    async def load():
+        row = await db.execute(
+            text("SELECT payload FROM public.public_sample_cache WHERE id = 1")
+        )
+        return row.scalar_one_or_none()
+
+    cached = await _cached_public("sample", load)
     # asyncpg may hand back jsonb as a dict or a JSON string depending on codecs;
     # normalize both. An unwarmed or malformed cache yields the zero stats.
     try:
@@ -181,18 +238,17 @@ async def _validate_connector_supports(
     )
     connectors = result.scalars().all()
     if not connectors:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"No active connector found for {county}, {state}",
+        raise ScraperCreateRefusal(
+            "connector_unavailable", f"No active connector found for {county}, {state}"
         )
     supported_types = []
     for c in connectors:
         supported_types.extend(c.record_types)
     if record_type not in supported_types:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Record type '{record_type}' not supported for {county}, {state}. "
-                   f"Supported: {list(set(supported_types))}",
+        raise ScraperCreateRefusal(
+            "record_type_unsupported",
+            f"Record type '{record_type}' not supported for {county}, {state}. "
+            f"Supported: {list(set(supported_types))}",
         )
 
 
@@ -207,18 +263,18 @@ def _validate_doc_types(
     """
     from src.scrapers.doc_types import validate_selection
     if record_type != "pre_foreclosure":
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="doc_types is only valid for the pre_foreclosure record type",
+        raise ScraperCreateRefusal(
+            "invalid_doc_types", "doc_types is only valid for the pre_foreclosure record type"
         )
     ok, err = validate_selection(county, state, doc_types)
     if not ok:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=err)
+        raise ScraperCreateRefusal("invalid_doc_types", err)
 
 
 def _enforce_plan_feature_gates(
     current_user,
     *,
+    plan: str | None = None,
     has_webhook: bool = False,
     has_dialer: bool = False,
     skip_tracing: bool = False,
@@ -242,7 +298,8 @@ def _enforce_plan_feature_gates(
     other thing that arrives unstructured is a failed payment. These refusals are
     plan limits and have to offer "Upgrade plan".
     """
-    plan = normalize_plan(current_user.plan)
+    # ``plan`` overrides the stored plan (the public API passes the plan in force).
+    plan = normalize_plan(plan if plan is not None else current_user.plan)
     problems: list[Violation] = []
 
     # Phase 5: the dialer push is a second outbound destination that POSTs lead
@@ -282,6 +339,11 @@ async def _build_scraper_config(
     current_user,
     body: ScraperConfigCreate,
     request: Request,
+    *,
+    plan: str | None = None,
+    require_enforcement: bool = False,
+    idempotency_key: str | None = None,
+    request_fingerprint: str | None = None,
 ) -> ScraperConfig:
     """Validate the payload (connector/record-type, entitlements, doc-types, plan
     gates) via the shared helpers and persist a ScraperConfig, then return it
@@ -293,6 +355,13 @@ async def _build_scraper_config(
     ``frequency == "manual"`` (see scheduler_helpers/dispatch.py), so a manual config
     is visible but never fires on the beat. "active" = visible/usable; "frequency" =
     recurrence — the two are independent.
+
+    The keyword options are the public API's (POST /api/v1/scrapers): ``plan`` is the
+    plan in force at the request, ``require_enforcement`` refuses entitlement
+    violations even in audit mode, and the idempotency pair is stored on the row
+    (migration 194), so a concurrent twin with the same key fails its insert on
+    uq_scraper_configs_user_idempotency_key; the caller replays it. The dashboard
+    passes none of them.
     """
     await _validate_connector_supports(db, body.county, body.state, body.record_type)
 
@@ -305,6 +374,8 @@ async def _build_scraper_config(
         counties={body.county},
         record_types={body.record_type},
         context="create_scraper",
+        plan=plan,
+        require_enforcement=require_enforcement,
     )
 
     # None = legacy/full output (no validation needed).
@@ -320,6 +391,7 @@ async def _build_scraper_config(
 
     _enforce_plan_feature_gates(
         current_user,
+        plan=plan,
         # A native dialer connector (dialer_type, e.g. phoneburner) pushes lead PII
         # even without a dialer_webhook_url, so it is gated like the webhooks (Codex)
         # — otherwise a non-Business user could save a config the worker then refuses
@@ -367,6 +439,8 @@ async def _build_scraper_config(
         doc_types=body.doc_types,  # Phase 2b: None = legacy/full output
         include_living_owner_tod=eff_include_living_owner_tod,  # Phase 3
         active=True,  # visible/usable; recurrence is governed by schedule.frequency
+        idempotency_key=idempotency_key,
+        request_fingerprint=request_fingerprint,
     )
     db.add(config)
     await db.flush()
@@ -397,15 +471,17 @@ async def create_scraper(
     dispatcher skips frequency="manual")."""
     await rate_limit(request, zone="writes", identifier=current_user.id)  # audit #3 S3-09
     config = await _build_scraper_config(db, current_user, body, request)
+    await db.commit()  # before the history says it happened
     _audit_config(request, "scraper_created", current_user.id, config)
     return ScraperConfigResponse.model_validate(config)
 
 
 @router.get("/connectors", response_model=list[ConnectorResponse])
 async def list_connectors(
+    request: Request,
     include_all: bool = False,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> list[ConnectorResponse]:
     """Return county connectors for the frontend county picker.
 
@@ -432,8 +508,13 @@ async def list_connectors(
     ADMIN-ONLY (audit 2026-09-25, C-1): it named every broken county to any
     anonymous caller. The default picker view stays public.
     """
-    if include_all:
-        await require_admin(await get_auth_context(credentials, db))
+    if include_all:  # admin view: request-aware auth, never cached
+        await require_admin(await get_auth_context(credentials, db, request=request))
+        return await _connector_list(db, include_all=True)
+    return await _cached_public("connectors", lambda: _connector_list(db, include_all=False))
+
+
+async def _connector_list(db: AsyncSession, include_all: bool) -> list[ConnectorResponse]:
     query = select(CountyConnector).where(CountyConnector.active)
     if not include_all:
         query = query.where(
@@ -521,7 +602,7 @@ async def delete_scraper(
     # what makes this a delete: without it, a scraper deleted while paused came
     # back after the next upgrade and was scraped and billed (UX audit F-043).
     config.paused_reason = None
-    await db.flush()
+    await db.commit()  # before the history says it happened
     # M7: scraper-config changes were unaudited (audit checklist finding).
     audit_log(
         request, "scraper_deleted", current_user.id,
@@ -886,6 +967,7 @@ async def update_scraper(
     config.include_living_owner_tod = eff_include_living_owner_tod
     await db.flush()
     await db.refresh(config)
+    await db.commit()  # before the history says it happened
 
     audit_log(request, "scraper_updated", current_user.id, audit_detail)
     return ScraperConfigResponse.model_validate(config)
@@ -978,6 +1060,7 @@ async def set_scraper_csv_layout(
     config.deliver = new_deliver
     await db.flush()
     await db.refresh(config)
+    await db.commit()  # before the history says it happened
 
     # Log allowlisted layout values only, never the deliver dict (it carries secrets)
     # and never an unexpected stored string (Codex P3).
@@ -1002,7 +1085,7 @@ async def set_scraper_csv_layout(
 async def create_connector(
     body: ConnectorCreate,
     current_user: CurrentUser,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> ConnectorResponse:
     """Add a new county connector. Agency plan only.
 
@@ -1147,9 +1230,13 @@ async def replay_dialer_push(
     job_id: str,
     current_user: CurrentUser,
     request: Request,
+    include_unknown: bool = False,
     db: AsyncSession = Depends(get_rls_db),
 ) -> dict:
     """Re-queue FAILED native-dialer (outbox) deliveries for a job.
+
+    ``include_unknown`` also re-sends contacts whose worker died mid-send, which may
+    already be in the dialer: off unless asked for.
 
     Native bulk-less dialers (e.g. PhoneBurner) deliver one contact per POST, so a
     job can finish with some contacts failed (rate-limit/401/outage). This resets
@@ -1187,14 +1274,17 @@ async def replay_dialer_push(
             .where(
                 DialerDelivery.job_id == job_id,
                 DialerDelivery.user_id == current_user.id,
-                DialerDelivery.status == "failed",
+                DialerDelivery.status.in_(
+                    ("failed", "unknown") if include_unknown else ("failed",)),
             )
-            .values(status="pending", last_error=None)
+            .values(status="pending", last_error=None, touched_at=func.now())
         )
     ).rowcount
     await db.commit()
     reset = int(reset or 0)
     if reset:
         from src.workers.dialer_outbox import process_dialer_outbox
-        process_dialer_outbox.delay(job_id)
+        # Not publish(): the rows are already committed as pending, and the sweep takes
+        # 30 minutes to find them, so this waits out the broker's retries off the loop.
+        await publish_durable(lambda: process_dialer_outbox.delay(job_id))
     return {"job_id": job_id, "replayed": reset}

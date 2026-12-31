@@ -23,6 +23,7 @@ from typing import Any
 
 from sqlalchemy import text as _sa_text
 
+from src.config.constants import NTS_SOURCES_WITHOUT_AMOUNT
 from src.utils.logger import setup_logger
 from src.workers.tasks_helpers.dedup import (
     _GROUP_COLUMNS,
@@ -37,6 +38,10 @@ _logger = setup_logger("workers.trustee_sale_finalize")
 
 class TrusteeSaleFinalizeError(RuntimeError):
     """A trustee_sale job could not be fully populated with auction data."""
+
+
+# A blank amount worth an alert: one from a source that does publish amounts.
+_UNEXPECTED_NULL = "COALESCE(enrichment_data->'nts'->>'source', '') <> ALL(:no_amount)"
 
 
 def _nts_update_params(row_id: Any, src: dict) -> dict:
@@ -262,19 +267,19 @@ def finalize_trustee_sale_job(db, job_id: str, user_id: Any) -> int:
         _sa_text(
             "SELECT id, nts_notice_id FROM results "
             "WHERE job_id = :jid AND user_id = CAST(:uid AS uuid) "
-            "AND is_duplicate = false AND default_amount IS NULL "
+            f"AND is_duplicate = false AND default_amount IS NULL AND {_UNEXPECTED_NULL} "
             "ORDER BY created_at LIMIT 5"
         ),
-        {"jid": job_id, "uid": str(user_id)},
+        {"jid": job_id, "uid": str(user_id), "no_amount": sorted(NTS_SOURCES_WITHOUT_AMOUNT)},
     ).fetchall()
     if null_amounts:
         total_null = db.execute(
             _sa_text(
                 "SELECT count(*) FROM results WHERE job_id = :jid "
                 "AND user_id = CAST(:uid AS uuid) AND is_duplicate = false "
-                "AND default_amount IS NULL"
+                f"AND default_amount IS NULL AND {_UNEXPECTED_NULL}"
             ),
-            {"jid": job_id, "uid": str(user_id)},
+            {"jid": job_id, "uid": str(user_id), "no_amount": sorted(NTS_SOURCES_WITHOUT_AMOUNT)},
         ).scalar() or 0
         scope = db.execute(
             _sa_text(

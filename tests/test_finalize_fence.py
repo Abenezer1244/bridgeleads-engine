@@ -64,8 +64,9 @@ def run(starter_user, scraper_config):
         s.execute(text("UPDATE jobs SET status = 'enriching' WHERE id = :j"), {"j": job_id})
         s.execute(text(
             "INSERT INTO delivered_records (id, user_id, dedup_hash, first_result_id, "
-            "first_job_id, first_delivered_at) SELECT gen_random_uuid(), user_id, "
-            "dedup_hash, id, job_id, now() FROM results WHERE job_id = :j"), {"j": job_id})
+            "first_job_id, first_delivered_at, record_type) SELECT gen_random_uuid(), "
+            "user_id, dedup_hash, id, job_id, now(), :rt FROM results WHERE job_id = :j"),
+            {"j": job_id, "rt": scraper_config.record_type})
         s.commit()
     return {"job_id": job_id, "user_id": user_id, "config_id": config_id, "a": a}
 
@@ -73,9 +74,11 @@ def run(starter_user, scraper_config):
 def _requeue(run, observed: AttemptToken, observed_status="enriching") -> bool:
     """The watchdog's own guarded re-queue of the attempt it observed."""
     with SyncSessionLocal() as b:
+        beat = b.get(Job, run["job_id"]).last_heartbeat_at
         seen = _Candidate(id=run["job_id"], status=observed_status,
                           retry_count=observed.retry_count, started_at=observed.started_at,
-                          user_id=str(run["user_id"]), scraper_config_id=str(run["config_id"]))
+                          user_id=str(run["user_id"]), scraper_config_id=str(run["config_id"]),
+                          last_heartbeat_at=beat)
         return _recovery_cas(b, seen, status="pending", started_at=None,
                              retry_count=observed.retry_count + 1, records_found=None,
                              last_heartbeat_at=None)
@@ -203,6 +206,9 @@ def test_every_re_pend_increments_retry_count_so_tokens_never_repeat(run):
     with SyncSessionLocal() as s:
         job = s.get(Job, run["job_id"])
         assert _retry_scrape_job(s, job, run["job_id"], b, max_retries=3, backoffs=(1,)) is not None
+        # The backoff (plus up to 60s jitter) must be over before the retry can claim.
+        s.execute(text("UPDATE jobs SET next_retry_at = now() WHERE id = :j"), {"j": run["job_id"]})
+        s.commit()
         c = claim_attempt(s, run["job_id"])
     assert len({a.retry_count, b.retry_count, c.retry_count}) == 3
 
@@ -539,17 +545,19 @@ def test_run_scrape_job_passes_the_whole_token_everywhere():
     from src.workers.tasks import run_scrape_job
 
     body = _live(inspect.getsource(run_scrape_job.__wrapped__))
-    assert "attempt_token = claim_attempt(db, job_id)" in body
+    assert "attempt_token = claim_attempt(db, job_id, user_id=_boot_user_id, cap=cap," in body
     assert "claim_job_for_attempt(" not in body
     assert "attempt_token.started_at" not in body and "attempt_started_at" not in body
     assert "finalize_billing_and_done(" in body
     assert "if _outcome.kind is not FinalizeKind.DONE:" in body
     # Everything after DONE (email, webhook, dialer) is below that return.
     tail = body[body.index("if _outcome.kind is not FinalizeKind.DONE:"):]
-    for effect in ("deliver_job_email", "emit_job_completed(", "r.publish("):
+    for effect in ("_queue_deliveries(", "emit_job_completed(", "_announce_done("):
         assert effect in tail
     # The completed notification goes out once, through the helper (UX 2d), never inline.
     assert tail.count("emit_job_completed(") == 1
+    # Nothing below may raise on a log line: the email and webhook are still to come.
+    assert "_publish_log(" not in tail and "r.publish(" not in tail
     assert '"job_completed"' not in body and "'job_completed'" not in body
 
 
@@ -604,11 +612,16 @@ def test_every_status_and_fail_write_in_run_scrape_job_carries_the_token():
     for call in fails + statuses:
         assert "expected_started_at=attempt_token" in call, call
     assert "DELETE FROM delivered_records" not in body
-    # Six fail-before-billing paths, each attempt-pinned (the fifth: the lead-qualification
-    # hold, 2026-10-25; the sixth: the post-enrichment privacy check, Phase 6 P5f).
-    assert body.count("release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)") == 6
-    cap = body[body.index("release_capped_dedup_claims(") - 400:body.index("release_capped_dedup_claims(")]
-    assert "attempt_state(db, job_id, _boot_user_id, attempt_token).owned" in cap
+    # Seven fail-before-billing paths, each attempt-pinned (the fifth: the lead-qualification
+    # hold, 2026-10-25; the sixth: the post-enrichment privacy check, Phase 6 P5f; the
+    # seventh: the Snohomish strict-qualification prep, phase 2b, 2026-11-30; another:
+    # a King run whose saved rows do not reconcile, 2026-12-26).
+    assert body.count("release_run_claims_if_owned(db, job_id, _boot_user_id, attempt_token)") == 7
+    # The cap opens with run_grant, which checks the token under the job row lock and holds
+    # it to the commit (test_run_plan_change: a replaced attempt changes no quota mark).
+    grant = body.index("run_grant(")
+    assert "attempt_token=attempt_token" in body[grant:grant + 200]
+    assert "db.commit()" not in body[grant:body.index("release_capped_dedup_claims(")]
 
 
 def test_an_unexplained_done_cas_miss_raises_and_releases_nothing(run, redis_client, monkeypatch):
@@ -868,6 +881,11 @@ def test_an_early_return_on_a_cancelled_job_hands_back_its_reservation_and_claim
 
 
 def test_an_early_return_on_a_lost_job_releases_nothing(rerun, monkeypatch):
+    from src.workers import tasks
+
+    # The loser is silent, as when the watchdog takes a job: a beat landing between the
+    # re-queue's read and its write rightly keeps the job, and this test is about losing it.
+    monkeypatch.setattr(tasks.HeartbeatThread, "start", lambda self, _started_at: self)
     box = {}
     _run_scrape_job_racing(rerun, monkeypatch, lambda: _requeue_live_claim(rerun, box))
 
@@ -902,3 +920,55 @@ def test_every_early_return_in_run_scrape_job_tells_terminal_from_lost():
         at = body.index(f"_set_status(db, job, {status}")
         tail = body[at:body.index("return", at)]
         assert "_after_missed_write()" in tail, status
+
+
+def test_billing_is_dated_after_the_wait_for_the_users_row(run, redis_client):
+    """S4-06 for settlement: a wait across the window's end must not bill the old window."""
+    import time
+
+    done: list = []
+    with SyncSessionLocal() as holder, SyncSessionLocal() as probe:
+        me = holder.execute(text("SELECT pg_backend_pid()")).scalar()
+        holder.execute(text("SELECT 1 FROM users WHERE id = CAST(:u AS uuid) FOR UPDATE"),
+                       {"u": run["user_id"]})
+        thread = threading.Thread(
+            target=lambda: done.append(_finalize(run, run["a"], redis_client)))
+        thread.start()
+        deadline = time.monotonic() + 10
+        blocked = False
+        while time.monotonic() < deadline and not blocked:
+            blocked = bool(probe.execute(text(
+                "SELECT count(*) FROM pg_stat_activity WHERE :me = ANY(pg_blocking_pids(pid))"),
+                {"me": me}).scalar())
+            probe.rollback()  # pg_stat_activity is a snapshot per transaction
+            time.sleep(0.05)
+        assert blocked, "finalization never waited for the users row"
+        released_at = probe.execute(text("SELECT clock_timestamp()")).scalar()
+        holder.commit()
+        thread.join(timeout=30)
+    assert done[0].kind is FinalizeKind.DONE
+    with SyncSessionLocal() as db:
+        assert db.get(Job, run["job_id"]).billing_applied_at > released_at
+
+
+def test_a_finished_run_is_announced_even_when_redis_is_gone(run, monkeypatch):
+    """The email and webhook are queued after this: it must not raise, and what it can
+    still save (the job log) is saved."""
+    import redis
+
+    from src.workers.tasks import _announce_done, _log_after_done
+
+    class _Gone:
+        def publish(self, *args):
+            raise redis.exceptions.ConnectionError("gone")
+
+    with SyncSessionLocal() as db:
+        user = db.get(User, run["user_id"])
+        user.records_used, user.records_limit = 12, 10
+        db.commit()
+        _announce_done(db, _Gone(), run["job_id"], user, 2, None)
+        _log_after_done(db, _Gone(), run["job_id"], "info", "still going")
+        messages = list(db.execute(text("SELECT message FROM job_logs WHERE job_id = :j"),
+                                   {"j": run["job_id"]}).scalars())
+    assert any("exceeded by 2 records" in m for m in messages)
+    assert "still going" in messages and len(messages) == 3

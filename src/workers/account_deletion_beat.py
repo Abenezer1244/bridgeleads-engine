@@ -326,13 +326,14 @@ def _tombstone(db, uid: str, deletion_id: str, token) -> None:
     user.email = f"deleted+{uid}@invalid"
     for col in ("name", "first_name", "last_name", "timezone", "api_key_hash",
                 "mfa_secret_encrypted", "mfa_enrolled_at", "mfa_last_totp_counter",
-                "referral_code"):
+                "referral_code", "verified_from_pending_id"):
         setattr(user, col, None)
     user.mfa_enabled = False
     user.is_admin = False
     user.notification_prefs = {}
     user.password_hash = hash_password(secrets.token_urlsafe(32))
     user.revoked_at = datetime.now(UTC)
+    user.credential_generation = User.credential_generation + 1
     db.flush()
     if not db.execute(text(
             "SELECT 1 FROM account_deletions WHERE id = :d AND status = 'purging' "

@@ -4,6 +4,7 @@ from celery import Celery
 from kombu import Exchange, Queue
 
 from src.config import settings
+from src.config.constants import RUN_SCRAPE_TIME_LIMIT_S, SCRAPE_TRANSIENT_BACKOFF_SECONDS
 from src.config.stripe_client import configure_stripe
 
 # Every Stripe call a worker makes (skip-trace metering, trial expiry) gets the
@@ -19,6 +20,8 @@ app = Celery(
         "src.workers.scheduler",
         "src.workers.skip_trace_dispatcher",
         "src.workers.webhook_delivery",
+        # Customer webhooks (Public API): two BEAT tasks and the sender.
+        "src.workers.webhooks",
         "src.workers.tracerfy_ingest",
         # Piece 2 batch scrape: the worker MUST import this or `dispatch_batch_run`
         # (enqueued by POST /batches) is an unregistered task and gets dropped —
@@ -46,6 +49,8 @@ app = Celery(
         "src.workers.mailing_recovery",
         # Deferred King tax owner-name recovery: a BEAT task, same trap as above.
         "src.workers.owner_recovery",
+        # Ends King lookups no sweep ever answered: a BEAT task, same trap as above.
+        "src.workers.king_lookup_deadline",
         # Asotin per-parcel tax crawl (pacs_tax_status): a BEAT task, same trap.
         "src.workers.pacs_tax_crawler",
         # King code-violation owner-name recovery: a BEAT task, same trap as above.
@@ -56,6 +61,8 @@ app = Celery(
         "src.workers.pierce_cv_owner_recovery",
         # Late delivery of held code violations a sweep completed: a BEAT task, same trap.
         "src.workers.cv_late_delivery",
+        # Snohomish shadow owner evidence: queued by tasks.py after each Snohomish run.
+        "src.workers.snohomish_owner_evidence",
         # Contact-lookup action worker (Phase 1b-2): lookup_contacts is published by
         # the confirm endpoint and re-published by the action reconciler. Same trap.
         "src.workers.contact_lookup_action",
@@ -124,6 +131,9 @@ app.conf.task_queues = (
     Queue("scrape-priority", _default, routing_key="scrape-priority"),
     Queue("scrape", _default, routing_key="scrape"),
     Queue("enrichment", _default, routing_key="enrichment"),
+    # Customer endpoints decide how long these take, so they never share a worker with the
+    # beat tasks: run one with WORKER_QUEUES=webhooks before enabling PUBLIC_API_ENABLED.
+    Queue("webhooks", _default, routing_key="webhooks"),
 )
 app.conf.task_default_queue = "celery"
 
@@ -134,6 +144,7 @@ app.conf.task_routes = {
     "src.workers.skip_trace_dispatcher.*": {"queue": "celery"},
     "src.workers.webhook_delivery.*": {"queue": "celery"},
     "src.workers.tracerfy_ingest.*": {"queue": "enrichment"},
+    "src.workers.webhooks.send_webhook": {"queue": "webhooks"},
 }
 
 app.conf.update(
@@ -154,7 +165,25 @@ app.conf.update(
     # file handles + RAM and prevents a slow memory creep that
     # ends in OOM on long-running Railway deploys.
     worker_max_tasks_per_child=25,
+    # Nothing reads task results. Storing them made every API publish also SUBSCRIBE
+    # on the result backend (one connection per publishing thread, never read).
+    task_ignore_result=True,
 )
+
+# With acks_late, Redis hands an unacked task to another worker once the visibility
+# timeout passes, even while the first one still runs it. The clock starts at
+# delivery, so it must outlast the longest wait plus run: a scrape retry reserved
+# with its countdown (largest backoff + 60 s jitter) and then run to the hard limit,
+# plus margin. Every worker and beat must share this value (one Redis DB, one
+# unacked set). Cost: a task lost with its worker is redelivered only after it.
+VISIBILITY_TIMEOUT_S = RUN_SCRAPE_TIME_LIMIT_S + max(SCRAPE_TRANSIENT_BACKOFF_SECONDS) + 60 + 600
+app.conf.broker_transport_options = {
+    "visibility_timeout": VISIBILITY_TIMEOUT_S,
+    "socket_timeout": settings.BROKER_SOCKET_TIMEOUT_S,
+    "socket_connect_timeout": settings.BROKER_SOCKET_TIMEOUT_S,
+}
+app.conf.redis_socket_timeout = settings.BROKER_SOCKET_TIMEOUT_S
+app.conf.redis_socket_connect_timeout = settings.BROKER_SOCKET_TIMEOUT_S
 
 
 # ─── SSRF allowlist bootstrap ────────────────────────────────────────────────
@@ -170,6 +199,7 @@ from celery.signals import (  # noqa: E402
     after_setup_task_logger,
     beat_init,
     celeryd_init,
+    heartbeat_sent,
     worker_process_init,
     worker_ready,
 )
@@ -228,6 +258,39 @@ def _reset_inherited_db_pool(**_kwargs) -> None:
 
 
 @worker_ready.connect
+def _warm_snohomish_owner_index(sender=None, **_kwargs) -> None:
+    """Warm this container's Snohomish owner index in the background.
+
+    Each worker replica has its own /tmp, so each container builds its own copy once
+    (its pool processes share it). The run path only reads a published index, so a cold
+    container would otherwise answer "owner unavailable" until its first Snohomish run's
+    backfill. Best-effort and non-blocking: boot never waits on the county download."""
+    import logging
+
+    try:
+        from src.scrapers.enrichment.snohomish_owner_roll import warm_in_background
+
+        warm_in_background()
+    except Exception as exc:  # noqa: BLE001 -- defensive; never block worker boot
+        logging.getLogger("worker.bootstrap").warning(
+            "Snohomish owner index warm not started: %s", type(exc).__name__
+        )
+
+
+@heartbeat_sent.connect
+def _reap_finished_children(sender=None, **_kwargs) -> None:
+    """Reap the finished owner-index warm process (and any other finished
+    multiprocessing child) from the worker parent, so it never lingers as a zombie.
+    Fires every few seconds in the parent; cheap when there is nothing to reap."""
+    import multiprocessing
+
+    try:
+        multiprocessing.active_children()
+    except Exception:  # noqa: BLE001,S110 -- best-effort housekeeping on the heartbeat
+        pass
+
+
+@worker_ready.connect
 def _bootstrap_ssrf_allowlist(sender=None, **_kwargs) -> None:
     """Register all active connector domains with the SSRF allowlist.
 
@@ -238,16 +301,15 @@ def _bootstrap_ssrf_allowlist(sender=None, **_kwargs) -> None:
     """
     import logging
 
-    # BACKLOG §4: API_BASE_URL is required in production so delivery emails mint
-    # revocable app download-token links instead of the broken R2/S3 presign
-    # fallback (which 401s). _delivery_download_url() hard-fails the delivery if
-    # it is missing; surface the misconfig at BOOT — before the first delivery
-    # job — so env drift is caught immediately rather than per-job.
-    if settings.ENVIRONMENT.strip().lower() == "production" and not settings.API_BASE_URL:
+    # BACKLOG §4: API_BASE_URL is required so delivery emails mint revocable app
+    # download-token links; there is no storage-presign fallback in any
+    # environment. _delivery_download_url() hard-fails the delivery if it is
+    # missing; surface the misconfig at BOOT — before the first delivery job — so
+    # env drift is caught immediately rather than per-job.
+    if not settings.API_BASE_URL:
         logging.getLogger("worker.bootstrap").error(
-            "API_BASE_URL is UNSET in production — delivery emails/webhooks "
-            "will FAIL (the R2/S3 presign fallback is broken). Set API_BASE_URL "
-            "on the worker service."
+            "API_BASE_URL is UNSET — delivery emails/webhooks will FAIL. Set "
+            "API_BASE_URL on the worker service."
         )
 
     # Fail fast at boot if field encryption is misconfigured (production/strict with

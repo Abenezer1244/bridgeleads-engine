@@ -51,12 +51,18 @@ def _jti_of(refresh_token: str) -> str:
 
 
 async def _lapse_grace(refresh_token: str) -> None:
-    """Drop the replay-grace entry, i.e. fast-forward past the window."""
+    """Fast-forward past the window: drop the replay-grace entry, and age the
+    consumption by as much, as real time would."""
     from src.api.middleware.auth_hardening import TokenBlacklist, _get_redis
 
-    await _get_redis().delete(
-        f"{TokenBlacklist._REPLAY_PREFIX}{_jti_of(refresh_token)}"
-    )
+    r = _get_redis()
+    jti = _jti_of(refresh_token)
+    await r.delete(f"{TokenBlacklist._REPLAY_PREFIX}{jti}")
+    key = f"{TokenBlacklist._KEY_PREFIX}{jti}"
+    consumed = await TokenBlacklist.consumed_at(jti)
+    if consumed is not None:
+        aged = consumed - TokenBlacklist.REPLAY_GRACE_SECONDS
+        await r.set(key, f"c:{aged}", keepttl=True)
 
 
 async def test_expired_access_token_401s_but_refresh_still_recovers_the_session(

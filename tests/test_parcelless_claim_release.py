@@ -51,7 +51,8 @@ async def _row(db, user, jid, *, h, parcel=None, prop=None, mail=None, claim=Tru
     if claim:
         db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=user.id, dedup_hash=h,
                                first_result_id=rid, first_job_id=jid,
-                               parcel_id=claim_parcel, property_address=None))
+                               parcel_id=claim_parcel, property_address=None,
+                               record_type="probate"))            # every _config's type
         await db.commit()
     return rid
 

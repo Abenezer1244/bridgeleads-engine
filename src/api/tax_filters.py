@@ -69,6 +69,10 @@ TAX_CAP_EXEMPT_SOURCES = frozenset({
     # Cowlitz — the same kind of list (taxes from 2023 or earlier, RCW 84.64): the cap
     # would hide every row. Owner decision 2026-11-15 (build from the 13-parcel list).
     "cowlitz_county_tax_foreclosure",
+    # Asotin — each row is what the county's page says the parcel owes, re-read within
+    # 10 days (pacs_tax_crawler), so its oldest unpaid year is not an age signal. The cap
+    # hid 82 of 111 parcels. Owner decision 2026-12-31.
+    "asotin_pacs_tax",
 })
 
 # Bind-parameter name for the raw-SQL twin (tax_cap_sql). Callers bind this to

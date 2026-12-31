@@ -41,8 +41,10 @@ def test_the_backup_leaves_out_a_withheld_lead(s, tmp_path):  # noqa: F811
             "'normal', 'queued')"), {"j": job, "r": rid, "u": uid, "f": first, "l": last})
         s.execute(text(
             "INSERT INTO delivered_records (id, user_id, dedup_hash, first_result_id, "
-            "first_job_id, parcel_id, property_address) "
-            "VALUES (gen_random_uuid(), :u, :h, :r, :j, '1111111111', '1 TEST ST')"),
+            "first_job_id, parcel_id, property_address, record_type) "
+            "VALUES (gen_random_uuid(), :u, :h, :r, :j, '1111111111', '1 TEST ST', "
+            "(SELECT sc.record_type FROM jobs j JOIN scraper_configs sc "
+            "ON sc.id = j.scraper_config_id AND sc.user_id = j.user_id WHERE j.id = :j))"),
             {"u": uid, "h": uuid.uuid4().hex, "r": rid, "j": job})
     _withhold(s, withheld)
     backup = tmp_path / "backup.json"

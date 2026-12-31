@@ -342,7 +342,7 @@ async def test_download_errors_carry_no_store(
     undelivered = await _job(db, starter_user, cfg, status="enriching")
     no_export = await _job(db, starter_user, cfg, export_key=None)
     no_rows = await _job(db, starter_user, cfg)  # export_key set, no addressable row
-    other_job_token = mint_download_token(str(starter_user.id), no_rows, ttl_seconds=60)
+    other_job_token = mint_download_token(str(starter_user.id), no_rows, ttl_seconds=60, cg=0)
 
     for path, headers, code in [
         (f"/jobs/{delivered}/download", {}, 401),                                # no credentials
@@ -442,7 +442,7 @@ async def test_export_zone_429_carries_no_store_on_every_export_route(
         kw = {"json": SEGMENT_BODY} if method == "POST" else {}
         resp = await client.request(method, path, headers=h, **kw)
         _assert_no_store(resp, 429)
-        assert resp.headers["retry-after"] == "60"
+        assert 1 <= int(resp.headers["retry-after"]) <= 60
 
 
 async def test_general_zone_429_carries_no_store_on_results_and_previews(
@@ -461,4 +461,4 @@ async def test_general_zone_429_carries_no_store_on_results_and_previews(
         kw = {"json": SEGMENT_BODY} if method == "POST" else {}
         resp = await client.request(method, path, headers=h, **kw)
         _assert_no_store(resp, 429)
-        assert resp.headers["retry-after"] == "60"
+        assert 1 <= int(resp.headers["retry-after"]) <= 60

@@ -46,6 +46,10 @@ _EXEMPT = frozenset({
     ("POST", "/auth/mfa/enable"),
     ("POST", "/auth/mfa/disable"),
     ("DELETE", "/auth/api-key"),
+    ("GET", "/auth/api-keys"),
+    ("DELETE", "/auth/api-keys/{key_id}"),
+    ("GET", "/auth/webhook-endpoints"),
+    ("DELETE", "/auth/webhook-endpoints/{endpoint_id}"),
     ("GET", "/auth/security-events"),
     # Privacy rights.
     ("POST", "/auth/account/delete"),

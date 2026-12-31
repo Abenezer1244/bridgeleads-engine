@@ -12,17 +12,13 @@ from src.config.constants import (
     ZOMBIE_UNSTARTED_MINUTES,
 )
 from src.utils.logger import setup_logger
+from src.workers.scheduler_helpers import type_health as th
+from src.workers.scheduler_helpers.batch import BATCH_HARD_FORCE_MINUTES, BATCH_LEASE_MINUTES
 
 _logger = setup_logger("worker.scheduler")
 
-# Cap how many stuck jobs one watchdog tick re-delivers. Without a bound, a large
-# orphan burst (the prod incident was 105) or a sustained worker backlog would
-# re-`delay()` EVERY matching row on EVERY 5-min tick — the CAS dedupes execution,
-# but the broker queue depth / Redis memory are not deduped, so unbounded
-# re-delivery is an amplification vector. 500 drains the known incident in one
-# tick with headroom; anything beyond is picked up (oldest-first) over the next
-# few cycles since the rows persist until claimed.
-_WATCHDOG_REDELIVER_LIMIT = 500
+# Dead runs re-queued in one watchdog tick.
+_WATCHDOG_REQUEUE_LIMIT = 500
 
 # Lag-aware canary: historical fallback windows as (days_ago_start, days_ago_end).
 # When the current-week probe returns 0 records for a NON-healthy connector, we
@@ -70,6 +66,7 @@ class _Candidate(NamedTuple):
     started_at: "datetime | None"
     user_id: str
     scraper_config_id: str
+    last_heartbeat_at: "datetime | None"
 
 
 def _recovery_cas(db, job: _Candidate, **values) -> bool:
@@ -89,8 +86,8 @@ def _recovery_cas(db, job: _Candidate, **values) -> bool:
     problem: it could stamp `failed` over a `done` the worker had just committed,
     on a job the customer had already been charged for and could already download.
 
-    So every recovery write is now a conditional UPDATE guarded on the three facts
-    that identify the row AS OBSERVED:
+    So every recovery write is now a conditional UPDATE guarded on the facts that
+    identify the row AS OBSERVED:
 
       * ``status``      — a terminal transition (cancel, done, fail) breaks it, and
                           so does another tick having already re-queued the row.
@@ -98,6 +95,8 @@ def _recovery_cas(db, job: _Candidate, **values) -> bool:
                           since the SELECT has a different (or NULL) value, so a
                           stale decision can never land on the live attempt.
       * ``retry_count`` — two watchdog ticks racing cannot both burn a retry.
+      * ``last_heartbeat_at`` — a worker that was only slow and beat again since the
+                          SELECT is alive: its job is not re-queued or failed.
 
     ``job`` is a frozen ``_Candidate``, never an ORM instance — see that class for
     why the difference is load-bearing rather than stylistic.
@@ -117,6 +116,7 @@ def _recovery_cas(db, job: _Candidate, **values) -> bool:
         # IS NULL rather than `= NULL` for a zombie that never recorded an attempt.
         Job.started_at.is_(None) if job.started_at is None
         else Job.started_at == job.started_at,
+        Job.last_heartbeat_at.is_not_distinct_from(job.last_heartbeat_at),
     ]
     try:
         rowcount = db.execute(_sa_update(Job).where(*where).values(**values)).rowcount
@@ -164,11 +164,11 @@ def _watchdog_stuck_jobs_impl() -> None:
     taken from the SELECT can only land on a row that has not changed since. See
     that helper for what the guard covers and the cancel-resurrection bug it closes.
     """
-    from sqlalchemy import and_, or_, select
+    from sqlalchemy import and_, func, or_, select
 
     from src.db.models import Job
     from src.db.session import system_sync_session
-    from src.workers.tasks import run_scrape_job
+    from src.workers.scheduler_helpers.dispatch import redeliver
 
     now = datetime.now(UTC)
     # A live worker beats every ~60s; 15min of silence = the worker is genuinely
@@ -195,98 +195,57 @@ def _watchdog_stuck_jobs_impl() -> None:
             _Candidate(*row) for row in db.execute(
             select(
                 Job.id, Job.status, Job.retry_count, Job.started_at,
-                Job.user_id, Job.scraper_config_id,
+                Job.user_id, Job.scraper_config_id, Job.last_heartbeat_at,
             ).where(
+                Job.status.in_(STUCK_CHECK_STATUSES),
                 or_(
+                    # Heartbeat present and STALE → worker genuinely gone.
+                    # A live worker beats every ~60s, so a healthy long
+                    # job never matches this no matter its total runtime.
+                    Job.last_heartbeat_at < heartbeat_cutoff,
+                    # No heartbeat yet (pre-deploy / not-yet-beat): fall
+                    # back to the conservative started_at cutoff (>65min
+                    # Celery hard limit) so a live long job is never
+                    # falsely re-queued. NULL started_at is the zombie
+                    # case below, not this one.
                     and_(
-                        Job.status.in_(STUCK_CHECK_STATUSES),
-                        or_(
-                            # Heartbeat present and STALE → worker genuinely gone.
-                            # A live worker beats every ~60s, so a healthy long
-                            # job never matches this no matter its total runtime.
-                            Job.last_heartbeat_at < heartbeat_cutoff,
-                            # No heartbeat yet (pre-deploy / not-yet-beat): fall
-                            # back to the conservative started_at cutoff (>65min
-                            # Celery hard limit) so a live long job is never
-                            # falsely re-queued. NULL started_at is the zombie
-                            # case below, not this one.
-                            and_(
-                                Job.last_heartbeat_at.is_(None),
-                                Job.started_at < stuck_cutoff,
-                            ),
-                            # Zombie: never got a started_at, but was created
-                            # more than 10 minutes ago. A legitimate job goes
-                            # from pending → queued → probing within seconds.
-                            (Job.started_at.is_(None))
-                            & (Job.created_at < queued_cutoff),
-                        ),
+                        Job.last_heartbeat_at.is_(None),
+                        Job.started_at < stuck_cutoff,
                     ),
-                    # Stranded retry (Codex P2): a job a PRIOR watchdog cycle reset
-                    # to 'pending' whose re-enqueue failed (commit-before-delay +
-                    # broker hiccup). Fresh pending jobs (retry_count 0) are still
-                    # excluded — they may legitimately wait for capacity — but a
-                    # watchdog RETRY (retry_count > 0) sitting 'pending' too long was
-                    # likely stranded; re-pick it. Safe to re-enqueue: run_scrape_job's
-                    # atomic pending->queued claim dedupes if one is actually in flight.
-                    and_(
-                        Job.status == "pending",
-                        Job.retry_count > 0,
-                        Job.started_at.is_(None),
-                        Job.created_at < stuck_cutoff,
-                    ),
-                    # Orphaned fresh pending (enqueue-before-commit race): a job
-                    # whose Celery message was consumed before its row committed
-                    # 'pending' got rowcount=0 on the worker's atomic claim and
-                    # was stranded — OR a post-fix broker publish that failed
-                    # after commit-then-enqueue. retry_count==0 fresh pending is
-                    # normally EXCLUDED (it may legitimately wait for capacity),
-                    # but one created > 10 min ago that never got a started_at was
-                    # never claimed. Re-deliver it; the worker's atomic
-                    # pending->queued CAS dedupes if a worker is about to pick it
-                    # up. This is the backstop for the 105-orphan prod incident.
-                    and_(
-                        Job.status == "pending",
-                        Job.retry_count == 0,
-                        Job.started_at.is_(None),
-                        Job.created_at < queued_cutoff,
-                    ),
-                )
+                    # Zombie: never got a started_at, but was created
+                    # more than 10 minutes ago. A legitimate job goes
+                    # from pending → queued → probing within seconds.
+                    (Job.started_at.is_(None))
+                    & (Job.created_at < queued_cutoff),
+                ),
             )
             .order_by(Job.created_at.asc())
-            .limit(_WATCHDOG_REDELIVER_LIMIT)
+            .limit(_WATCHDOG_REQUEUE_LIMIT)
+            ).all()
+        ]
+        # Jobs left waiting: their message may be lost (a failed publish, one consumed
+        # before the row committed, a worker that died holding a retry's). Re-sent as they
+        # are: no attempt was made, so no retry is spent. Read apart from dead runs, which
+        # a shared oldest-first limit hid behind a backlog, and without a limit (one active
+        # job per config), so jobs already re-sent cannot hide one that was not.
+        waiting = [
+            (str(jid), retry_count) for jid, retry_count in db.execute(
+                select(Job.id, Job.retry_count)
+                .where(
+                    Job.status == "pending",
+                    Job.started_at.is_(None),
+                    # A backed-off retry counts from its due time, not its creation.
+                    func.coalesce(Job.next_retry_at, Job.created_at) < queued_cutoff,
+                )
+                .order_by(Job.created_at.asc())
             ).all()
         ]
 
-        requeued_ids: list[str] = []
+        requeued: list[tuple[str, int]] = []
         # M6: alert payloads queued here, dispatched only after the loop, and only
         # for rows whose guarded write actually landed.
         pending_alerts: list[tuple[str, str, str, str]] = []
         for job in stuck_jobs:
-            # A stranded retry (already 'pending' with retry_count>0, never started):
-            # a PRIOR cycle already counted this retry; its enqueue just didn't land.
-            # Re-deliver it WITHOUT bumping retry_count or failing on count — else,
-            # under broker/worker backlog where created_at stays old, every tick
-            # would burn a retry and fail the job before it ever ran (Codex P2). The
-            # atomic claim dedupes if a worker is actually about to pick it up.
-            if job.status == "pending" and job.retry_count > 0 and job.started_at is None:
-                requeued_ids.append(job.id)
-                _logger.warning(
-                    "Watchdog: re-enqueueing stranded retry job %s (attempt %d/3)",
-                    job.id, job.retry_count,
-                )
-                continue
-            # Orphaned fresh pending (enqueue-before-commit race / failed publish):
-            # re-deliver WITHOUT bumping retry_count — no scrape attempt was ever
-            # made, so this is delivery repair, not a retry. The atomic claim
-            # dedupes if a worker is concurrently picking it up.
-            if job.status == "pending" and job.retry_count == 0 and job.started_at is None:
-                requeued_ids.append(job.id)
-                _logger.warning(
-                    "Watchdog: re-delivering orphaned pending job %s "
-                    "(enqueue-before-commit race; no retry burned)",
-                    job.id,
-                )
-                continue
             if job.retry_count < 3:
                 stuck_minutes = (
                     int((datetime.now(UTC) - job.started_at).total_seconds() / 60)
@@ -330,7 +289,7 @@ def _watchdog_stuck_jobs_impl() -> None:
                     last_progress_at=None,
                 ):
                     continue
-                requeued_ids.append(job.id)
+                requeued.append((str(job.id), job.retry_count + 1))
                 _logger.warning(
                     "Watchdog: re-queued stuck job %s (attempt %d/3, stuck for %s min)",
                     job.id,
@@ -372,23 +331,11 @@ def _watchdog_stuck_jobs_impl() -> None:
     # first guarantees the worker sees 'pending' and can claim it (Codex P2).
     # _recovery_cas commits per job, so every id in this list is durably 'pending'.
     #
-    # Ids only reach this list when their guarded write FIRED, so the watchdog can
-    # no longer enqueue a job it did not actually re-queue. The two re-deliver
-    # branches above add ids without writing at all; if such a job was cancelled
-    # between the SELECT and here, the pending-only claim CAS makes the delivery a
-    # no-op, which is the behaviour that branch has always relied on.
-    #
-    # A per-job try/except keeps one broker failure from aborting the rest; anything
-    # that fails here stays committed 'pending' with retry_count>0 and is re-picked
-    # by the next cycle's stranded-retry branch above.
-    for jid in requeued_ids:
-        try:
-            run_scrape_job.delay(jid)
-        except Exception:  # noqa: BLE001 — committed 'pending'; re-picked next cycle
-            _logger.warning(
-                "watchdog: re-enqueue of %s failed (will re-pick next cycle)",
-                jid, exc_info=True,
-            )
+    # A re-queued id is here only because its guarded write fired. A waiting job cancelled
+    # since the SELECT is a no-op delivery (the claim is pending-only). A failed send
+    # stays 'pending' and is re-picked by a later tick.
+    redeliver(requeued)
+    redeliver(waiting)
 
     # M6: dispatch alerts only after the write durably landed (Codex P2) — never for
     # state that didn't commit, and never burning a cooldown on a fail that the CAS
@@ -398,6 +345,152 @@ def _watchdog_stuck_jobs_impl() -> None:
         send_ops_alert(kind, key, subject, body)
 
     _alert_done_without_count(now)
+    _alert_stuck_batch_runs(now)
+    _alert_deferred_backlog(now)
+
+
+# Past the hard force-finalize (BATCH_HARD_FORCE_MINUTES) plus a full 30-min lease
+# plus slack, a 'running' batch means finalize itself keeps failing (it only logs and
+# retries). Before that a batch may still be waiting out a child's retries.
+_BATCH_STUCK_AFTER = timedelta(minutes=BATCH_HARD_FORCE_MINUTES + BATCH_LEASE_MINUTES + 15)
+
+
+def _alert_stuck_batch_runs(now: datetime) -> list[str]:
+    """Ops-alert on batch runs still 'running' past _BATCH_STUCK_AFTER. One aggregated
+    alert per cooldown. Returns the run ids found. Never raises."""
+    from sqlalchemy import text
+
+    from src.db.session import system_sync_session
+
+    try:
+        with system_sync_session() as db:
+            rows = db.execute(
+                text(
+                    "SELECT id, COALESCE(running_at, created_at) AS since FROM batch_runs "
+                    "WHERE status = 'running' AND COALESCE(running_at, created_at) < :cutoff "
+                    "ORDER BY 2, id"
+                ),
+                {"cutoff": now - _BATCH_STUCK_AFTER},
+            ).all()
+    except Exception:  # noqa: BLE001 — a monitoring read must not break the watchdog
+        _logger.warning("stuck-batch check failed", exc_info=True)
+        return []
+    if not rows:
+        return []
+    from src.workers.ops_alerts import send_ops_alert
+
+    listed = "\n".join(f"{r.id}  running since {r.since:%Y-%m-%d %H:%M}Z" for r in rows[-20:])  # newest 20
+    # Cooldown keyed on the OLDEST stuck run: one alert per cooldown while one outage
+    # lasts (a newest-run key re-alerted every tick as more batches aged); a new
+    # incident after it clears has a new oldest run and alerts at once.
+    send_ops_alert(
+        "batch_run_stuck", f"batch_runs:{rows[0].id}",
+        f"{len(rows)} batch run(s) stuck running",
+        "These batch runs are past the force-finalize deadline and still 'running': "
+        "finalize keeps failing or the completion sweep is not reaching them (look "
+        "for 'batch_completion_sweep' lines in the worker log):\n\n"
+        f"{listed}",
+    )
+    return [str(r.id) for r in rows]
+
+
+# A deferred lookup still unresolved after two weeks means its recovery sweep is not
+# reaching it (source down, breaker stuck, sweep unscheduled).
+_DEFERRED_STALE_AFTER = timedelta(days=14)
+_DEFERRED_SCAN_GATE = "bl:watchdog:deferred_backlog_scan"
+def _deferred_backlog_sql() -> str:
+    """One row per (state, county, marker) still waiting on its recovery sweep.
+
+    Owner and property reuse their sweep's own eligibility predicate, so a row the
+    sweep skips by design (duplicate, never delivered, privacy, a settled outcome, a
+    PIN it cannot look up, out of attempts) is never counted as backlog, and a change
+    to a sweep's rules reaches this alert with no second copy to keep in step. The
+    mailing sweeps have no shared predicate: an unfilled, still-flagged row counts.
+    Imported lazily: both modules load the enrichment code, which the watchdog
+    otherwise does not need."""
+    from src.workers.owner_recovery import _ELIGIBLE_ROW as OWNER_ELIGIBLE
+    from src.workers.property_recovery import _ELIGIBLE_ROW as PROPERTY_ELIGIBLE
+
+    return f"""
+    SELECT upper(sc.state) AS state, lower(sc.county) AS county, m.marker, count(*) AS n
+    FROM results r
+    JOIN jobs j ON j.id = r.job_id
+    JOIN scraper_configs sc ON sc.id = j.scraper_config_id
+    CROSS JOIN LATERAL (VALUES
+        ('mailing_lookup_deferred', r.mailing_address IS NULL),
+        ('owner_lookup_deferred', ({OWNER_ELIGIBLE})),
+        ('property_lookup_deferred', ({PROPERTY_ELIGIBLE}))
+    ) AS m(marker, waiting)
+    WHERE j.status = 'done' AND r.created_at < :cutoff AND m.waiting
+      AND coalesce(r.enrichment_data->>m.marker, '') = 'true'
+    GROUP BY 1, 2, 3
+    ORDER BY 4 DESC
+"""  # noqa: S608 -- splices only the sweeps' own SQL constants; every value is bound
+
+
+def _recovery_max_attempts() -> int:
+    from src.workers import owner_recovery, property_recovery
+
+    if owner_recovery._MAX_ATTEMPTS != property_recovery._MAX_ATTEMPTS:
+        raise RuntimeError("owner/property recovery attempt caps diverged; bind them separately")
+    return owner_recovery._MAX_ATTEMPTS
+
+
+def _alert_deferred_backlog(now: datetime) -> list[tuple]:
+    """Ops-alert on deferred mailing/owner/property lookups older than
+    _DEFERRED_STALE_AFTER. A full scan of results, so it runs at most once a day:
+    a Redis gate is taken BEFORE the query, and a failed scan retries after an hour.
+    Returns the (state, county, marker, n) rows found. Never raises."""
+    from sqlalchemy import text
+
+    from src.db.session import system_sync_session
+
+    try:
+        r = _redis(timeout_s=2)
+        try:
+            if not r.set(_DEFERRED_SCAN_GATE, now.isoformat(), nx=True, ex=86400):
+                return []
+        finally:
+            r.close()
+    except Exception:  # noqa: BLE001 — no gate, no scan: never full-scan every tick
+        _logger.warning("deferred-backlog gate unavailable; scan skipped", exc_info=True)
+        return []
+    try:
+        with system_sync_session() as db:
+            db.execute(text("SET LOCAL statement_timeout = '60s'"))
+            rows = db.execute(
+                text(_deferred_backlog_sql()),
+                # Both sweeps cap at the same attempt count; the bind is shared.
+                {"cutoff": now - _DEFERRED_STALE_AFTER, "max_attempts": _recovery_max_attempts()},
+            ).all()
+    except Exception:  # noqa: BLE001 — a monitoring read must not break the watchdog
+        _logger.warning("deferred-backlog check failed; retrying in an hour", exc_info=True)
+        try:
+            r = _redis(timeout_s=2)
+            try:
+                r.set(_DEFERRED_SCAN_GATE, now.isoformat(), ex=3600)
+            finally:
+                r.close()
+        except Exception:  # noqa: BLE001
+            pass  # the day-long gate stands: worst case the next scan is tomorrow
+        return []
+    if not rows:
+        return []
+    from src.workers.ops_alerts import send_ops_alert
+
+    total = sum(row.n for row in rows)
+    listed = "\n".join(f"{row.state} {row.county}  {row.marker}: {row.n}" for row in rows[:30])
+    send_ops_alert(
+        "deferred_backlog_stale", "results",
+        f"{total} deferred lookup(s) unresolved after {_DEFERRED_STALE_AFTER.days} days",
+        # Not "delivered": a lead held only for a missing address is swept too (A1).
+        f"These leads (delivered, or held only for a missing address) still have a "
+        f"lookup deferred, and the recovery sweep has "
+        f"not resolved them in {_DEFERRED_STALE_AFTER.days} days (look for the "
+        "mailing/owner/property recovery lines in the worker log):\n\n"
+        f"{listed}",
+    )
+    return [tuple(row) for row in rows]
 
 
 # A week, not a day, so a monitoring outage longer than a day still surfaces the run
@@ -449,9 +542,14 @@ def _alert_done_without_count(now: datetime) -> list[str]:
 # Probes per canary tick. A unit is one (connector, record type): probing only a
 # connector's first record type left every other type uncertified (P0-08, Codex).
 CANARY_UNITS_PER_TICK = 5
-# Slots per tick kept for the random rotation, whatever the priority backlog (Codex P1:
+# Slots per tick kept for the routine rotation, whatever the priority backlog (Codex P1:
 # a connector whose probe never records a verdict must not crowd out every other probe).
 CANARY_ROUTINE_SLOTS = 2
+# The routine slots are drawn at random from this many longest-unchecked pairs. Not strictly
+# the oldest: a probe whose worker is killed records nothing, stays oldest, and would be
+# picked every tick. (One that runs out of time is recorded, see _record_out_of_time.)
+# shortcut: this many such pairs at once would still hold up the rest; stamp attempts then.
+CANARY_OLDEST_POOL = 8
 # Its "history" windows are forward auction horizons and zero upcoming auctions is
 # legitimate, so an empty probe never downgrades it; it has its own stale-source path.
 _NO_ZERO_OUTPUT_DOWNGRADE = frozenset({"trustee_sale"})
@@ -462,8 +560,8 @@ def _canary_units(connectors, k: int = CANARY_UNITS_PER_TICK) -> list:
 
     A connector never certified (no last_checked, or status 'unknown') is hidden from
     customers until a probe decides it, so one type of each such connector goes first:
-    a random sample of them, capped so CANARY_ROUTINE_SLOTS stay for the random rotation
-    through every other pair. A connector switched on used to wait for the rotation,
+    a random sample of them, capped so CANARY_ROUTINE_SLOTS stay for the rotation
+    through every other pair, longest unchecked first. A connector switched on used to wait for the rotation,
     a day or more (Benton tax_delinquent, 2026-11-14).
 
     A 'down' connector is hidden too, so it shares those priority slots: a random sample,
@@ -493,11 +591,25 @@ def _canary_units(connectors, k: int = CANARY_UNITS_PER_TICK) -> list:
     # Recovery probes run last: one that times out every tick then costs only itself, never
     # the routine probes, and a sibling type probed in the same tick cannot write the one
     # shared status over the still-broken type's verdict (Codex P2s).
-    units = first + random.sample(rest, min(k - len(first) - len(last), len(rest)))
+    n_rest = min(k - len(first) - len(last), len(rest))
+    random.shuffle(rest)  # ties (never checked) in no fixed order; the sort is stable
+    rest.sort(key=lambda u: ((u[0].type_health or {}).get(u[1]) or {}).get("checked_at") or "")
+    units = first + random.sample(rest[:max(n_rest, CANARY_OLDEST_POOL)], n_rest)
     # Slots the rotation cannot fill go to the rest of the pending pairs.
     chosen = {(c.id, rt) for c, rt in units}
     spare = [(c, rt) for c in pending for rt in c.record_types if (c.id, rt) not in chosen]
     return units + random.sample(spare, min(k - len(units) - len(last), len(spare))) + last
+
+
+def _record_out_of_time(connector, record_type: str) -> None:
+    """The run ended inside this probe. That proves nothing about the source, so the
+    connector's status stays; the type is stored as unknown, checked now, so it goes to the
+    back of the rotation instead of ending the next runs too (Codex High)."""
+    try:
+        _record_unit(connector, record_type, {
+            "state": th.UNKNOWN, "detail": "the last check ran out of time", "records": None})
+    except Exception as exc:  # noqa: BLE001 -- the time limit is what the caller must see
+        _logger.warning("Canary: out-of-time probe not recorded (%s)", type(exc).__name__)
 
 
 def _down_marked_types(connectors) -> dict:
@@ -547,6 +659,7 @@ def _canary_check_impl() -> None:
     from src.api.middleware.security import register_connector_domains_from_db
     from src.db.models import CountyConnector
     from src.db.session import SyncSessionLocal
+    from src.utils.celery_limits import CELERY_TIME_LIMITS
 
     # Refresh the in-process SSRF allowlist so connectors added via
     # POST /scrapers/connectors after this worker booted are not falsely
@@ -589,13 +702,19 @@ def _canary_check_impl() -> None:
     try:
         for i, (connector, record_type) in enumerate(units):
             unit_alerts: list[tuple[str, str, str, str]] = []
-            mark = _probe_unit(connector, record_type, unit_alerts)
+            verdict: dict = {}
+            try:
+                mark = _probe_unit(connector, record_type, unit_alerts, verdict)
+            except Exception as exc:
+                if type(exc).__name__ in CELERY_TIME_LIMITS:
+                    _record_out_of_time(connector, record_type)
+                raise
             if connector.health_status == "down":
                 failed.add(connector.id)
             elif connector.id in failed or (connector.id in was_down and i < last_unit[connector.id]):
                 connector.health_status = "down"
             connector.last_checked = datetime.now(UTC)
-            if _record_unit(connector):
+            if _record_unit(connector, record_type, verdict):
                 committed_alerts.extend(unit_alerts)
                 committed_alerts.extend(_apply_mark(connector, record_type, mark))
                 if mark and mark[0] == _DOWN_UNSENT:
@@ -612,24 +731,35 @@ def _canary_check_impl() -> None:
                 _mark_down_paged(down_markers[key])
 
 
-def _record_unit(connector) -> bool:
-    """Write one unit's verdict in its own short transaction. False if the row is gone."""
-    from sqlalchemy import update
+def _record_unit(connector, record_type: str, verdict: dict) -> bool:
+    """Write one unit's verdict in its own short transaction. False if the row is gone.
+    Only this type's key changes, under the row lock, so no sibling's entry is lost."""
+    from sqlalchemy import select, update
 
     from src.db.models import CountyConnector
     from src.db.session import SyncSessionLocal
 
     with SyncSessionLocal() as db:
-        result = db.execute(
-            update(CountyConnector).where(CountyConnector.id == connector.id)
-            .values(health_status=connector.health_status, last_checked=connector.last_checked)
-        )
+        stored = db.execute(
+            select(CountyConnector.type_health).where(CountyConnector.id == connector.id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if stored is None:
+            return False
+        values = {"health_status": connector.health_status, "last_checked": connector.last_checked}
+        if verdict:
+            values["type_health"] = {**stored, record_type: th.next_entry(
+                stored.get(record_type), now=datetime.now(UTC), **verdict)}
+        db.execute(update(CountyConnector).where(CountyConnector.id == connector.id).values(**values))
         db.commit()
-    return result.rowcount == 1
+    return True
 
 
-def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str, str] | None:
+def _probe_unit(connector, record_type: str, pending_alerts: list,
+                verdict: dict | None = None) -> tuple[str, str] | None:
     """Probe one (connector, record type); set health_status; queue any ops alert.
+    ``verdict`` receives this type's own {state, detail, records}, judged on its own
+    evidence and never on the connector's status, which another type may have set.
 
     Returns this type's own verdict for _apply_mark: ("ok", evidence) when the type
     yielded, (alert kind, "") when it was paged as broken, None when the probe proved
@@ -647,6 +777,7 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
     # paged (Codex).
     already_down = _marked_bad(connector, record_type) == "canary"
     mark = None
+    verdict = {} if verdict is None else verdict
     try:
         scraper_class, matched_type = get_scraper_class(connector.county, connector.state, record_type)
         # Probe a 7-day window. A 1-day window produces false-positive "degraded"
@@ -661,6 +792,8 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
         if records:
             connector.health_status = "healthy"
             mark = ("ok", f"{len(records)} records in the last 7 days")
+            state, detail = th.judge_records(records)
+            verdict.update(state=state, detail=detail, records=len(records))
         elif getattr(scraper_class, "CANARY_ACCEPTS_VALIDATED_EMPTY", False):
             # The scraper proves an empty answer is the very search it asked for and
             # raises on anything else (a sparse source: Asotin's ~2 lis pendens a year),
@@ -668,14 +801,26 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
             # probe; a failure still takes the DOWN path below.
             connector.health_status = "healthy"
             mark = ("ok", "validated empty search")
+            verdict.update(state=th.VERIFIED_ZERO, detail="validated empty search", records=0)
         elif record_type in _NO_ZERO_OUTPUT_DOWNGRADE and prev_status == "healthy":
-            pass  # see _NO_ZERO_OUTPUT_DOWNGRADE
+            # see _NO_ZERO_OUTPUT_DOWNGRADE; a stale cache raises, so this one was fresh
+            verdict.update(state=th.VERIFIED_ZERO, detail="fresh cache, no auction leads in the probe window", records=0)
         else:
             # Empty this week. Tell a data-LAGGED but working source (records
             # further back, e.g. AcclaimWeb "released through" ~2 months behind)
             # from a broken one. Only a CONFIRMED empty history counts against a
             # source: a history probe that errored proves nothing either way.
-            history = _canary_probe_historical(scraper_class, today, matched_type)
+            older: list = []
+            history = _canary_probe_historical(scraper_class, today, matched_type, older)
+            if record_type in _NO_ZERO_OUTPUT_DOWNGRADE:
+                verdict.update(state=th.VERIFIED_ZERO, detail="fresh cache, no auction leads in the probe window", records=0)
+            else:
+                verdict.update(records=0, **{
+                    "hit": dict(zip(("state", "detail"), th.judge_records(older[0]), strict=True))
+                    if older else {},
+                    "empty": {"state": th.DATA_QUALITY_FAILURE,
+                              "detail": "no records this week or in any older window"},
+                }.get(history, {"state": th.DEGRADED, "detail": "none this week, history unreadable"}))
             if history == "hit":
                 connector.health_status = "healthy"
                 mark = ("ok", "none this week, older records found: extraction works, "
@@ -706,6 +851,9 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
                 # Empty now and the history could not be read: not proven working.
                 # A healthy source keeps its status until a probe can say.
                 connector.health_status = "degraded"
+        if not records and getattr(records, "warnings", None) and verdict.get("state") in th.GOOD:
+            # Part of the source failed and the rest was empty: not a zero, not proven well.
+            verdict.update(state=th.DEGRADED, detail="empty, and the scraper reported a partial result")
         _logger.info("Canary %s %s: %s (%d records)", where, record_type,
                      connector.health_status, len(records))
     except Exception as exc:
@@ -719,6 +867,9 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
             _logger.error("Canary failed for %s %s: %s at %s", where, record_type,
                           type(exc).__name__, site)
         connector.health_status = "down"
+        verdict.update(state=th.classify_failure(exc), records=None,
+                       detail=(th.STATED_DETAIL.get(exc.health_state, "stated by the scraper")
+                               if getattr(exc, "health_state", None) else f"{type(exc).__name__} at {site}"))
         # Stored as unsent until the page is delivered, so every failure on the way
         # (no route, Redis, a time limit) leaves it to page again, never silent (Codex).
         mark = ("canary", "") if already_down else (_DOWN_UNSENT, "")
@@ -731,6 +882,7 @@ def _probe_unit(connector, record_type: str, pending_alerts: list) -> tuple[str,
                 f"Canary DOWN: {where} {record_type} (was {prev_status})",
                 f"connector={where}\nrecord_type={record_type}\n"
                 f"previous_status={prev_status}\n"
+                f"failure={verdict['state']}\n"
                 f"error_class={type(exc).__name__}\n"
                 f"raise_site={site}",
             ))
@@ -879,6 +1031,12 @@ def _raise_site(exc: BaseException) -> str:
         return "unknown"
 
 
+class _Found(list):
+    """A probe's records, with what the scraper said about them."""
+
+    warnings: list = []  # noqa: RUF012 -- replaced per instance, never mutated
+
+
 async def _canary_scrape(scraper_class, date_from: str, date_to: str,
                          record_type: str | None = None) -> list:
     """One read-only scrape of ``record_type``. Built like _run_scraper builds it:
@@ -892,10 +1050,16 @@ async def _canary_scrape(scraper_class, date_from: str, date_to: str,
         params = {}
     kwargs = {"record_type": record_type} if record_type and "record_type" in params else {}
     async with scraper_class(**kwargs) as scraper:
-        return await scraper.scrape(date_from, date_to)
+        found = _Found(await scraper.scrape(date_from, date_to))
+        found.warnings = list(getattr(scraper, "scrape_warnings", None) or ())
+        # A source that is only days behind on publishing is working, not partial.
+        if getattr(scraper, "covered_to", None):
+            found.warnings = []
+        return found
 
 
-def _canary_probe_historical(scraper_class, today, record_type: str | None = None) -> str:
+def _canary_probe_historical(scraper_class, today, record_type: str | None = None,
+                             found: list | None = None) -> str:
     """"hit" if any historical fallback window has a record, "empty" if every
     window answered with none, "inconclusive" if none hit and one errored.
 
@@ -927,6 +1091,8 @@ def _canary_probe_historical(scraper_class, today, record_type: str | None = Non
                 "Canary historical probe hit %s-%s: %d records",
                 win_from, win_to, len(records),
             )
+            if found is not None:
+                found.append(records)
             return "hit"
     return "inconclusive" if errored else "empty"
 

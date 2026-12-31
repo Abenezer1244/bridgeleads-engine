@@ -260,6 +260,9 @@ def apply_plan_change(
             billing_cycle_anchor=billing_cycle_anchor,
             now=now,
         )
+        # Already set to end when we first hear of it: keep the date.
+        if cancel_at_period_end and entitlement_end:
+            user.entitlement_ends_at = as_utc(entitlement_end)
         return "converted"
 
     user.stripe_subscription_id = subscription_id

@@ -15,7 +15,8 @@ the whole time. The outage surfaced only when a human tried to log in.
 
 Why the result is cached AND single-flighted
 --------------------------------------------
-The async engine uses ``NullPool`` (see ``src/db/session.py``), so every probe
+The probe's own engine uses ``NullPool`` (``readiness_engine`` in ``src/db/session.py``,
+kept apart from the request pool so a full pool never reads as an outage), so every probe
 opens a fresh TCP + TLS + auth connection to Supabase, which has a hard
 connection cap. An unauthenticated, uncached ``/ready`` would therefore be a
 connection-exhaustion amplifier: any caller could force a new database
@@ -43,8 +44,8 @@ import uuid
 
 from sqlalchemy import text
 
-# Imported as a MODULE, not `from ... import async_engine`, on purpose: the test
-# suite swaps `src.db.session.async_engine` for a test engine at session setup
+# Imported as a MODULE, not `from ... import readiness_engine`, on purpose: the test
+# suite swaps `src.db.session.readiness_engine` for a test engine at session setup
 # (tests/conftest.py). Binding the object at import time would pin whichever
 # engine existed first and silently probe the wrong database.
 import src.db.session as _db_session
@@ -75,7 +76,7 @@ async def _probe() -> tuple[bool, str | None]:
     """
     try:
         async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
-            async with _db_session.async_engine.connect() as conn:
+            async with _db_session.readiness_engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
         return True, None
     except Exception as exc:  # noqa: BLE001 — a probe must report, never propagate

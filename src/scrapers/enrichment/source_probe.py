@@ -37,6 +37,7 @@ from collections.abc import Callable
 
 from sqlalchemy import text
 
+from src.scrapers.enrichment.pacs_parcel import PACS_SITES
 from src.scrapers.enrichment.source_health import (
     CLARK_PIC,
     KING_CV_PARCEL_LOCATE,
@@ -222,6 +223,32 @@ def probe_king_cv_parcel_locate(db) -> tuple[bool, str]:
     return status == "matched", f"extract ok, layer {status}"
 
 
+def probe_pacs(county: str) -> tuple[bool, str]:
+    """Does this county's PACS portal serve a search form a real lookup could use?
+
+    The same checks a lookup makes before its first search: form tokens, the
+    account-number mode and, where the portal needs one, the tax year.
+    shortcut: runs no search, so a portal refusing only the search itself is cleared and
+    cooled again by the first lookup; add one lookup if that shows up.
+    """
+    from src.scrapers.enrichment import pacs_parcel as pp
+    from src.utils.pinned_http import pinned_session
+
+    site = pp.PACS_SITES[county]
+    session = pinned_session()
+    session.headers.update(pp._HEADERS)
+    try:
+        r = pp._http_get(session, site.search_url)
+        if r.status_code != 200:
+            return False, f"search form HTTP {r.status_code}"
+        if pp._form_tokens(r.text) is None or pp.search_type_field(r.text, "account-number") is None:
+            return False, "200, but not a usable search form"
+        pp.ownership_year(site.search_url, r.text)  # raises ValueError when none is offered
+    except Exception as exc:  # noqa: BLE001 -- a probe reports, it never raises
+        return False, type(exc).__name__
+    return True, "200 + usable search form"
+
+
 # source_key -> probe. A source with no entry is left alone by the canary rather
 # than guessed at: clearing a source we cannot actually verify would be worse
 # than leaving it in cooldown.
@@ -229,4 +256,6 @@ PROBES: dict[str, Callable[[object], tuple[bool, str]]] = {
     KING_EREALPROPERTY: probe_king_erealproperty,
     CLARK_PIC: probe_clark_pic,
     KING_CV_PARCEL_LOCATE: probe_king_cv_parcel_locate,
+    **{site.source_key: (lambda _db, county=county: probe_pacs(county))
+       for county, site in PACS_SITES.items()},
 }

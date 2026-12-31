@@ -59,14 +59,16 @@ def main() -> None:
         ).scalar()
         print(f"  ...of which carry skip-trace : {skip}   <-- PAID enrichment, unrecoverable")
 
-        for table, col in (
-            ("job_logs", "job_id"),
-            ("notifications", "job_id"),
-            ("delivered_records", "job_id"),
+        for table, col, label in (
+            ("job_logs", "job_id", "job_logs"),
+            ("notifications", "job_id", "notifications"),
+            # The claim's job column is first_job_id; `job_id` does not exist, so this
+            # count always printed n/a. Claims survive the delete (Codex).
+            ("delivered_records", "first_job_id", "claims naming a deleted job"),
         ):
             try:
-                key = "jids" if col == "job_id" else "ids"
-                arr = jp if col == "job_id" else p
+                key = "jids" if col.endswith("job_id") else "ids"
+                arr = jp if col.endswith("job_id") else p
                 n = db.execute(
                     text(
                         # noqa must sit on the line ruff reports (the f-string), not on
@@ -76,9 +78,9 @@ def main() -> None:
                     ),
                     arr,
                 ).scalar()
-                print(f"{table:31}: {n}")
+                print(f"{label:31}: {n}")
             except Exception as e:  # table may not exist in this schema
-                print(f"{table:31}: (n/a — {type(e).__name__})")
+                print(f"{label:31}: (n/a — {type(e).__name__})")
                 db.rollback()
 
         batches = db.execute(

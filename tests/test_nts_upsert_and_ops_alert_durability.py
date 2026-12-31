@@ -172,7 +172,7 @@ def test_a_cooldown_suppressed_alert_is_still_recorded(monkeypatch):
     monkeypatch.setattr(ops_alerts, "_session_for_persist", _fake_session(added))
 
     assert ops_alerts.send_ops_alert("canary", "pierce/WA", "s", "b") is False
-    assert len(added) == 1 and added[0].detail.startswith("[undelivered]")
+    assert len(added) == 1 and added[0].detail.startswith("[suppressed]")
 
 
 def test_an_event_loop_is_never_blocked_by_the_durable_write():

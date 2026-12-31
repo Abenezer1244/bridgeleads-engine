@@ -249,6 +249,12 @@ def test_the_csv_says_principal_only_when_the_notice_does():
     assert label(lead("254015.94")) == "Amount stated in notice"  # read before migration 128
     assert label(lead("254015.94", nts=False)) == "Amount stated in notice"
     assert label(lead(None, "principal")) == ""
+    # Blank because the source never prints one, not because we failed to read it.
+    douglas = {"default_amount": None, "enrichment_data": {"nts": {"source": "douglas_recorder"}}}
+    assert label(douglas) == "Not published by the county"
+    tacoma = {"default_amount": None, "enrichment_data": {"nts": {"source": "tacoma_daily_index"}}}
+    assert label(tacoma) == ""
+    assert label({"default_amount": None, "enrichment_data": {"nts": {"source": []}}}) == ""
     # A Lists (segment) row has no enrichment_data: its query projects the basis.
     seg = SimpleNamespace(default_amount=Decimal("1.00"), default_amount_basis="principal",
                           enrichment_data=None)
@@ -266,14 +272,15 @@ def test_the_new_column_lands_after_every_existing_one():
 
     # Appended after it (2026-11-17): the tax foreclosure minimum bid, last in every
     # layout that carries tax columns; default_amount_type stays last in auction-only ones.
+    # auction_status (2026-11-28) follows both, in every layout that carries auctions.
     for cols in (LEAD_CSV_COLUMNS, OVERLAP_LEAD_COLUMNS, BATCH_LEAD_COLUMNS,
                  resolve_crm_export_columns(None)):
-        assert cols[-2:] == ["default_amount_type", "foreclosure_minimum_bid"]
+        assert cols[-9:-6] == ["default_amount_type", "foreclosure_minimum_bid", "auction_status"]
         assert cols.count("default_amount_type") == 1
     for cols in (resolve_lead_export_columns("pre_foreclosure"),
                  resolve_lead_export_columns("trustee_sale"),
                  resolve_crm_export_columns("pre_foreclosure")):
-        assert cols[-1] == "default_amount_type"
+        assert cols[-2:] == ["default_amount_type", "auction_status"]
         assert cols.count("default_amount_type") == 1
     for record_type in ("probate", "tax_delinquent", "code_violation"):
         assert "default_amount_type" not in resolve_lead_export_columns(record_type)

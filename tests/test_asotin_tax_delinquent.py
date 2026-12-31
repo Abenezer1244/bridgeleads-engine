@@ -129,7 +129,7 @@ def _seed(db, parcel: str, *, owing: str, oldest: int | None, owner=True, mailin
         "delinquent_amount, oldest_delinquent_year, owner_name, property_address, "
         "mailing_address, checked_at) VALUES (gen_random_uuid(), 'asotin', 'WA', :p, "
         "'found', :asof, :amt, :old, :own, :situs, :mail, :chk)"),
-        {"p": parcel, "asof": date(2026, 11, 12), "amt": Decimal(owing), "old": oldest,
+        {"p": parcel, "asof": date.today(), "amt": Decimal(owing), "old": oldest,
          "own": "OWNER REDACTED" if owner else None, "situs": "1 TEST ST, CLARKSTON, WA 99403",
          "mail": "PO BOX 1, CLARKSTON, WA 99403" if mailing else None,
          "chk": datetime.now(UTC) if checked else datetime.now(UTC) - timedelta(days=30)})
@@ -140,18 +140,34 @@ def _seed(db, parcel: str, *, owing: str, oldest: int | None, owner=True, mailin
 
 class TestScraper:
     async def test_delivers_prior_year_debt_and_holds_incomplete_leads(self, db):
-        _seed(db, "1", owing="900.00", oldest=2025)                 # delivered
-        _seed(db, "2", owing="2270.78", oldest=2026)                # current year only
-        _seed(db, "3", owing="500.00", oldest=2024, mailing=False)  # held: no mailing
-        _seed(db, "4", owing="0", oldest=None)                      # paid up
+        # Years relative to today: "prior year" moves every January.
+        year = date.today().year
+        _seed(db, "1", owing="900.00", oldest=year - 1)                 # delivered
+        _seed(db, "2", owing="2270.78", oldest=year)                    # current year only
+        _seed(db, "3", owing="500.00", oldest=year - 1, mailing=False)  # held: no mailing
+        _seed(db, "4", owing="0", oldest=None)                          # paid up
+        _seed(db, "5", owing="4000.00", oldest=year - 4)                # old debt: Asotin has no cap
         db.commit()
         records = await AsotinWATaxDelinquentScraper().scrape("01/01/2026", "11/12/2026")
-        assert [r.parcel_id for r in records] == ["1"]
-        rec = records[0]
+        assert [r.parcel_id for r in records] == ["5", "1"]  # largest debt first
+        rec = records[1]
         assert rec.enrichment_data["source"] == "asotin_pacs_tax"
-        assert rec.enrichment_data["bill_year"] == 2025
+        assert rec.enrichment_data["bill_year"] == year - 1
         assert rec.enrichment_data["delinquent_amount"] == "900.00"
-        assert rec.date_recorded == "11/12/2026"
+        today = date.today()
+        assert rec.date_recorded == f"{today.month}/{today.day}/{today.year}"
+
+    async def test_without_the_exemption_an_old_debt_is_dropped_before_billing(
+            self, db, monkeypatch):
+        from src.scrapers import asotin_wa_tax_delinquent as mod
+
+        year = date.today().year
+        _seed(db, "1", owing="900.00", oldest=year - 1)
+        _seed(db, "5", owing="4000.00", oldest=year - 4)
+        db.commit()
+        monkeypatch.setattr(mod, "TAX_CAP_EXEMPT_SOURCES", frozenset())
+        records = await AsotinWATaxDelinquentScraper().scrape("01/01/2026", "11/12/2026")
+        assert [r.parcel_id for r in records] == ["1"]
 
     async def test_a_stale_or_partial_cache_fails_instead_of_answering(self, db):
         _seed(db, "1", owing="900.00", oldest=2025)

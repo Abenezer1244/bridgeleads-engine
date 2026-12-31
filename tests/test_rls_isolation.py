@@ -254,10 +254,10 @@ def test_rls_blocks_cross_tenant_read_on_delivered_records(
         conn.execute(
             text("""
                 INSERT INTO delivered_records (
-                    id, user_id, dedup_hash, parcel_id, property_address
+                    id, user_id, dedup_hash, parcel_id, property_address, record_type
                 ) VALUES
-                (:da, :a, 'HASH_A', 'P-A', '1 A ST'),
-                (:db, :b, 'HASH_B', 'P-B', '1 B ST')
+                (:da, :a, 'HASH_A', 'P-A', '1 A ST', 'probate'),
+                (:db, :b, 'HASH_B', 'P-B', '1 B ST', 'probate')
             """),
             {"da": dr_a_id, "a": user_a_id,
              "db": dr_b_id, "b": user_b_id},

@@ -19,6 +19,7 @@ SEATTLE_SDCI = "seattle_sdci_code_violations"
 BELLEVUE = "bellevue_code_enforcement"
 BURIEN = "burien_code_enforcement"
 KINGCO_ACCELA = "kingco_accela_code_enforcement"
+SAMMAMISH = "sammamish_code_compliance"
 
 # Sources whose case record carries the real 10-digit King County PIN, stored as
 # results.parcel_id AT SCRAPE (before insert, so billing identity never changes later).
@@ -26,6 +27,8 @@ KINGCO_ACCELA = "kingco_accela_code_enforcement"
 # PIN is located from coordinates after insert and lives in enrichment_data.kc_pin.
 # (King County Accela prints the PIN on the case detail page, read during the scrape.)
 PARCEL_AT_SCRAPE_SOURCES = frozenset({BELLEVUE, BURIEN, KINGCO_ACCELA})
+# Sources with no PIN, whose parcel is located from coordinates (enrichment_data.kc_pin).
+LOCATED_SOURCES = frozenset({SEATTLE_SDCI, SAMMAMISH})
 
 # Cases the jurisdiction settled as not needing anything from the owner: SDCI's completed
 # complaints and duplicates of another complaint (owner decision 2026-09-13), and King
@@ -37,6 +40,7 @@ SETTLED_STATUSES: dict[str, frozenset[str]] = {
     SEATTLE_SDCI: frozenset({"Completed", "Open Duplicate"}),
     BELLEVUE: frozenset(),
     BURIEN: frozenset(),
+    SAMMAMISH: frozenset(),
     KINGCO_ACCELA: frozenset({"Void", "No Violation Found", "Case Opened No Violation Ltr",
                               "No Further Action Required"}),
 }

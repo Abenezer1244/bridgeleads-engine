@@ -135,7 +135,7 @@ async def unsubscribe_confirm(request: Request, token: str = "") -> HTMLResponse
 async def unsubscribe(
     request: Request,
     token: str = "",
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ) -> HTMLResponse:
     body = await _read_capped(request)
     if body is None:

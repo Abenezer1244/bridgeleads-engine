@@ -230,6 +230,14 @@ class BridgeScraper:
         # Installed by the worker. Call it through report_stage(), never directly.
         self.on_stage: Callable[[str], None] | None = None
         self._egress_proxy: EgressProxy | None = None
+        # Set True by a connector that can PROVE its result is whole; only then may the
+        # scrape be reused by other runs (src/workers/shared_scrape.py).
+        self.scrape_complete = False
+        # MM/DD/YYYY when the source has published less than the window asked for. The job
+        # then records this as its window end, so "since last run" resumes from here.
+        self.covered_to: str | None = None
+        # HTTP status of the last navigate(); a refusal page looks like any other page.
+        self.nav_status: int | None = None
 
     # ─── Progress reporting ───────────────────────────────────────────────────
 
@@ -599,6 +607,7 @@ class BridgeScraper:
                 # raise so no content is read from the disallowed
                 # origin.
                 final_url = response.url if response else self.page.url
+                self.nav_status = response.status if response else None
                 if final_url and final_url != url:
                     try:
                         validate_scraping_target(final_url, resolve=True)

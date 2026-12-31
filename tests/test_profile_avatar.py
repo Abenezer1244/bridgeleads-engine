@@ -5,15 +5,20 @@ Real images built with Pillow, real DB, real Redis. No mocks.
 
 from __future__ import annotations
 
+import asyncio
 import io
 
 import pytest
+import pytest_asyncio
 from httpx import AsyncClient
 from PIL import Image
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+import src.api.routes.auth as auth_routes
+import src.db.session as db_session
 from src.api.auth import generate_api_key
+from src.config import settings
 from src.db.models import User, UserAvatar
 from src.utils.avatar import MAX_UPLOAD_BYTES, OUTPUT_SIDE
 
@@ -256,3 +261,91 @@ async def test_profile_save_keeps_the_photo_in_its_response(
     r = await client.put("/auth/profile", json={"first_name": "Ann", "last_name": "Lee"},
                          headers=_auth(starter_token))
     assert r.json()["avatar_version"] == v
+
+
+# --- Uploads arriving slowly ------------------------------------------------------
+
+@pytest_asyncio.fixture
+async def pool_of_five(monkeypatch):
+    """Production's shape: five database connections per process, a short wait for one."""
+    engine = create_async_engine(settings.DATABASE_URL, **db_session.api_pool_args(5, 1.0))
+    monkeypatch.setattr(db_session, "AsyncSessionLocal",
+                        async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False))
+    yield
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_slow_uploads_do_not_hold_database_connections(
+    client: AsyncClient, starter_token: str, business_token: str, pool_of_five
+) -> None:
+    data, reading, finish = _image("JPEG"), asyncio.Semaphore(0), asyncio.Event()
+
+    async def slowly():
+        yield data[:100]
+        reading.release()
+        await finish.wait()
+        yield data[100:]
+
+    uploads = [asyncio.create_task(_upload(client, starter_token, slowly(), "image/jpeg"))
+               for _ in range(5)]
+    for _ in uploads:
+        await asyncio.wait_for(reading.acquire(), 10)
+    other = await client.get("/auth/me", headers=_auth(business_token))
+    finish.set()
+    done = await asyncio.gather(*uploads)
+    assert other.status_code == 200
+    assert [r.status_code for r in done] == [200] * 5
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_upload_is_let_go(
+    client: AsyncClient, starter_token: str, monkeypatch
+) -> None:
+    monkeypatch.setattr(auth_routes, "_AVATAR_UPLOAD_SECONDS", 0.2)
+
+    async def stalled():
+        yield b"x"
+        await asyncio.sleep(30)
+
+    r = await asyncio.wait_for(_upload(client, starter_token, stalled(), "image/jpeg"), 10)
+    assert r.status_code == 408
+
+
+@pytest.mark.asyncio
+async def test_a_trickling_upload_is_let_go_too(
+    client: AsyncClient, starter_token: str, monkeypatch
+) -> None:
+    """The deadline covers the whole upload, not the wait for each piece."""
+    assert auth_routes._AVATAR_UPLOAD_SECONDS == 60
+    monkeypatch.setattr(auth_routes, "_AVATAR_UPLOAD_SECONDS", 0.5)
+
+    async def trickle():
+        for _ in range(100):
+            yield b"x"
+            await asyncio.sleep(0.1)
+
+    r = await asyncio.wait_for(_upload(client, starter_token, trickle(), "image/jpeg"), 5)
+    assert r.status_code == 408
+
+
+@pytest.mark.asyncio
+async def test_uploads_held_in_memory_are_bounded(
+    client: AsyncClient, starter_token: str, monkeypatch
+) -> None:
+    monkeypatch.setattr(auth_routes, "_AVATAR_UPLOADS", asyncio.Semaphore(1))
+    data, reading, finish = _image("JPEG"), asyncio.Event(), asyncio.Event()
+
+    async def slowly():
+        yield data[:100]
+        reading.set()
+        await finish.wait()
+        yield data[100:]
+
+    first = asyncio.create_task(_upload(client, starter_token, slowly(), "image/jpeg"))
+    await asyncio.wait_for(reading.wait(), 10)
+    refused = await _upload(client, starter_token, data, "image/jpeg")
+    finish.set()
+    assert (await first).status_code == 200
+    assert (refused.status_code, refused.headers["retry-after"]) == (503, "5")
+    assert (await _upload(client, starter_token, data, "image/jpeg")).status_code == 200

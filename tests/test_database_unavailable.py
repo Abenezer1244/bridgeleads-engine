@@ -281,3 +281,101 @@ def test_cyclic_exception_chain_terminates():
     a, b = RuntimeError("a"), RuntimeError("b")
     a.__context__, b.__context__ = b, a
     assert not is_database_unavailable(a)
+
+
+# ─── Routes with a broad except of their own ─────────────────────────────────
+# Checkout (502) and the CSV download (500) catch every exception. A connection
+# lost under their statements must still reach the middleware's 503: the request
+# waits on a lock held here, and its backend is terminated while it waits, as a
+# database restart would.
+
+async def _the_one_waiter(blocker: int, timeout: float, statement: str) -> int:
+    """The request's backend: the only one waiting on ``blocker``'s lock, and waiting
+    in the statement the request runs (``statement`` is a LIKE pattern for it)."""
+    from sqlalchemy import text
+
+    from src.db import session as dbs
+
+    deadline = asyncio.get_running_loop().time() + timeout
+    async with dbs.AsyncSessionLocal() as s:
+        while asyncio.get_running_loop().time() < deadline:
+            waiters = (await s.execute(text(
+                "SELECT pid, query ILIKE :q FROM pg_stat_activity "
+                "WHERE :b = ANY(pg_blocking_pids(pid))"), {"b": blocker, "q": statement})).all()
+            await s.rollback()
+            if waiters:
+                assert len(waiters) == 1, f"expected only the request waiting, saw {len(waiters)}"
+                (pid, is_the_request), = waiters
+                assert is_the_request, "the backend waiting is not running the request's statement"
+                return pid
+            await asyncio.sleep(0.02)
+    raise AssertionError("no request waited on the held lock")
+
+
+async def _while_cut_off(lock_sql: str, params: dict, statement: str, send, timeout: float = 10.0):
+    """Run ``send()`` while a lock it needs is held here; terminate only its backend."""
+    from sqlalchemy import text
+
+    from src.db import session as dbs
+
+    async with dbs.AsyncSessionLocal() as holder:
+        await holder.execute(text("SET LOCAL lock_timeout = '5s'"))  # taking it is bounded too
+        await holder.execute(text(lock_sql), params)
+        blocker = (await holder.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        request = asyncio.create_task(send())
+        try:
+            waiter = await _the_one_waiter(blocker, timeout, statement)
+            async with dbs.AsyncSessionLocal() as s:
+                assert (await s.execute(text("SELECT pg_terminate_backend(:p)"),
+                                        {"p": waiter})).scalar_one()
+            return await asyncio.wait_for(request, timeout)
+        finally:
+            await holder.rollback()  # the request is never left waiting on it
+            if not request.done():
+                request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+
+def _assert_unavailable_503(resp) -> None:
+    assert resp.status_code == 503, resp.text
+    assert resp.headers["retry-after"] == "30"
+    assert resp.headers["cache-control"] == "no-store"
+    assert set(resp.json()) == {"detail", "ref"}
+
+
+@pytest.mark.asyncio
+async def test_checkout_losing_its_connection_is_the_outage_503_not_a_502(
+    client, db, monkeypatch, api_lock_timeout
+):
+    from tests.test_promo_access import _billing, _patch_checkout, _price, _starter_with_token
+
+    b = _billing()
+    created: list = []
+    _patch_checkout(monkeypatch, b, created=created)
+    user, token = await _starter_with_token(db)
+    price = _price("pro", "month")
+    await api_lock_timeout(0)  # wait until cut off, not until the bound
+    resp = await _while_cut_off(
+        "SELECT pg_advisory_xact_lock(4243, hashtext(:u))", {"u": str(user.id)},
+        "%pg_advisory_xact_lock(4243%",
+        lambda: client.post("/billing/checkout", json={"price_id": price},
+                            headers={"Authorization": f"Bearer {token}"}))
+    _assert_unavailable_503(resp)
+    assert created == [], "no Checkout Session while the database was gone"
+
+
+@pytest.mark.asyncio
+async def test_a_download_losing_its_connection_is_the_outage_503_not_a_500(
+    client, db, api_lock_timeout
+):
+    from tests.test_audit3_download_and_limits import _bearer, _session_with_a_done_run
+
+    session, _, job_id = await _session_with_a_done_run(client, db)
+    headers = _bearer(session["access_token"])
+    await api_lock_timeout(0)
+    resp = await _while_cut_off(
+        "LOCK TABLE results IN ACCESS EXCLUSIVE MODE", {}, "SELECT results.id, %",  # its FROM is past the 1024-char query preview
+        lambda: client.get(f"/jobs/{job_id}/download", headers=headers))
+    _assert_unavailable_503(resp)
+    ok = await client.get(f"/jobs/{job_id}/download", headers=headers)
+    assert ok.status_code == 200 and "S307 OWNER" in ok.text

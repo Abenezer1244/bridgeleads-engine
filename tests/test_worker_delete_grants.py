@@ -182,6 +182,35 @@ def test_pending_skip_trace_rows_delete_is_granted_in_both_files():
         )
 
 
+def test_webhook_events_delete_is_granted_in_both_files():
+    """Pinned: without it the 30-day webhook history purge cannot run (196)."""
+    for path in (_SQL, _PY):
+        assert {"webhook_events", "webhook_requests"} <= set(_granted(_executed(path))), path.name
+
+
+def test_an_interrupted_cutover_changes_no_grant(monkeypatch):
+    """The blanket grant and the revokes after it land together or not at all."""
+    import os
+
+    import psycopg2
+    import pytest
+    import scripts._cutover_step2_grants_policies as cutover
+
+    monkeypatch.setattr(cutover, "_GRANTS", [
+        "GRANT INSERT ON webhook_events TO bridgeleads_purge", "SELECT 1/0"])
+    conn = psycopg2.connect(os.environ["TEST_DATABASE_URL_SYNC"].replace("+psycopg2", ""))
+    conn.autocommit = True
+    try:
+        with pytest.raises(psycopg2.errors.DivisionByZero):
+            cutover._apply_grants(conn)
+        assert conn.autocommit is True  # Part B's script manages its own transaction
+        with conn.cursor() as cur:
+            cur.execute("SELECT has_table_privilege('bridgeleads_purge', 'webhook_events', 'INSERT')")
+            assert cur.fetchone()[0] is False
+    finally:
+        conn.close()
+
+
 def test_every_system_delete_list_is_the_same_set():
     """EXACT equality, all four ways (Codex O-D AK4), on executed statements: the SQL
     block, the cutover's grants, its positive verify, and the operator's drift check."""
@@ -310,3 +339,29 @@ def test_the_claim_withdrawal_is_the_only_pending_row_delete():
     new delete site, including a second one inside the claim itself, must be
     reviewed, not ride in on this grant."""
     assert _pending_row_deletes() == [_APPROVED_DELETE]
+
+
+def test_shared_scrapes_work_for_a_role_made_after_the_migration():
+    """186 sets the role up only if it exists by then. Made later, the scripts must do it."""
+    from sqlalchemy import text
+
+    from src.db.session import sync_engine
+
+    policies = (_ROOT / "scripts" / "apply_rls_cutover_policies.sql").read_text(encoding="utf-8")
+    grant = re.search(r"GRANT DELETE ON shared_scrapes TO bridgeleads_system;", _SQL.read_text(encoding="utf-8"))
+    with sync_engine.connect() as conn, conn.begin() as trans:
+        if not conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": _ROLE}).scalar():
+            conn.execute(text(f"CREATE ROLE {_ROLE} NOLOGIN NOBYPASSRLS"))
+        conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {_ROLE}"))
+        conn.execute(text(f"DROP POLICY IF EXISTS shared_scrapes_system ON shared_scrapes; "
+                          f"REVOKE ALL ON shared_scrapes FROM {_ROLE}; "
+                          f"GRANT SELECT, INSERT, UPDATE ON shared_scrapes TO {_ROLE}"))
+        conn.execute(text(grant.group(0)))
+        conn.execute(text(policies[policies.index("-- ── shared_scrapes (186)"):
+                                   policies.index("-- end shared_scrapes")]))
+        conn.execute(text(f"SET LOCAL ROLE {_ROLE}"))
+        conn.execute(text("INSERT INTO shared_scrapes (key, payload, generation, expires_at) "
+                          "VALUES ('k', 'x', 1, now() - interval '1 day')"))
+        assert conn.execute(text("SELECT count(*) FROM shared_scrapes WHERE key = 'k'")).scalar() == 1
+        assert conn.execute(text("DELETE FROM shared_scrapes WHERE expires_at <= now()")).rowcount >= 1
+        trans.rollback()

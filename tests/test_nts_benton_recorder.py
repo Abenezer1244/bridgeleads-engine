@@ -212,3 +212,16 @@ def test_wrapped_borrower_fallbacks_read_the_whole_name():
     text = ("Grantor: Big Bank NA\nCurrent Beneficiary: Big Bank NA\n"
             "recorded with the Auditor (the Deed of Trust), from Jane Doe and\nJohn Doe, as Grantor, to\n")
     assert _owner(text) == "Jane Doe and John Doe"
+
+
+@pytest.mark.parametrize(("doc", "grantor", "parcels"), [
+    ("2026_027018", "AllysonThiss", ["118803050002002"]),
+    ("2026_027262", "LuisA. Perez", ["101891020008011"]),
+])
+def test_the_recorded_pdf_itself_parses(doc, grantor, parcels):
+    """The other fixtures are saved text, so only this one sees a pypdf upgrade move spaces."""
+    from src.scrapers.sources.nts_pdf import extract_pdf_text
+
+    pdf = Path(__file__).parent / "fixtures/eagleweb_benton_week/documents" / f"{doc}.pdf"
+    parsed = parse_recorded_nts(extract_pdf_text(pdf.read_bytes()))
+    assert (parsed["grantor"], parsed["parcels"]) == (grantor, parcels)

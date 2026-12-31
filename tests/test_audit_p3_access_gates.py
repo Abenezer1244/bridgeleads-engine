@@ -96,13 +96,13 @@ async def test_a_deactivated_account_cannot_use_an_emailed_download_link(client:
     ))
     await db.commit()
 
-    link = mint_download_token(str(user.id), job.id, ttl_seconds=172800)
+    link = mint_download_token(str(user.id), job.id, ttl_seconds=172800, cg=0)
     ok = await client.get(f"/jobs/{job.id}/download?token={link}")
     assert ok.status_code == 200 and "LINK OWNER" in ok.text  # positive control
 
     await db.execute(update(User).where(User.id == user.id).values(is_active=False))
     await db.commit()
-    link = mint_download_token(str(user.id), job.id, ttl_seconds=172800)
+    link = mint_download_token(str(user.id), job.id, ttl_seconds=172800, cg=0)
     refused = await client.get(f"/jobs/{job.id}/download?token={link}")
     assert refused.status_code == 401
     assert "LINK OWNER" not in refused.text

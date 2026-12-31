@@ -6,7 +6,7 @@ break the prod beat schedule. Each task BODY is delegated to a thin helper in
 src/workers/scheduler_helpers/ (grouped by theme); the task is the wrapper.
 
 Re-exports (kept importable from src.workers.scheduler for callers/tests):
-  _should_run_now, _dispatch_due_batches, _materialize_dialer_outbox,
+  _dispatch_due_batches, _materialize_dialer_outbox,
   _canary_scrape, BATCH_LEASE_MINUTES, BATCH_FORCE_MINUTES,
   BATCH_PENDING_REDISPATCH_MINUTES.
 """
@@ -36,12 +36,12 @@ from src.workers.scheduler_helpers.county import _purge_old_records_impl
 from src.workers.scheduler_helpers.dialer import (  # noqa: F401
     _dialer_push_sweep_impl,
     _materialize_dialer_outbox,
+    redrive_stranded_dialer_rows,
 )
 from src.workers.scheduler_helpers.dispatch import (  # noqa: F401
     _dispatch_due_batches,
     _dispatch_scheduled_batches_impl,
     _dispatch_scheduled_jobs_impl,
-    _should_run_now,
 )
 from src.workers.scheduler_helpers.health import (  # noqa: F401
     _canary_check_impl,
@@ -54,9 +54,13 @@ from src.workers.scheduler_helpers.onboarding import _send_onboarding_emails_imp
 from src.workers.scheduler_helpers.public_cache import _refresh_public_sample_cache_impl
 from src.workers.scheduler_helpers.registration import (
     _dispatch_pending_verification_emails_impl,
+    _purge_expired_mfa_challenge_claims_impl,
     _purge_expired_pending_registrations_impl,
 )
-from src.workers.scheduler_helpers.retention import _purge_skip_trace_pii_impl
+from src.workers.scheduler_helpers.retention import (
+    _purge_security_log_impl,
+    _purge_skip_trace_pii_impl,
+)
 
 _logger = setup_logger("worker.scheduler")
 
@@ -86,6 +90,21 @@ app.conf.beat_schedule = {
         # batch's schedule fires; Track A dispatch/recovery does the rest.
         "task": "src.workers.scheduler.dispatch_scheduled_batches",
         "schedule": 60.0,  # every 1 minute
+    },
+    "dispatch-webhooks": {
+        # Public API: fan recorded events out and lease due deliveries. Not scheduled
+        # while the API is off (below). expires: a late tick only repeats the next one.
+        "task": "src.workers.webhooks.dispatch_webhooks",
+        "schedule": 15.0,
+        "options": {"expires": 15},
+    },
+    "republish-missed-webhook-events": {  # like the one above, only while the API is on
+        "task": "src.workers.webhooks.republish_missed_events",
+        "schedule": 300.0,
+    },
+    "purge-webhook-history": {
+        "task": "src.workers.webhooks.purge_webhook_history",
+        "schedule": crontab(hour=9, minute=55),  # 09:55 UTC daily
     },
     "watchdog-stuck-jobs": {
         "task": "src.workers.scheduler.watchdog_stuck_jobs",
@@ -132,6 +151,14 @@ app.conf.beat_schedule = {
         # expires: a ping that sat in the queue past 4 min would prove a backlog,
         # not a live worker, so it is dropped and the missing ping tells the truth.
         "task": "src.workers.scheduler.ops_heartbeat",
+        "schedule": 300.0,  # every 5 minutes
+        "options": {"expires": 240},
+    },
+    "ops-metrics-check": {
+        # Phase 5: 5xx / 429 / signup-failure rates from the API's counters, queue depth
+        # and a silent-pipeline check (src/workers/ops_metrics.py). expires: a check that
+        # waited past the next tick would judge a stale window twice.
+        "task": "src.workers.scheduler.ops_metrics_check",
         "schedule": 300.0,  # every 5 minutes
         "options": {"expires": 240},
     },
@@ -195,11 +222,22 @@ app.conf.beat_schedule = {
         "task": "src.workers.scheduler.purge_skip_trace_pii",
         "schedule": crontab(hour=4, minute=10),  # daily, off-peak, after the 3am weekly
     },
+    "purge-security-log": {
+        # audit_events past SECURITY_LOG_RETENTION_DAYS. Off while that is 0.
+        "task": "src.workers.scheduler.purge_security_log",
+        "schedule": crontab(hour=4, minute=25),  # daily, off-peak
+    },
     "purge-expired-pending-registrations": {
         # Email-verification flow: delete pending_registrations rows whose verify
         # window lapsed so the table can't grow from abandoned/sprayed signups.
         "task": "src.workers.scheduler.purge_expired_pending_registrations",
         "schedule": crontab(minute=39),  # hourly at :39
+    },
+    "purge-expired-mfa-challenge-claims": {
+        # MFA / break-glass challenge claims (migration 184) outlive their 5-min
+        # challenge by a margin; drop the expired ones so the table stays small.
+        "task": "src.workers.scheduler.purge_expired_mfa_challenge_claims",
+        "schedule": crontab(minute=41),  # hourly at :41
     },
     "drive-account-deletions": {
         # Account deletion (src/workers/account_deletion_beat.py): Stripe cancel /
@@ -262,6 +300,11 @@ app.conf.beat_schedule = {
         # so RLS hid every row and the worker failed silently for weeks. Catalog-only.
         "task": "src.workers.scheduler.audit_rls_system_policies",
         "schedule": crontab(minute=47),  # hourly at :47, a free minute
+    },
+    "queue-missed-deliveries": {
+        # Email and webhook of runs whose worker died right after 'done' (migration 203).
+        "task": "src.workers.tasks.queue_missed_deliveries",
+        "schedule": 300.0,  # every 5 minutes
     },
     "dialer-push-sweep": {
         # Phase 5: push dialer-ready leads for jobs whose async skip-trace has
@@ -390,6 +433,12 @@ app.conf.beat_schedule = {
         "task": "src.workers.mailing_recovery.recover_deferred_mailing",
         "schedule": crontab(minute="3-59/10"),  # every 10 minutes from :03
     },
+    "settle-overdue-king-lookups": {
+        # Settles King owner/mailing lookups still unanswered after 30 days as gave_up.
+        # Database only: no county request, so it is clear of every source lease.
+        "task": "src.workers.king_lookup_deadline.settle_overdue_king_lookups",
+        "schedule": crontab(minute=48),  # hourly at :48
+    },
     "data-quality-sweep": {
         # Judges each job that finished in the last day, once, against its county x
         # record-type baseline (parcel / property / mailing / phone / email coverage,
@@ -461,6 +510,15 @@ app.conf.beat_schedule = {
         "task": "src.workers.cv_late_delivery.deliver_completed_held_rows_task",
         "schedule": crontab(minute="5-59/20"),  # :05, :25, :45 every hour
     },
+    "retry-held-snohomish-owners": {
+        # Checks a Snohomish row snohomish_v1 held only for its owner of record against the
+        # owner roll again, at most daily for 30 days (src/workers/snohomish_owner_evidence.py);
+        # the late-delivery tick above then delivers and bills what now qualifies. Local
+        # owner index only (the build-capable path, off the customer's run). Never bills.
+        # SNOHOMISH_LATE_DELIVERY_ENABLED.
+        "task": "src.workers.snohomish_owner_evidence.retry_held_owner_evidence_task",
+        "schedule": crontab(minute="4-59/20"),  # :04, :24, :44: a minute before each delivery tick
+    },
     "recover-deferred-property": {
         # The reading half of `property_lookup_deferred`: fills King property
         # addresses a job could not look up (condo unit extract first, then the
@@ -507,6 +565,11 @@ app.conf.beat_schedule = {
         "schedule": 120.0,  # every 2 minutes
     },
 }
+
+# Even a no-op tick uses up a worker child's task allowance (start.sh), so while the API
+# is off there is none. The switch must be set on the beat service too.
+if not settings.PUBLIC_API_ENABLED:
+    del app.conf.beat_schedule["dispatch-webhooks"], app.conf.beat_schedule["republish-missed-webhook-events"]
 
 
 # ─── Task 1: Dispatch scheduled jobs ─────────────────────────────────────────
@@ -635,6 +698,15 @@ def ops_heartbeat() -> bool:
     return ping_heartbeat()
 
 
+@app.task(name="src.workers.scheduler.ops_metrics_check")
+def ops_metrics_check() -> int:
+    """Phase 5: alert on API rates and queue depth; see src/workers/ops_metrics.py.
+    Never raises. Returns the number of alerts raised this tick."""
+    from src.workers.ops_metrics import check_ops_metrics
+
+    return len(check_ops_metrics())
+
+
 # ─── Task 4: Entitlement-window reconciliation + skip-trace reset ────────────
 
 @app.task(name="src.workers.scheduler.reconcile_quota_periods")
@@ -701,6 +773,12 @@ def purge_expired_pending_registrations() -> None:
     return _purge_expired_pending_registrations_impl()
 
 
+@app.task(name="src.workers.scheduler.purge_expired_mfa_challenge_claims")
+def purge_expired_mfa_challenge_claims() -> None:
+    """Delete expired MFA challenge claims (migration 184). Hourly."""
+    return _purge_expired_mfa_challenge_claims_impl()
+
+
 @app.task(name="src.workers.scheduler.purge_skip_trace_pii")
 def purge_skip_trace_pii() -> None:
     """Purge aged skip-trace PII (Privacy Policy §7 retention).
@@ -711,6 +789,12 @@ def purge_skip_trace_pii() -> None:
     RETENTION_PURGE_ENABLED; logs without writing while RETENTION_PURGE_DRY_RUN.
     """
     return _purge_skip_trace_pii_impl()
+
+
+@app.task(name="src.workers.scheduler.purge_security_log")
+def purge_security_log() -> int:
+    """Delete security log rows past SECURITY_LOG_RETENTION_DAYS. Daily; off while it is 0."""
+    return _purge_security_log_impl()
 
 
 @app.task(name="src.workers.scheduler.drain_email_change_outbox")
@@ -924,6 +1008,10 @@ def dialer_push_sweep() -> None:
     deliver_dialer_push (row ids only; privacy check, SSRF re-validate, HMAC,
     retry, non-fatal). No-op when no config has a dialer_webhook_url.
     """
+    try:
+        redrive_stranded_dialer_rows()
+    except Exception as exc:  # noqa: BLE001 — must not cost the sweep itself
+        _logger.warning("Dialer redrive failed: %s", str(exc)[:200])
     return _dialer_push_sweep_impl()
 
 

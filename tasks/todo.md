@@ -1,3 +1,268 @@
+# Dashboard lead charts redesign (2026-12-04 → 12-12; ALL PHASES LIVE, see BUILD_JOURNAL)
+
+Goal: the three lead charts (daily trend, top counties, record types) read correctly on real data: mostly-zero days with a few spikes from new counties loading their backlog. Inspiration: Vercel status / GitHub Pulse (a bar per day), Plausible (bar behind each row), Simple Analytics (labels on spike days), GitHub Pulse (one summary sentence).
+
+Codex consult 2026-12-04, reconciled:
+- A county's first lead day can NOT identify a backfill (a first run can span midnight; routine leads land the same day; a new record type in an old county is a second backfill). Use job attribution instead: a "first productive run" = the first DONE job (ordered by created_at, id) with at least one qualifying lead, per scraper config (= county + record type). Plain `first_lead_date` was dropped.
+- Excluding whole days for an "ongoing" comparison is wrong: subtract first-run leads in BOTH periods and keep every day.
+- One county-by-day aggregate statement feeds trend, county totals and ranks, so they can't disagree when a job flips to done between two queries.
+- Sparklines per row: deferred (90 bars in a tiny strip is unreadable; the 'other' row mixes counties).
+
+## Phase 1: frontend only (bridgeleads-web, 3 files, ships alone)
+- [x] LeadsTrendChart.tsx: LineChart -> BarChart, one bar per day; empty days stay empty; busiest-day marker kept with its text; keyboard walk of days + "Daily counts" table kept; all-zero window still shows the empty note.
+- [x] TopCountiesBars.tsx, RecordTypeMix.tsx: light bar behind each row (fill = share of the largest rendered row, since 'other' can be the largest), "227 · 30%" on the right (percent of the window total). Check narrow widths, long names, text contrast over the fill.
+- [x] Title (OWNER DECISION): keep "Leads down 69%" until Phase 3, or a neutral "Leads per day" now (Codex recommends neutral; it would also stop the extra 90-day fetch until Phase 3).
+- [x] Rig check (desktop + 375px, light + dark), tsc + eslint + build, Codex review, PR, CI, owner merge OK, verify prod.
+
+Phase 1 review: LIVE as bridgeleads-web #409 (f89a22e5, dpl_CWeYtkkZ). Owner chose the neutral title "Leads per day"; the 90-day comparison fetch and compareLast30/comparisonCopy were removed. Row fills and shares were done in RankedBars (_lib.tsx), not the two list files. Codex FAIL then PASS: share text moved to text-primary, chart-local --lead-bar (#004041 light / #52c4c3 dark) for 3:1 bars, Bar shape instead of the deprecated Cell. Not tested: Safari, real account data.
+
+## Phase 2: backend (bridgeleads-engine, 3 files: analytics.py, schemas.py, tests/test_analytics.py)
+- [x] One county-by-day aggregate (same base filters, tenant-scoped joins) derives trend, by_county and its ranking; top 8 ranked once by window total, ties broken by county then state; tail summed per day into 'other'.
+- [x] Additive fields: TrendPoint.first_run_leads (leads that day from first productive runs); AnalyticsSummary.first_runs: [{county, state, record_type, first_day, leads}] (all such runs whose leads fall in the window, computed BEFORE the top-8 fold); CountyCount.daily is NOT added (no sparklines yet).
+- [x] Pre-existing bug found by Codex (owner OK, fixed in 2b): NULL-county rows group by state, so the API can emit several 'unknown' rows. Collapse to one.
+- [x] Performance: EXPLAIN (ANALYZE, BUFFERS) of the first-productive-run lookup on the largest tenant, read-only on production, before merge. Eligibility looked up only for configs that have leads in the window.
+- [x] Tests (real test DB): first run spanning midnight; routine leads on a first-run day; new record type in an existing county; first run of a county folded into 'other'; tie across states at rank 8; a config's earlier DONE job with zero qualifying leads is skipped; sum(trend) == sum(by_county); cross-tenant isolation (another user's earlier job never makes a run "not first").
+- [x] Self-review + security §14, Codex review, PR, CI, owner merge OK, deploy check.
+
+Phase 2 review (2026-12-04): built, split in two PRs for the 5-file rule. 2a = migration 182 partial index jobs(user_id, scraper_config_id, created_at, id) WHERE status='done' (CONCURRENTLY, pattern of 178) + model + env.py + tests. 2b = one grouped statement (win CTE -> per-scraper LATERAL first-productive-run probe on plain `results` -> MATERIALIZED first_jobs -> group by day/scraper/first BEFORE the scraper_configs join), pure _rollup, additive schema (first_run_leads, first_runs), openapi.json, 8 new tests. Fixed the one-'unknown'-per-state bug. Synthetic EXPLAIN (local): 24-65 ms normal account; 200-scraper/70k-row account 24 ms (30d) / 177 ms (90d), also under force_generic_plan. Dead ends: inlined first_jobs CTE ran the probe per lead (36,520x, 10 s); per-lead scraper_configs join cost ~400 ms; status bound as a parameter would defeat the partial index in a generic plan (now a SQL literal). Codex: consult reconciled, review FAIL -> fixed -> PASS. OPEN GATE (Codex High): production EXPLAIN before merging 2b. The app role has RLS enforced and users is not readable to it, so the owner's account id is needed; or the owner accepts the synthetic evidence. Integration tests are excluded from CI's default run; run locally on a guarded test DB (17 analytics, 216 job/analytics tests pass).
+
+## Phase 3: frontend (after Phase 2 is live; <=5 files: api-types.generated.ts, lib/api.ts, LeadsTrendChart.tsx, _lib.tsx, page.tsx)
+- [x] One marker per first-run day; county and record type in the tooltip and in a text list for screen readers.
+- [x] Summary sentence: "759 leads in 30 days; 455 came from first runs of 3 new scrapers."
+- [x] Optional (OWNER DECISION): "Ongoing leads up/down X%" with first-run leads subtracted in both periods (from the same 90-day answer).
+- [x] Old-response guard: missing new fields -> Phase 1 chart, no crash.
+- [x] Same verification and ship steps as Phase 1.
+
+Phase 2/3 review (2026-12-12): LIVE. BE #719 (migration 182), #720 (one statement + first runs), #723 (per-day first-run counts), #724 (ongoing comparison, periods end yesterday); FE #416 (first-run marks), #417 (per-day names), #418 (ongoing line), #419 (arrow-key announcements). Production EXPLAIN on the owner's account (read-only): 30d 21 ms, 90d 130 ms. Codex reviewed every PR; all findings fixed before merge. Not tested: real screen reader, Safari.
+
+---
+
+# Idempotent run start: POST /jobs idempotency key (branch feat/job-create-idempotency, off main 8d46116c)
+
+Owner, 2026-12-04: close the dashboard's last open item — a lost POST /jobs response plus a retry must
+never start a second run — with full server-side idempotency, AND make the dashboard treat
+409 run_in_flight as "your run is already going" (bridgeleads-web, Phase 2).
+
+Today: `enqueue_scrape_job` already refuses a second ACTIVE run per config (409 run_in_flight, unique
+index uq_jobs_one_active_per_config, migration 104). The gap is a retry that arrives after the first
+run FINISHED (or was cancelled): it starts a new run.
+
+## Plan
+### Phase 1 — backend (this repo)
+- [ ] Migration 181: `jobs.idempotency_key VARCHAR(64) NULL` (metadata-only add, lock_timeout) + UNIQUE
+      index `uq_jobs_user_idempotency_key (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
+      built CONCURRENTLY in an autocommit block (pattern of 130/178).
+- [ ] `JobCreate.idempotency_key: str | None` (body field, not a header: the BFF forwards only
+      content-type/accept). 8-64 chars, `[A-Za-z0-9_-]`.
+- [ ] `create_job`: with a key, look up the user's job with that key FIRST (before every gate):
+      found + same scraper_config_id -> return it (201, same JobResponse; audit `job_create_replayed`;
+      no enqueue, no quota/billing effect); found + different config -> 422 `idempotency_key_reused`.
+      Not found -> existing path, job row carries the key. Concurrent same-key insert -> the unique
+      index raises; rollback, re-read, return the winner (the one-active index already handles the
+      same-config race as 409; the key index is checked first).
+- [ ] Model column + `_integrity_error_fields` handling for the new index name.
+- [ ] Tests (real Postgres): replay returns same job after it finished; replay while active; key
+      reused for another config -> 422; no key -> unchanged (409 run_in_flight, new run after done);
+      keys are per user (another user's same key is independent); invalid key -> 422; migration
+      up/down via MigrationContext.
+### Phase 2 — bridgeleads-web
+- [ ] `createJob(..., { idempotencyKey })`; Quick start keeps one key per stranded attempt in
+      `_quick-start.ts` (reused across retries, cleared on success).
+- [ ] 409 `run_in_flight` from Quick start -> open `/live/{job_id}`, clear the stranded attempt.
+- [ ] Regenerate API types if the schema drift check needs it.
+
+## Risks
+- Deploy order: backend (migration + accepting the field) BEFORE the frontend sends it; an older
+  backend would 422 an unknown field? -> check JobCreate extra handling (extra="ignore" vs forbid).
+- Key retention: keys live as long as job rows (no TTL); uniqueness is per user, clients send UUIDs.
+
+---
+
+# Dedup scoped by record type (branch feat/dedup-by-record-type, off main a3bf9d83)
+
+Owner decision 2026-11-30: each record type is its own lead. Today delivered_records is UNIQUE(user_id, dedup_hash), so a property delivered as probate hides it from that user's later tax run. dedup_hash itself stays FROZEN (property_identity.legacy_strong_signature).
+
+Design (Codex consult 2026-11-30, reconciled):
+- delivered_records gets a NON-NULL `record_type` scope. Backfill from first_job -> scraper_configs (tenant-checked), else first_result -> job -> config; unresolved claims get the reserved scope `*` = legacy wildcard, blocking every type (keeps them from billing twice). No new `*` claim is ever written after cutover, so a NOT EXISTS legacy guard on both claim writers is race-free.
+- Rollout behind DEDUP_SCOPE_BY_RECORD_TYPE (default off). Off = today's behaviour exactly, with the old UNIQUE(user_id, dedup_hash) still in place. Old constraint dropped in a LATER migration, after old workers drain; then the owner flips the switch.
+- One job = one scraper config = one record type (Codex confirmed), so config.record_type is the scope.
+
+Phases (each <= 5 files, Codex review, owner OK before the next):
+- [x] P1 migration 179 (was 177; renumbered after main took 178): nullable empty column only (IF NOT EXISTS, shape check), models.py, tests. Codex NO-GO on the first draft's backfill: an old worker's claim transfer can move a typed claim to another run, so any early type can go stale. Backfill moved to the cutover.
+- [x] P2 (Codex GO; 888 claim tests pass switch-off; legacy '*' never transferred) claim scope helper + DEDUP_SCOPE_BY_RECORD_TYPE (default off) + .env.example; claim writers/readers: tasks.py insert/owned/provenance stamp, dedup.py settled/transfer/take-unheld/blocker, cv_late_delivery discovery+lock. Every writer sets record_type; a transfer rewrites scope atomically with first_job/first_result. Flag-off identical to today.
+- [x] P3 (Codex GO after 2 NO-GOs) enrichment across types. The same-type field copy (address, mailing, amounts, subject-gated contacts) joins only a claim of EXACTLY the run's type, so no amount crosses types and '*' never donates. New-lead contact reuse was tried and REMOVED (NO-GO: ran before the skip-trace switch, owner repair and privacy checks); the enqueue's subject-keyed cache (copy_cached_answer, keyed by account+owner, not type) already serves a new cross-type lead for free. settle_charged_unanswered: when scoped, a new lead is settled only if a claim of ANOTHER concrete type holds its property (exactly the old duplicate case), by result id.
+- [x] P4 operator scripts (provenance backfill, stranded-claim release + backup record_type, orphan repair, two diags; fixed broken diag queries jobs.batch_run_id and delivered_records.job_id). Codex GO after 1 NO-GO (switch-off GROUP BY '').
+- [x] P5 (this branch) read-only impact query scripts/diag_dedup_scope_impact.py: claims by the type the cutover gives them ('*' = legacy), stored-vs-resolved disagreement, prior-run copies hidden by another type (rows AND distinct properties, all time and 30 days), unknown run types. One REPEATABLE READ, READ ONLY snapshot. claim_scope.resolved_type_sql is the shared rule. Codex NO-GO on a first draft that built the composite key early (migration 178 beside the old key): with two unique keys, a race between two same-type claim inserts can raise 23505 on the non-arbiter key, so the key is built only in the window.
+- [x] P6 built on feat/dedup-scope-cutover (migration 180, switch removed, fixtures typed; Codex GO to open the PR). MERGE ONLY IN THE OWNER'S WINDOW, runbook below. Was: P6 cutover branch (separate PR, merged ONLY in a maintenance window, owner approval): one migration, one transaction, refused while any job is active: LOCK delivered_records against writes; type every claim with resolved_type_sql (IS DISTINCT FROM); verify zero NULL and zero duplicate (user, property, type); SET NOT NULL; build UNIQUE(user_id, dedup_hash, record_type); drop UNIQUE(user_id, dedup_hash). Same PR: models.py key + NOT NULL, switch default ON (or the switch removed), switch-off tests retired, downgrade refused once any property holds two claims.
+
+### Cutover runbook (P6: PR from feat/dedup-scope-cutover; owner-run; merge = deploy = migration 180)
+Facts the steps rely on (start.sh): the API runs scripts/migrate.py at boot (advisory-locked); if 180 raises, the API boot exits and the transaction rolls back (DB stays at 179). Worker and beat never migrate: scripts/wait_for_schema.py holds their boot while the DB is behind (up to 900 s, then Railway restarts it) and LETS THEM START when the DB is ahead of their code, so an old worker can run against 180. A P6 worker against 179 fails every claim insert with 42P10 (loud, no misbilling).
+
+Before the window
+1. Run `python scripts/diag_dedup_scope_impact.py` (read-only) against prod; keep the output. `stamp disagrees` must be 0 (180 refuses otherwise; decide each first). `untyped` is what 180 will type. Read the volume proxy and decide go/no-go.
+2. Rehearse: restore a recent prod snapshot to a scratch DB at 179 and run `alembic upgrade head` there; record table size, rows typed, total runtime and how long reads were blocked (from ADD CONSTRAINT to commit). Book a window longer than that.
+
+The window (producers first, then consumers)
+3. Stop beat (Railway: scale beat to 0) so no scheduled run, late delivery, sweep or canary is enqueued.
+4. Gate job creation: scale the API to 0 so no Run now / batch can create a pending job. (start.sh runs migrations only at API boot, so with the API at 0 step 6 runs the migration itself.)
+5. Drain the workers: wait until `SELECT status, count(*) FROM jobs WHERE status IS NULL OR status NOT IN ('done','failed','cancelled') GROUP BY 1` is empty AND Celery has no active/reserved/scheduled tasks (`celery -A src.workers inspect active|reserved|scheduled`) AND the Redis queues are empty (celery, scrape-priority, scrape, enrichment; mind late-ack redeliveries). Then scale the worker to 0.
+6. Merge the P6 PR with every service still at 0. Then, from a checkout of the merge commit, run the migration as a one-off: `railway run -s api python scripts/migrate.py` (advisory-locked, the same code the API boot runs). It refuses while any job is unfinished or a stamp disagrees ("dedup scope cutover refused"); the database then stays at 179.
+7. Verify before reopening: `SELECT version_num FROM alembic_version` = 180; `\d delivered_records` shows uq_delivered_records_user_hash_type and record_type NOT NULL, and no uq_delivered_records_user_hash; every Railway service (api, worker, beat) shows the P6 commit.
+8. Reopen in order: API (its boot migration is now a no-op), then worker, then beat. Watch the first runs' logs: any 42P10 / ON CONFLICT error means an old process survived; scale it down.
+
+Rollback
+- 180 refused (DB still 179): keep the fence, fix the cause (finish/cancel the job, decide the stamp), redeploy. Do NOT reopen with P6 code on a 179 database.
+- 180 committed, must undo: keep the fence; run the P6 artifact's `alembic downgrade 179` with the migration credential (it refuses once any property holds claims of two types; then fix forward instead); verify uq_delivered_records_user_hash is back; only then deploy the pre-P6 commit and reopen. A Railway code rollback alone is unsafe.
+- Follow-ups after the cutover: remove the dead switch-off branches in claim_scope's callers (dedup, enrich, two scripts); King tax in qualification_quality invariants.
+
+Billing impact: going forward, a property reached under a second record type is billed once per type. Nothing already billed changes; legacy `*` claims keep their old cross-type protection. Production counts unverified (Claude cannot read prod): P5 ships the owner's read-only count query.
+
+# Completed-jobs count for the dashboard (branch feat/jobs-completed-count, 2026-11-30)
+
+The dashboard's "Scrapes completed today" counts done jobs in GET /jobs, which returns
+only the newest 100, so a busy day undercounts (the card says "newest 100 jobs only").
+Owner decision 2026-11-30: "today" is the viewer's browser day.
+
+Phase A (index, commit 1): migration 178 + model Index + env.py CONCURRENT_INDEXES + test.
+Phase B (endpoint, commit 2): route + schemas + rate-limit zone + tests + openapi.json.
+
+- [x] `GET /jobs/completed-count?start=&end=` -> `{"count": n}`: the caller's runs with
+      status "done" and start <= finished_at < end. Bounds are ISO 8601 with an offset,
+      parsed in the body (fixed 422 message, no echo, no-store; overflow -> 422), end >
+      start, span <= 26h. Batch children count one by one. user_id filter + RLS.
+      Declared before `/{job_id}`. OpenAPI publishes both as required date-times.
+- [x] Per-user `dashboard_read` zone (120/min, fails open, 1 s stall guard). The read-only
+      transaction is committed before the limiter wait, so a Redis stall holds no
+      Postgres connection; after_begin re-binds RLS for the count.
+- [x] Migration 178: CONCURRENTLY (user_id, status, finished_at), invalid-leftover rebuild
+      as in 130; model + CONCURRENT_INDEXES updated.
+- [x] Tests: tenant/status/NULL/half-open/batch-child counting, offsets (Z, -08:00, +14:00,
+      fractional), every refusal 422 + no-store + no echo, stalled limiter holds no
+      transaction (negative control fails 1 == 0 without the commit), migration
+      up/down/replay converge, seeded EXPLAIN uses the index with finished_at in the
+      Index Cond.
+- [x] Codex: consult before code; review 1 NO-GO (overflow 500, no index/limit, framework
+      422s), review 2 NO-GO (limiter wait held a transaction; OpenAPI optional params),
+      review 3 GO with no findings.
+- [ ] PR, merge, deploy (migration runs on deploy). Then the FE PR: browser sends local
+      midnight and the next one; KPI gets its own loading/error state; drop "newest 100".
+
+Review: 219 related tests run, 217 pass; the 2 failures are tests/test_rls_isolation.py
+"permission denied" on results/delivered_records, and they fail identically on a clean
+origin/main checkout (local DB grants), so they are not from this change. ruff clean,
+export_openapi --check OK. EXPLAIN on a 60k-run account: 5.3 ms before the index.
+
+# King follow-ups (branch fix/king-open-gaps, from main bab27e79) - 2026-11-30
+
+Owner: "do these 1 by 1 with codex in the loop; i dont accept any gap". Local only until the owner approves a push.
+Owner decisions 2026-11-30: hold King tax leads until an owner is found, then deliver + bill; dedup scoped by record type; keep 2Captcha (approved source-access method).
+
+- [x] Gap 1: worker claim honors next_retry_at; watchdog keys a lost countdown on due time (4fe99a5c, Codex GO)
+- [x] Gap 2: batch force-finalize never cuts off a child that can still finish; hard cap 360 min; cancel-before-read (ade4a120, Codex GO)
+- [x] Gap 3: safe_get(deadline=) bounds the whole request (DeadlineGuard, DNS, redirect drain) (a6d57c34, Codex GO)
+- [x] Gap 4: unavailable-type scheduled run is a visible failed job + notice (3deb2d59, Codex GO)
+- [ ] Decision: King tax hold + late bill (billing change)
+- [x] Decision: dedup_hash scoped by record type: phases 1-5 in PR #703 (switch off); cutover P6 pending
+- [ ] Decision: 2Captcha kept - record in journal
+- [ ] Follow-up: King tax runs in qualification_quality's held-row invariants. Needs every invariant JSON read guarded first (pg_input_is_valid CASE), or one malformed legacy row aborts the whole monitoring tick (Codex P1 on #701's merge; widening backed out).
+- [ ] Phase 2b: CV failed jurisdiction in batch summary (API; FE repo)
+- [ ] Playwright QA of King in the app
+- [ ] Baseline report query for the owner
+- [ ] Journal entry (incl. 11-30 prod failure + hotfix #696, canary RECOVERED 14:29 UTC)
+
+# King County WA: seven-record-type reliability audit (branch feat/king-wa-seven-record-types-reliability, this worktree)
+
+Started 2026-11-27. NOTHING pushed/deployed. Owner approval needed before each phase.
+
+## Audit findings (code read 2026-11-27, origin/main 5dfd8a98)
+Most historical defects A-G were already fixed (journal 06-15 .. 11-07):
+- A tax fields: balance/oldest year #52/#56, owner via eRealProperty #80-#83/#298/#303/#512, mailing via RPAcct #88. Date blank BY DESIGN (receivable roll has no event date).
+- B eRealProperty breaker: fixed repeatedly (#83/#302/#518/#529). No record of the "~153 deferred" figure.
+- C CV party name: complaint label removed #299 (1,782 rows repaired). "PUBLIC" was a probate placeholder, fixed in Test 7.
+- D trustee_sale NULL counts: pre-migration-099 rows; guard + alert #598, 0 NULL since.
+- E prefc auction/principal: source-bound (no permitted King NTS source beyond Queen Anne News); NULL by design.
+- F dedup: per-account claims (delivered_records UNIQUE(user_id, dedup_hash)).
+- G batch: leases + 90-min force finalize (#24, #503/#504).
+
+Confirmed OPEN defects (verified by reading the code):
+1. king_wa_probate.py:236-240 a chunk that raises a non-RuntimeError is skipped with a warning; the job still finishes DONE with a 90-day window missing (silent partial). Affects probate, pre_foreclosure, death_certificate.
+2. king_wa_probate.py:717-726 GetSearchResults asks for length=1000 and never compares recordsTotal to rows returned: a chunk over 1000 rows truncates silently.
+3. scheduler_helpers/batch.py:48-55 parent finalize picks LIMIT 20 running parents with no ORDER BY and filters readiness after the limit: ready parents can starve. A finalize that keeps raising retries forever with only a log line.
+4. Deferred mailing/owner/property rows: phase-1 failures rotate without charging an attempt; no age cap or backlog-age alert (mailing_recovery.py:367-373).
+
+OWNER DECISIONS (billing/product semantics, not changed without approval):
+5. Tax leads are delivered + billed with no owner name while owner_lookup_deferred (owner_recovery.py header: 22,009 of 22,855 unnamed on 10-12). The brief requires a verified owner before delivery. Fix = extend the CV hold+late-delivery gate to King tax. Changes billing.
+6. dedup_hash = sha256(parcel|address), not scoped by record type (FROZEN billing signature, property_identity.py:64). A property delivered as probate hides it from that user's later tax run.
+
+BLOCKED / SOURCE-LIMITED:
+- divorce: no King source; Superior Court (KC Script) needs research on permitted automation. Connector row deleted in migration 010.
+- death_certificate: is the Recorder "death cert" recorded instrument, not a vital record. Classification honest only if labelled so.
+- trustee_sale: Queen Anne News only; DJC (main venue) is paid.
+- Baseline metrics: production DB reads are blocked for Claude. Owner runs scripts/data_quality_report.py (read-only) or a King baseline query I prepare.
+
+## Codex Review A (2026-11-27, codex-cli 0.166.0) and reconciliation
+Codex could not read the edited todo.md (sandbox access denied) but verified the code itself.
+- Agrees defect 1 is P1. Change: propagate the ORIGINAL exception (delete the except/continue), do not wrap in RuntimeError, so transient Playwright errors keep their 2 bounded whole-job retries. Adopted.
+- Pagination does not prove exhaustion (supports defect 2). Truncation is deterministic, so a terminal fail-loud raise is right (a retry would truncate again and pay 2Captcha again).
+- Batch: 90-min force finalize can overtake a pending child retry; that is existing design, documented, not changed in Phase 1.
+- New P2s added to Phase 2: trustee_sale ships a non-empty scrape from a stale NTS cache with only a log warning (trustee_sale.py:357) and its source-gap check always returns None (:393); a failed CV jurisdiction yields a done child whose warning never reaches the batch summary (king_wa_code_violation.py:243, batch_export.py:769); King tax treats a transient Socrata outage as terminal (king_wa_tax_delinquent.py:478).
+
+## Phase 1 (code, <=5 files) - owner approved 2026-11-27
+- [x] Fix 1: chunk failure propagates with its own type (transient keeps the worker's bounded retry), no silent skip
+- [x] Fix 2: a full 1000-row page without an exact count (recordsFiltered, else recordsTotal) raises; partial pages pass
+- [x] Fix 3: completion sweep has no LIMIT on selection, orders least-recently-claimed first, finalizes at most 20; a failing finalize keeps its lease; batch runs stuck running > 3h alert (health.py)
+- [x] Fix 3b (Codex round 2/3): recovery sweep and watchdog leave a child in retry backoff alone (next_retry_at NULL or due)
+- [x] Tests: tests/test_king_landmark_completeness.py (6), tests/test_batch_finalize_order.py (6); each failed against the reverted code
+- [x] Suites: 76 passed (new + batch_recovery + king_probate_rows + workers); targeted 67-file run 1049 passed + 2 db_canary timing flakes (pass 20/20 alone on main and branch); ruff clean
+- [x] Codex review: rounds 1-3 NO-GO, all findings fixed; round 4 GO (no Critical/High/Medium)
+
+### Phase 1 review
+- Files: src/scrapers/king_wa_probate.py, src/workers/scheduler_helpers/batch.py, src/workers/scheduler_helpers/health.py, 2 new test files.
+- Behaviour change: a King recorder run with a failed or possibly truncated window now FAILS instead of finishing DONE short. More visible failures are expected; that is the point.
+- Not verified live: LandmarkWeb's recordsTotal/recordsFiltered semantics (no prod access). The full-page rule is safe either way; if counts are absent, a window with exactly 1000 rows raises and chunk_days must shrink.
+- Not committed upstream: local commit only, no push.
+
+## Phase 2 - after Phase 1 (owner approved 2026-11-28)
+### Phase 2a (local commit, not pushed)
+- [x] Fix 4: deferred-backlog age alert: watchdog, at most once a day (Redis NX gate before the scan, 60s statement timeout, 1h retry on failure). Counts only rows the owner/property sweeps would still pick up, by reusing their own _ELIGIBLE_ROW; mailing counts unfilled flagged rows. No behaviour change.
+- [x] Codex P2: King tax Socrata outage that outlasts page retries -> TransientScrapeError (worker re-runs the job, bounded: 2 retries); 4xx stays terminal; message reports the real attempt count
+- [x] Codex P2: trustee_sale stale cache with records -> customer job-log warning "Some upcoming trustee sales may be missing from these results..."
+- [x] Tests: tests/test_king_phase2_reliability.py (5); each fix fails against reverted code; mutants on the gate and each spliced predicate fail
+- [x] Codex: rounds 1-4 NO-GO (test touched live gate/alert routes; duplicates; over_quota; King-confirmed absent PIN), round 5 GO
+- Note: tests/test_done_without_count_alert.py is order-sensitive (counts every ops_alert row of the last minute; fails right after test_workers.py, passes alone). Pre-existing, not changed.
+### Per-type Codex reviews (2026-11-28, read-only, HEAD 3eb67333; raw output in session scratchpad)
+Verdicts: probate NOT READY, pre_foreclosure NOT READY, death_certificate NOT READY, trustee_sale NOT READY, tax_delinquent NOT READY, code_violation NOT READY, divorce READY WITH CAVEATS (stays unavailable).
+Verified against code by Claude (all pre-existing):
+- [x] R1 recorder: same-day range walks 0 windows -> DONE 0 (king_wa_probate.py:206, base_scraper.py:113)
+- [x] R2 recorder: category select / date fill failure only warns; submit falls back to doctype '60' / blank dates (:627-662, :734-743)
+- [x] R3 recorder: DocumentTypeSearch status ignored; 429/5xx HTML -> resp.json() error -> terminal (:849-877)
+- [x] R4 recorder: page with recordsFiltered > rows returned passes (Phase 1 only checks full pages) (:73-96)
+- [x] R5 death_certificate: no party orientation (agency as party_name, decedent as heirs) (:991)
+- [x] R6 recorder: PID scan stops at first LOT/SEC cell; later PID cell lost, row dropped (:955-965)
+- [x] T1 trustee crawl: heartbeat counts an issue fresh if ANY block upserted while others errored (nts_crawler.py:705-722, :877-879)
+- [x] X1 tax: an unreadable charge line is skipped while the parcel still emits a short balance (king_wa_tax_delinquent.py:292-296)
+- [x] X2 tax: sync HTTP inside asyncio.wait_for; 30-min scrape timeout cannot fire (tasks.py:993) - Celery 60-min limit still applies
+- [x] A1 Phase 2a alert body says "delivered" but counts held no_address rows too (health.py) - wording
+- [x] D1 divorce: a saved King divorce config can still enqueue; worker fails it as unsupported (config_eligibility.py, dispatch.py)
+Codex-reported, not yet verified by Claude: CV survivor election can keep the unqualified twin (dedup.py:377,820); Bellevue stale-mirror fallback; CV/Seattle/Bellevue/Burien drop malformed rows silently; trustee UTC vs Pacific expiry; parcel-only APN key collapses two sales; 40-page PDF cap; CSV labels (Principal Owing, case number as legal description, certified-mail date as Date Recorded); batch force-finalize race marking a DONE child timed out.
+Rejected: "Tracerfy reachable for King types" - skip trace is the paid, opt-in customer feature (global flag + token + plan + config); not a defect. The brief's "do not trigger paid lookups" binds the agent, not the product.
+Owner/legal items: King recorder solves reCAPTCHA via 2Captcha (king_wa_probate.py:328-367) - existing production design, needs a source-policy decision; cross-type dedup (decision 6) confirmed by 4 reviews.
+
+Batch 2c-b notes: T1 heartbeat needs a fully saved issue (partial alert opt-in, PDF path only; shared with Snohomish's Pacific Publishing crawl). X1 quarantine is window-aware and an all-quarantined empty scan fails loud. X2 25-min scan deadline also bounds the body read (safe_get deadline=, opt-in). Open by decision (Codex Medium): a gzip body decoding to nothing between receives can hold read1 past the deadline; Celery 60-min hard limit bounds it.
+
+D1 notes: one rule (registry.unavailable_record_type = the worker's pick_connector) gates Run now (422 with the sentence; run slot named first), the scheduler (skip + log) and batch fan-out (no Job; failed_children reason + code type_unavailable, counted in children_failed; plan blocks and in-flight children keep their own reasons). Eligibility reports it under the existing config_inactive code, so the API Literal and frontend are unchanged. Files: 5 src + 3 test (over the 5-file phase cap; one logical change).
+
+### Adversarial review (2026-11-29)
+- Round 1 DO NOT SHIP (7 High, 4 Medium, 1 Low; most pre-existing or needs-live-check). Fixed: JSON result is the whole window, null readback, string counts, lease stamp, undated sale = lost, tax customer warning, oldest-run alert key (af9a9ef8). Merged origin/main (7651b718, nts_crawler conflict kept both rules).
+- Round 3 verdict SHIP (against main 37e1bd98). Open items and live checks: see docs/BUILD_JOURNAL.md 2026-11-29.
+
+### Phase 2b (needs owner OK: API/FE change)
+- [ ] Codex P2: a failed CV jurisdiction (partial scrape) reaches the batch summary, not only the child job log
+- [ ] Items 5, 6 only on owner decision
+- [ ] Per-type Codex reviews (7) + final adversarial review
+- [ ] Playwright QA on local stack
+
+
 # Benton County WA: audit 2 live types + investigate 5 new (branch feat/benton-wa-seven-record-types, worktree C:/Users/micha/bl-wt/benton-7)
 
 Started 2026-11-12. NOTHING pushed/deployed. Owner approval needed before each phase.

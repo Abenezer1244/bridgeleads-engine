@@ -194,7 +194,8 @@ async def test_a_later_run_takes_the_claim_of_a_held_row(db, business_user):
     held = await _row(db, old_job, business_user.id, parcel=parcel, dedup_hash=h,
                       enrichment_data={DELIVERY_EXCLUDED_KEY: NO_ADDRESS})
     db.add(DeliveredRecord(id=str(uuid.uuid4()), user_id=business_user.id, dedup_hash=h,
-                           first_result_id=held, first_job_id=old_job, parcel_id=parcel))
+                           first_result_id=held, first_job_id=old_job, parcel_id=parcel,
+                           record_type=cfg.record_type))
     await db.commit()
     await _recover_mailing(db, held)
     assert await _count(db, old_job, actionable_condition()) == 0

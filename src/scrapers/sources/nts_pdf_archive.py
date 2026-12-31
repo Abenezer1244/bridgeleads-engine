@@ -59,12 +59,16 @@ ARCHIVE_SOURCES: dict[str, dict] = {
         "county": "king",
         "names": king_names,
         "weekday": 2,
+        "slip_days": (0, 1),
     },
     "snohomish_tribune": {
         "prefix": "/static-4/snoho/images/",
         "county": "snohomish",
         "names": snoho_names,
         "weekday": 2,
+        # The 2026-09-23 issue came out on Friday as "Legals - 9-25-26.pdf", two days
+        # late, and was never cached. Wednesday + 2 never reaches the next Wednesday.
+        "slip_days": (0, 1, 2),
     },
 }
 
@@ -88,31 +92,50 @@ def recent_issue_dates(source: str, today: date, weeks: int) -> list[date]:
     return [newest - timedelta(weeks=i) for i in range(weeks - 1, -1, -1)]
 
 
-# Days AFTER the nominal issue weekday to also probe. The Snohomish Tribune has slipped
-# an issue by a day (2026-08-27 was a Thursday), and a slipped issue in a week the crawl
-# also missed would otherwise be unrecoverable by this route (Codex P3). Probed only for
-# issues that are actually due, and only after the nominal day misses, so a healthy
-# cache pays nothing.
-_SLIP_DAYS = (0, 1)
-
-
 def candidate_urls(source: str, today: date, weeks: int) -> list[list[str]]:
     """Per issue date (oldest first), the candidate URLs to try in order.
 
-    Within one issue the order is: nominal day's spellings first, then the slipped
-    day's. The caller stops at the first URL that actually downloads.
+    Within one issue the order is: nominal day's spellings first, then each slipped
+    day's (the source's ``slip_days``: days AFTER the nominal weekday a paper has
+    actually published late, so a late issue in a week the crawl also missed stays
+    recoverable). A day after ``today`` cannot have been published and is not probed.
+    Probed only for issues that are due, and only after the nominal day misses, so a
+    healthy cache pays nothing. The caller stops at the first URL that downloads.
     """
     cfg = ARCHIVE_SOURCES[source]
     out = []
     for d in recent_issue_dates(source, today, weeks):
         urls = []
-        for slip in _SLIP_DAYS:
-            for n in cfg["names"](d + timedelta(days=slip)):
+        for slip in cfg["slip_days"]:
+            day = d + timedelta(days=slip)
+            if day > today:
+                break
+            for n in cfg["names"](day):
                 url = issue_url(source, n)
                 if url not in urls:
                     urls.append(url)
         out.append(urls)
     return out
+
+
+# A weekly paper whose linked issue is this old has stopped publishing, or its page
+# still links an old PDF. Judged from the issue's own filename date, so a current issue
+# with no trustee sale is still current. Three weeks leaves room for a skipped week.
+ISSUE_STALE_AFTER = timedelta(days=21)
+
+
+def issue_age_reason(newest_issue: date | None, today: date) -> str | None:
+    """Why the newest weekly issue cannot be trusted as current, or None if it can.
+
+    Pure. None in means no issue date is known (an undated filename, or notices
+    cached before issue dates were stored); that is not evidence of staleness.
+    """
+    if newest_issue is None or today - newest_issue <= ISSUE_STALE_AFTER:
+        return None
+    return (
+        f"the newest legals issue is dated {newest_issue.isoformat()} "
+        f"({(today - newest_issue).days} days old)"
+    )
 
 
 # The date at the end of every spelling above: "M-D-YY.pdf" or "MM-DD-YY.pdf".

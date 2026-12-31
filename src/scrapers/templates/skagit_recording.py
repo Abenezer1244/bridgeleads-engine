@@ -62,7 +62,7 @@ _DOC_TYPE_MAP = {
     ],
     "pre_foreclosure": [
         "LIS PENDENS", "NOTICE OF TRUSTEE", "TRUSTEE SALE",
-        "TRUSTEE'S SALE", "NOTICE OF DEFAULT", "FORECLOSURE",
+        "TRUSTEE'S SALE", "TRUSTEES SALE", "NOTICE OF DEFAULT", "FORECLOSURE",
     ],
     "tax_delinquent": [
         "TAX LIEN", "CERTIFICATE OF DELINQUENCY", "CERTIFICATE OF SALE",
@@ -85,7 +85,7 @@ _DOC_TYPE_MAP = {
 # refine map in lockstep (Codex: require both mappings or fail closed).
 _CANONICAL_REFINE_KEYWORDS: dict[str, list[str]] = {
     "lis_pendens": ["LIS PENDENS"],
-    "notice_of_trustee_sale": ["NOTICE OF TRUSTEE", "TRUSTEE SALE", "TRUSTEE'S SALE"],
+    "notice_of_trustee_sale": ["NOTICE OF TRUSTEE", "TRUSTEE SALE", "TRUSTEE'S SALE", "TRUSTEES SALE"],
     "notice_of_default": ["NOTICE OF DEFAULT"],
     "notice_of_foreclosure": ["FORECLOSURE"],
 }
@@ -176,12 +176,13 @@ class SkagitRecordingScraper(BridgeScraper):
         "pre_foreclosure": [
             "Lis Pendens", "Notice Of Default", "Notice Of Foreclosure",
             "Notice Of Trustees Sale",
+            "Amended Notice Trustees Sale", "Amend Lis Pendens",
         ],
         "tax_delinquent": [
             "Federal Tax Lien",
         ],
         "divorce": [
-            "Decree-divorce",
+            "Decree-divorce", "Decree Of Dissolution Of Marri",
         ],
     }
 
@@ -402,7 +403,8 @@ class SkagitRecordingScraper(BridgeScraper):
                 let best = null;
                 for (const t of tables) {
                     const rows = Array.from(t.querySelectorAll('tr'));
-                    if (rows.length < 3) continue;
+                    // Header plus one row: a search with a single result (live 2026-12-29).
+                    if (rows.length < 2) continue;
                     // Find table with Grantor/Grantee headers
                     const text = t.textContent || '';
                     if (text.includes('Grantor') && text.includes('Grantee')) {
@@ -427,7 +429,9 @@ class SkagitRecordingScraper(BridgeScraper):
                     const grantee = (cells[5] || {}).innerHTML?.trim() || '';
                     const comment = (cells[7] || {}).textContent?.trim() || '';
                     const legal = (cells[8] || {}).textContent?.trim() || '';
-                    const parcelCell = (cells[9] || {}).textContent?.trim() || '';
+                    // innerText keeps the <br> before the map number; textContent glued
+                    // the two into one wrong parcel (live 2026-12-30).
+                    const parcelCell = (cells[9] || {}).innerText?.trim() || '';
                     out.push({cell3, grantor, grantee, comment, legal, parcelCell});
                 }
                 return out;
@@ -505,15 +509,15 @@ class SkagitRecordingScraper(BridgeScraper):
                 if legal:
                     record.legal_description = legal[:200]
 
-                # Parcel — cell contains "P125914\n35040\n2-3-005-0100" etc
-                # concatenated. The ACTUAL parcel is the "P" + digits portion
+                # Parcel — cell contains "P125914\n35040\n2-3-005-0100" etc,
+                # one per line. The ACTUAL parcel is the "P" + digits portion
                 # (e.g. "P125914") — the rest is PLSS/tax account data.
                 # The WA statewide GIS matches on just the P-number.
                 parcel_text = item.get("parcelCell", "")
-                parcel_match = re.search(r"(P\d{4,})", parcel_text)
+                parcel_match = re.search(r"\b(P\d{4,6})\b", parcel_text)
                 if parcel_match:
                     record.parcel_id = parcel_match.group(1)
-                # No bare-digit fallback: the parcelCell concatenates PLSS /
+                # No bare-digit fallback: the parcelCell also carries PLSS /
                 # tax-account / permit numbers, so a generic \d{6,} grab stores a
                 # WRONG parcel_id (poisoning enrichment + the dedup/property key).
                 # Prefer no parcel — require_parcel_id=True drops the row cleanly.

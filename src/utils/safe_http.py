@@ -15,12 +15,19 @@ SSRF vectors. This module centralizes the safe path:
 Lives in utils (not on BridgeScraper) so plain enrichment modules like
 ``county_gis`` can use it without importing the scraper base class.
 """
+import time
 from urllib.parse import urljoin, urlparse
 
 import requests
 
 from src.api.middleware.security import _normalize_hostname, validate_scraping_target
-from src.utils.pinned_http import is_blocked_destination, pinned_session
+from src.utils.pinned_http import (
+    DeadlineGuard,
+    NoRedirectSession,
+    is_blocked_destination,
+    pinned_session,
+    run_within,
+)
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -28,14 +35,14 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 # approved, resolved in the same step, so a DNS answer that changes between
 # validate_scraping_target and the connect (rebinding) cannot reach an internal
 # host. No proxies, ambient or explicit: a proxy would resolve for us.
-_SESSION = pinned_session()
+_SESSION = pinned_session(session_cls=NoRedirectSession)
 
 
-def _get(url: str, **kwargs) -> requests.Response:
+def _get(url: str, session: requests.Session | None = None, **kwargs) -> requests.Response:
     """``_SESSION.get``, with a connect-time SSRF refusal raised as the ValueError
     every caller already handles for a refused target."""
     try:
-        return _SESSION.get(url, **kwargs)
+        return (session or _SESSION).get(url, **kwargs)
     except requests.RequestException as exc:
         if is_blocked_destination(exc):
             raise ValueError("Scraping target not permitted") from None
@@ -69,7 +76,8 @@ def same_origin(url: str, ref: str) -> bool:
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
-def _read_capped(resp: requests.Response, max_bytes: int) -> requests.Response:
+def _read_capped(resp: requests.Response, max_bytes: int,
+                 deadline: float | None = None) -> requests.Response:
     """Materialize a streamed response under a byte budget.
 
     Reads via iter_content and stores the result on the Response, so callers
@@ -90,8 +98,12 @@ def _read_capped(resp: requests.Response, max_bytes: int) -> requests.Response:
 
     chunks: list[bytes] = []
     total = 0
+    # With a deadline, one network receive at a time so a body that keeps dripping
+    # bytes inside the read timeout cannot hold the caller past it.
+    source = (resp.iter_content(chunk_size=64 * 1024) if deadline is None
+              else _deadline_chunks(resp, 64 * 1024, deadline))
     try:
-        for chunk in resp.iter_content(chunk_size=64 * 1024):
+        for chunk in source:
             if not chunk:
                 continue
             total += len(chunk)
@@ -119,8 +131,12 @@ def safe_get(
     headers: dict | None = None,
     timeout: int = 10,
     max_bytes: int = _MAX_RESPONSE_BYTES,
+    deadline: float | None = None,
 ) -> requests.Response:
     """SSRF-guarded ``requests.get``. Raises ``ValueError`` if not permitted.
+
+    ``deadline`` (a ``time.monotonic()`` value) bounds the body read's wall time;
+    past it the read stops with ``requests.exceptions.ReadTimeout``.
 
     Args:
         url: absolute URL to fetch (resolve relative hrefs before calling).
@@ -131,19 +147,58 @@ def safe_get(
             scrape allowlist; default False (block private/metadata IPs and
             resolve, but allow any public host — for GIS/3rd-party endpoints).
     """
-    validate_scraping_target(url, require_allowlisted=require_allowlisted, resolve=True)
+    if deadline is None:
+        validate_scraping_target(url, require_allowlisted=require_allowlisted, resolve=True)
+    else:  # its DNS lookup counts against the deadline too
+        try:
+            run_within(deadline, lambda: validate_scraping_target(
+                url, require_allowlisted=require_allowlisted, resolve=True))
+        except TimeoutError as exc:
+            raise _past_deadline() from exc
     if same_origin_as is not None and not same_origin(url, same_origin_as):
         raise ValueError("Refusing to send request to a different origin")
-    resp = _get(
-        url,
-        params=params,
-        cookies=cookies,
-        headers=headers,
-        timeout=timeout,
-        allow_redirects=False,  # a 3xx must not bounce us to an internal host
-        stream=True,  # so _read_capped can abort before the body exhausts memory
-    )
-    return _read_capped(resp, max_bytes)
+    kwargs = {
+        "params": params,
+        "cookies": cookies,
+        "headers": headers,
+        "timeout": timeout,
+        "allow_redirects": False,  # a 3xx must not bounce us to an internal host
+        "stream": True,  # so _read_capped can abort before the body exhausts memory
+    }
+    if deadline is None:
+        return _read_capped(_get(url, **kwargs), max_bytes)
+    return _get_by_deadline(url, deadline, max_bytes, kwargs)
+
+
+def _past_deadline() -> requests.exceptions.ReadTimeout:
+    return requests.exceptions.ReadTimeout("request exceeded its deadline")
+
+
+def _get_by_deadline(url: str, deadline: float, max_bytes: int, kwargs: dict) -> requests.Response:
+    """The whole request (connect, TLS, headers, body) within ``deadline``.
+
+    A fresh pinned session so the connection is opened under the guard, which shuts
+    it down at the deadline. A transport failure past the deadline is a ReadTimeout,
+    the transient error the callers already retry; SSRF and size-cap ValueErrors pass
+    through unchanged."""
+    if time.monotonic() >= deadline:
+        raise _past_deadline()
+    session = pinned_session(session_cls=NoRedirectSession)
+    try:
+        with DeadlineGuard(deadline):
+            try:
+                resp = _read_capped(_get(url, session=session, **kwargs), max_bytes, deadline)
+            except ValueError:
+                raise
+            except (requests.RequestException, OSError) as exc:
+                if time.monotonic() >= deadline:
+                    raise _past_deadline() from exc
+                raise
+        if time.monotonic() > deadline:
+            raise _past_deadline()
+        return resp
+    finally:
+        session.close()
 
 
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
@@ -287,6 +342,32 @@ def safe_download_to_file(
     if total == 0:
         raise ValueError("Download produced an empty file")
     return total
+
+
+def _deadline_chunks(resp, chunk_size: int, deadline: float):
+    """_read1_chunks under a wall deadline, checked after every receive AND at end of
+    body (a terminating chunk sent late still overruns). Raises the same requests
+    exceptions iter_content would, so callers' retry rules are unchanged."""
+    import urllib3.exceptions
+
+    def _past() -> None:
+        if time.monotonic() > deadline:
+            resp.close()
+            raise requests.exceptions.ReadTimeout("response body exceeded its deadline")
+
+    try:
+        for chunk in _read1_chunks(resp, chunk_size):
+            _past()
+            yield chunk
+    except urllib3.exceptions.ReadTimeoutError as exc:
+        raise requests.exceptions.ConnectionError(exc) from exc  # as iter_content does
+    except urllib3.exceptions.ProtocolError as exc:
+        raise requests.exceptions.ChunkedEncodingError(exc) from exc
+    except urllib3.exceptions.DecodeError as exc:
+        raise requests.exceptions.ContentDecodingError(exc) from exc
+    except urllib3.exceptions.SSLError as exc:
+        raise requests.exceptions.SSLError(exc) from exc
+    _past()
 
 
 def _read1_chunks(resp, chunk_size: int):

@@ -2,6 +2,12 @@ version: "3.9"
 
 # BridgeLeads production stack
 # Usage: docker-compose -f docker-compose.prod.yml up -d
+#
+# DORMANT (2026-12-13): production runs on Railway, not from this file, and its
+# Prometheus/Grafana/Loki services and monitoring/*.yml are not deployed anywhere: nothing
+# scrapes them and none of monitoring/alerts.yml's rules can fire. Live alerting is
+# src/workers/ops_alerts.py (e-mail + the incident webhook), fed by the beat checks; see
+# docs/loadtest/MONITORING.md. Kept for reference only (audit S3-53).
 
 x-api-env: &api-env
   DATABASE_URL: ${DATABASE_URL}

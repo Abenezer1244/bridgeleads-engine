@@ -13,10 +13,15 @@ import os
 import uuid
 from pathlib import Path
 
+from celery.signals import worker_ready
 from sentry_sdk.transport import Transport
 
 from src.utils.error_tracking import init_error_tracking
-from src.workers import app
+from src.workers import _warm_snohomish_owner_index, app
+
+# A booting worker downloads Snohomish County's owner export: never from a test.
+if not worker_ready.disconnect(_warm_snohomish_owner_index):
+    raise RuntimeError("P003 harness: the Snohomish warm-up was not disconnected")
 
 
 class DirTransport(Transport):

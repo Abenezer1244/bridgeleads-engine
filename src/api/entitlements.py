@@ -345,8 +345,15 @@ async def enforce_entitlements(
     counties: Iterable[str],
     record_types: Iterable[str],
     context: str,
+    plan: str | None = None,
+    require_enforcement: bool = False,
 ) -> None:
     """Validate county + record-type entitlements for a create request.
+
+    ``plan`` (normalized) overrides ``user.plan``: the public API passes the plan in
+    force at the request (quota_window.effective_plan), so a lapsed downgrade window
+    cannot keep the old plan's caps. ``require_enforcement`` refuses even while
+    ENTITLEMENT_ENFORCEMENT is off: the public API never runs in audit mode.
 
     ``state`` is the (single) state the requested counties belong to — both the
     scraper-create and batch-create flows scope one state per request.
@@ -354,7 +361,8 @@ async def enforce_entitlements(
     Raises HTTP 402 when ``settings.ENTITLEMENT_ENFORCEMENT`` is true and a limit
     is exceeded; otherwise logs the would-block at INFO and returns (audit mode).
     """
-    plan = _plan_of(user)
+    plan = normalize_plan(plan) if plan is not None else _plan_of(user)
+    enforce = settings.ENTITLEMENT_ENFORCEMENT or require_enforcement
 
     # TOCTOU fix: when enforcing, serialize concurrent creates for THIS user with a
     # per-user advisory xact lock so the distinct-county count below can't be raced.
@@ -362,7 +370,7 @@ async def enforce_entitlements(
     # concurrent create blocks until the first is visible. No-op in audit mode (the
     # count blocks nothing there, so the lock would only add needless serialization).
     # Namespaced classid 4242 ("entitlement") to avoid collision with other locks.
-    if settings.ENTITLEMENT_ENFORCEMENT:
+    if enforce:
         await db.execute(
             text("SELECT pg_advisory_xact_lock(4242, hashtext(:uid))"),
             {"uid": str(user.id)},
@@ -383,7 +391,7 @@ async def enforce_entitlements(
         return
 
     summary = " ".join(v.message for v in problems)
-    if settings.ENTITLEMENT_ENFORCEMENT:
+    if enforce:
         raise plan_limit_http(combine_violations(problems))
     # Audit/log-only: infrastructure shipped, enforcement deferred.
     _logger.info(

@@ -95,6 +95,11 @@ def test_the_mapping_covers_the_csv_contract():
         "lead_subtype", "default_amount_type", *_DERIVED_NEVER_SELECTED,
         # A projected scalar alias from enrichment_data (pinned below), like lead_subtype.
         "foreclosure_minimum_bid",
+        # Derived from auction_date at export time (2026-11-28), like days_to_auction.
+        "auction_status",
+        # Derived from the projected king_tax facts (2026-12-26).
+        "tax_balance_as_of", "tax_balance_status", "tax_payment_status", "tax_state", "tax_sale_date",
+        "owner_name_basis",   # King names only (2026-12-26)
     }
     assert unclassified == known_non_row, (
         "OVERLAP_LEAD_COLUMNS changed. Classify the new column as row-backed "
@@ -121,7 +126,7 @@ def test_every_segment_query_projects_the_amount_basis(name):
     """Without it a principal reads as "Amount stated in notice" in every Lists CSV:
     segment rows carry no enrichment_data, so the alias is the only carrier."""
     sql = _sql_without_comments(ALL_SEGMENT_SQL[name])
-    assert "r.enrichment_data->'nts'->>'amount_basis' AS default_amount_basis" in sql
+    assert "ELSE r.enrichment_data->'nts'->>'amount_basis' END) AS default_amount_basis" in sql
     assert "rk.default_amount_basis" in sql
 
 

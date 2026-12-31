@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-from src.api.quota_window import as_utc, effective_window, is_frozen, should_roll
+from src.api.quota_window import as_utc, effective_window, has_ended, is_frozen, should_roll
 
 __all__ = [
     "RunEligibility",
@@ -207,7 +207,7 @@ def run_eligibility(user, now: datetime | None = None) -> RunEligibility:
     # inside that gap — and it is the gap that a lost webhook makes unbounded.
     # (Codex)
     ends_at = getattr(user, "entitlement_ends_at", None)
-    if ends_at is not None and now >= as_utc(ends_at):
+    if has_ended(user, now):
         return RunEligibility(False, "ended", ENDED_MESSAGE)
     if is_over_record_limit(user, now):
         reset = next_quota_reset(user, now)
