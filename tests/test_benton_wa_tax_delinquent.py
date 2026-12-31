@@ -219,3 +219,12 @@ async def test_a_listing_beside_old_results_is_still_read(monkeypatch):
 async def test_an_unknown_document_is_never_a_zero(monkeypatch):
     with pytest.raises(ValueError, match="PARCELS IN TAX FORECLOSURE"):
         await _county(monkeypatch, {"results": _RESULTS, "new": "2027 SOMETHING ELSE"}).scrape("", "")
+
+
+def test_a_tax_lead_records_the_account_page_as_its_assessor_lookup():
+    records, _ = build_records(parse_listing(_listing_text()), _answers(), "u")
+    for r in records:
+        e = r.enrichment_data
+        assert e["assessor_lookup"] == {"source": "pacs_benton", "parcel": r.parcel_id,
+                                        "outcome": "found", "checked_at": "2026-11-12"}
+        assert e["assessor_current_owner"] and "title_status" not in e
