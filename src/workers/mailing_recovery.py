@@ -51,6 +51,7 @@ from datetime import UTC, datetime
 from sqlalchemy import text as sa_text
 
 from src.config import settings
+from src.utils.lead_formatting import assessor_evidence, current_owner_fields
 from src.utils.logger import setup_logger
 from src.workers.tasks_helpers.enrich import KING_ACCOUNT_RESOLVER
 
@@ -493,8 +494,12 @@ def _apply(db, by_parcel: dict, parcels: list[str], enriched: dict, stats: dict)
                        # that lacked it is part of that proof.
                        snapshot=(data.get("snapshot")
                                  if mailing or outcome == "parcel_not_found" else None),
-                       extra=(_owner_keys(row, data.get("owner_name")) | _clark_verdict(
-                           row, data.get("owner_of_record"))) if mailing else None)
+                       extra=((_owner_keys(row, data.get("owner_name")) | _clark_verdict(
+                           row, data.get("owner_of_record"))) if mailing else {})
+                       | assessor_evidence(data.get("county"), pid, outcome,
+                                           party_name=getattr(row, "party_name", None),
+                                           record_type=getattr(row, "record_type", None),
+                                           owner=data.get("owner_name") if mailing else None))
 
         _key = {"found": "found", "none": "none", "parcel_not_found": "none",
                 "parcel_mismatch": "parcel_mismatch",
@@ -521,10 +526,7 @@ def _owner_keys(row, owner: str | None) -> dict:
     (Benton 2026-11-15: a parcel an unrelated buyer owns carried no flag)."""
     if not owner or getattr(row, "record_type", None) not in ("probate", "death_certificate"):
         return {}
-    from src.utils.lead_formatting import classify_probate_title_status
-
-    return {"assessor_current_owner": owner,
-            "title_status": classify_probate_title_status(getattr(row, "party_name", None), owner)}
+    return current_owner_fields(getattr(row, "party_name", None), owner)
 
 
 def _write_row(db, row, mailing, outcome, attempts, terminal, now_iso, stats,
@@ -791,6 +793,7 @@ def recover_deferred_gis_mailing() -> dict:
                     "source": row.get("mailing_source"),
                     # The assessor's current owner, when the source names it (PACS).
                     "owner_name": row.get("owner_name"),
+                    "county": county,
                     # The owner Clark's page names: judged below, never stored.
                     "owner_of_record": row.get("owner_of_record"),
                 }

@@ -17,6 +17,7 @@ Pure functions over raw strings. The caller sanitizes the OUTPUT for CSV at emit
 time (never sanitize before parsing — escaping changes the string shape).
 """
 import re
+from datetime import UTC, datetime
 
 # US state/territory 2-letter codes — gate for splitting out a `state` column so
 # a token like a street-type abbreviation can't be mistaken for a state.
@@ -592,6 +593,21 @@ def current_owner_fields(party_name: str | None, owner: str | None) -> dict[str,
         return {}
     return {"assessor_current_owner": owner,
             "title_status": classify_probate_title_status(party_name, owner)}
+
+
+def assessor_evidence(county: str | None, parcel: str | None, outcome: str | None, *,
+                      party_name: str | None, record_type: str | None, owner: str | None) -> dict:
+    """What Benton's assessor answered about a lead's own parcel, for every record type
+    (benton_strict_v1 reads it), with the current owner it named. {} for any other county or
+    when the assessor was not asked. The owner stays apart from the recording's party."""
+    if (county or "").strip().lower() != "benton" or not parcel or not outcome:
+        return {}
+    fields = current_owner_fields(party_name, owner)
+    if record_type not in ("probate", "death_certificate"):
+        fields.pop("title_status", None)     # compares a deceased person with the owner
+    return {**fields, "assessor_lookup": {
+        "source": "pacs_benton", "parcel": parcel.strip(), "outcome": outcome,
+        "checked_at": datetime.now(UTC).isoformat()}}
 
 
 def classify_probate_title_status(

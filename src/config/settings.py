@@ -464,6 +464,13 @@ class Settings(BaseSettings):
     # the worker. Switched off later, rows already stamped stay under the policy.
     COWLITZ_STRICT_QUALIFICATION: bool = False
     KING_STRICT_LATE_DELIVERY_ENABLED: bool = False
+    # Benton strict qualification (src/api/lead_qualification.py benton_strict_v1): a Benton
+    # lead is delivered and billed only with an official reference, a parcel on the assessor's
+    # current roll, an owner, a property address and a mailing address; the rest are held. A
+    # billing change that waits for the owner. LATE_DELIVERY delivers and bills a held row once
+    # the mailing sweep completes it. Rows already stamped stay under the policy.
+    BENTON_STRICT_QUALIFICATION: bool = False
+    BENTON_STRICT_LATE_DELIVERY_ENABLED: bool = False
     # Clark strict qualification (src/workers/clark_owner_evidence.py clark_strict_v1): a Clark
     # probate, death-certificate, pre-foreclosure or trustee-sale lead is delivered and billed
     # only with an owner the county's Fact Sheet names for its parcel, a property address and a

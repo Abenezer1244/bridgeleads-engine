@@ -19,6 +19,7 @@ from src.api.lead_qualification import (
     FOUR_FIELD_POLICIES,
     HOLD_KEY,
     POLICIES,
+    POLICY_BENTON_STRICT,
     POLICY_CLARK_STRICT,
     POLICY_COWLITZ_STRICT,
     POLICY_KEY,
@@ -147,14 +148,15 @@ _HOLD_SIBLINGS_SQL = (  # splices only module constants; every value is bound
 )
 
 
-# A King, Asotin, Columbia, Clark or Cowlitz prior-run copy (king_tax_owner_v1 and the strict policies) of a lead whose claim holder is still HELD repeats a lead
+# A King, Asotin, Columbia, Clark, Benton or Cowlitz prior-run copy (king_tax_owner_v1 and the strict policies) of a lead whose claim holder is still HELD repeats a lead
 # nobody delivered: it is held with the same mark, so it is listed as held back, never
 # as "already delivered" (Codex). Decided by the worker, which can read the claims; the
 # API role cannot. Frozen with the run like every hold. Only the claim that applies to
 # this run's record type counts (claim_scope, #703).
 def _hold_copies_of_held_sql() -> str:
     policies = ", ".join(
-        f"'{p}'" for p in (POLICY_KING_TAX_OWNER, POLICY_KING_STRICT, POLICY_CLARK_STRICT, POLICY_COWLITZ_STRICT,
+        f"'{p}'" for p in (POLICY_KING_TAX_OWNER, POLICY_KING_STRICT, POLICY_CLARK_STRICT,
+                             POLICY_BENTON_STRICT, POLICY_COWLITZ_STRICT,
                              *FOUR_FIELD_POLICIES))
     return (
         f"UPDATE results r SET enrichment_data = ({_ED_OBJECT.replace('enrichment_data', 'r.enrichment_data')} "  # noqa: S608 - module constants only; every value is bound

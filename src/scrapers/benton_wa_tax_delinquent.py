@@ -44,6 +44,7 @@ from src.config import settings
 from src.scrapers.base_scraper import BridgeScraper, ScrapedRecord
 from src.scrapers.enrichment import pacs_parcel, pacs_tax
 from src.scrapers.sources.nts_pdf import extract_pdf_text
+from src.utils.lead_formatting import current_owner_fields
 from src.utils.logger import setup_logger
 from src.utils.safe_http import safe_get
 
@@ -223,6 +224,10 @@ def build_records(listing: Listing, answers: dict[str, pacs_tax.TaxAnswer], list
             "county": "benton",
             "state": "WA",
             "owner_verified": True,
+            # The account page just read, as every other Benton type records its lookup.
+            "assessor_lookup": {"source": "pacs_benton", "parcel": item.parcel, "outcome": "found",
+                                "checked_at": answer.as_of.isoformat()},
+            **{k: v for k, v in current_owner_fields(None, answer.owner_name).items() if k != "title_status"},
             "foreclosure_status": "tax_foreclosure_sale_scheduled",
             "foreclosure_minimum_bid": str(item.minimum_bid),
             "foreclosure_sale_dates": listing.sale_dates,

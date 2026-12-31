@@ -48,6 +48,7 @@ from sqlalchemy import text
 
 from src.api.lead_actionability import delivery_excluded_sql, not_qualified_excluded_sql
 from src.api.lead_qualification import (
+    BENTON_STRICT_TYPES,
     CLARK_STRICT_TYPES,
     COWLITZ_STRICT_TYPES,
     FOUR_FIELD_COUNTIES,
@@ -102,6 +103,7 @@ _CV_JOBS = ("JOIN jobs j ON j.id = r.job_id "
 _POLICY_SUBJECT = (f"(r.enrichment_data->>'{POLICY_KEY}' IN "
                    f"({', '.join(repr(p) for p in POLICIES)}))")
 _COWLITZ_TYPES = ", ".join(repr(t) for t in COWLITZ_STRICT_TYPES)
+_BENTON_TYPES = ", ".join(repr(t) for t in BENTON_STRICT_TYPES)
 # Asotin and Columbia runs hold their own rows; runs before the policy carry no stamp.
 _FOUR_FIELD_JOBS = " OR ".join(
     f"(lower(btrim(sc.county)) = '{county}' AND upper(btrim(sc.state)) = 'WA' "
@@ -120,6 +122,9 @@ _POLICY_JOBS = ("JOIN jobs j ON j.id = r.job_id "
                 "(sc.record_type = 'code_violation' OR (lower(btrim(sc.county)) = 'snohomish' "
                 f"AND sc.record_type IN ({_SNOHOMISH_TYPES}) "
                 "AND j.started_at >= :snoho_rule_at) "
+                # Benton the same: runs before its policy carry no stamp.
+                "OR (lower(btrim(sc.county)) = 'benton' AND upper(btrim(sc.state)) = 'WA' "
+                f"AND sc.record_type IN ({_BENTON_TYPES})) "
                 f"OR {_FOUR_FIELD_JOBS} "
                 "OR (lower(btrim(sc.county)) = 'clark' AND upper(btrim(sc.state)) = 'WA' "
                 f"AND sc.record_type IN ({_CLARK_TYPES})) "

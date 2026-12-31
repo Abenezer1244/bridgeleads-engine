@@ -21,7 +21,9 @@ from src.api.lead_actionability import (
     is_actionable,
 )
 from src.api.lead_qualification import (
+    POLICY_BENTON_STRICT,
     POLICY_KING_TAX_OWNER,
+    benton_strict_applies,
     four_field_policy,
 )
 from src.api.lead_qualification import stamp as stamp_qualification_policy
@@ -822,6 +824,14 @@ def _snohomish_strict(config) -> bool:
 
     return bool(_settings.SNOHOMISH_STRICT_QUALIFICATION) and applies(
         config.county, config.record_type)
+
+
+def _benton_strict(config) -> bool:
+    """New rows of this run are stamped benton_strict_v1 (switch on, a Benton type)."""
+    from src.config import settings as _settings
+
+    return bool(_settings.BENTON_STRICT_QUALIFICATION) and benton_strict_applies(
+        config.county, config.record_type, config.state)
 
 
 # A job whose account already runs its share of the slots is offered again this
@@ -1846,13 +1856,31 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         validate_tax_delinquent_records(records, config.record_type)
 
         # A filing already delivered without a parcel keeps that claim's key (billed once).
-        from src.workers.tasks_helpers.claim_scope import parcelless_claims_by_filing
+        from src.workers.tasks_helpers.claim_scope import (
+            delivered_claims_by_recording,
+            parcelless_claims_by_filing,
+        )
         _parcelless = parcelless_claims_by_filing(
             db, user_id=str(job.user_id), county=config.county, state=config.state,
             record_type=config.record_type,
             instruments=[(rec.enrichment_data or {}).get("instrument_number") for rec in records if rec.parcel_id],
         )
 
+        _by_recording = delivered_claims_by_recording(
+            db, user_id=str(job.user_id), county=config.county, state=config.state,
+            record_type=config.record_type,
+            instruments=[(rec.enrichment_data or {}).get("instrument_number") for rec in records],
+        )
+
+        _benton_policy = _benton_strict(config)   # read once: one run, one rule
+        if _benton_policy:
+            # Rows an earlier attempt saved before the switch came on are skipped by the
+            # insert below, so they get the run's rule here.
+            for _row in db.query(Result).filter(Result.job_id == job_id, Result.user_id == job.user_id):
+                if not (_row.enrichment_data or {}).get("qualification_policy"):
+                    _row.enrichment_data = stamp_qualification_policy(
+                        _row.enrichment_data or {}, POLICY_BENTON_STRICT)
+            db.commit()
         batch_size = 1000
         _saved_keys: set[str] = set()
         for i in range(0, len(records), batch_size):
@@ -1911,6 +1939,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 # Its own statement: a probate row already took the subtype branch above.
                 if _strict := four_field_policy(config.county, config.record_type, config.state):
                     _enrichment = stamp_qualification_policy(_enrichment, _strict)
+                elif _benton_policy:
+                    _enrichment = stamp_qualification_policy(_enrichment, POLICY_BENTON_STRICT)
                 rows.append({
                     "id": str(_uuid.uuid4()),
                     "job_id": job_id,
@@ -1930,6 +1960,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     # Sprint 6.4: dedup hash computed now, duplicate flag
                     # resolved in the post-insert dedup scan below
                     "dedup_hash": _parcelless.get(str(_enrichment.get("instrument_number") or ""))
+                    or _by_recording.get((str(_enrichment.get("instrument_number") or ""),
+                                          _trunc(rec.date_recorded, 32)))
                     or _compute_dedup_hash(rec.parcel_id, rec.property_address, rec.party_name, rec.date_recorded),
                     "is_duplicate": False,
                     # Phase 4: NULL for everything except King structured tax rows.
@@ -2619,6 +2651,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # are held as not qualified too (never as no_address, which late delivery could
         # release without an owner check).
         _four_field = four_field_policy(config.county, config.record_type, config.state)
+        # Held by the stamp, not the switch: a retry after a switch flip keeps its rows' rule.
+        _benton_run = benton_strict_applies(config.county, config.record_type, config.state)
         _is_policy = _is_cv or _snoho_policy
         _held = 0
         _owner_held = 0
@@ -2631,11 +2665,12 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 # King tax: rows with an address but no owner yet are held as not
                 # qualified (only stamped rows are subject; owner, 2026-11-30).
                 # An Asotin or Columbia row must also have its owner, parcel and both addresses.
-                if (_owner_policy or _four_field
+                if (_owner_policy or _four_field or _benton_run
                         or is_king_tax(config.county, config.record_type)):
                     _owner_held = mark_not_qualified_rows(
                         db, job_id=job_id, user_id=str(job.user_id))
-                if _four_field or ((_is_clark or _is_cowlitz) and _owner_policy):   # its log line covers every row held, either way
+                # its log line covers every row held, either way
+                if _four_field or ((_is_clark or _is_cowlitz) and _owner_policy) or (_benton_run and _benton_policy):
                     _owner_held += _no_address_held
             db.commit()
         except Exception as exc:
@@ -2688,6 +2723,14 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
                 "delivered and not billed, because the owner, the parcel, the property address "
                 "or the mailing address is missing.",
+                db=db,
+            )
+        elif _benton_run and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
+                "delivered and not billed, because the owner, the county parcel, the property "
+                "address, the mailing address or the county reference could not be confirmed.",
                 db=db,
             )
         if _held and _snoho_policy:
