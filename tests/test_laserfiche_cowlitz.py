@@ -209,8 +209,9 @@ class TestCompleteCapture:
         assert progress[-1] == (3, 3, "day")
 
     @pytest.mark.asyncio
-    async def test_a_day_read_short_fails_the_job(self):
+    async def test_a_day_read_short_fails_the_job(self, monkeypatch):
         portal = _FixturePortal({"11/02/2026": 2, "11/03/2026": 4}, short_days=frozenset({"11/03/2026"}))
+        _new_sessions(monkeypatch, portal)
         with pytest.raises(ScraperExecutionError, match="captured 3 of 4 rows for 11/03/2026"):
             await portal._collect("11/02/2026", "11/03/2026")
 
