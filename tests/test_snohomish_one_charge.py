@@ -1,5 +1,6 @@
 """One charge per Snohomish auction notice (king_filings, SNOHOMISH_NOTICE_ONE_CHARGE), on real
-Postgres: pre_foreclosure and trustee_sale read the same Tribune notices, told by the sale number.
+Postgres: pre_foreclosure and trustee_sale read the same Tribune notices, told by the sale number, or by
+the deed's recording number and the auction date where no sale number is printed.
 """
 from __future__ import annotations
 
@@ -91,7 +92,22 @@ async def test_another_notice_on_the_property_is_its_own_charge(rig, first, seco
     assert rig.deliver(second, [notice(second, B)], county="snohomish")[1] == 1
 
 
-@pytest.mark.parametrize("ts", ["REF-123", "APN-00408100001500", "", None])
+@BOTH_WAYS
+async def test_a_notice_with_no_sale_number_is_told_by_its_deed_and_auction_day(rig, first, second):  # noqa: F811
+    ref = "REF-202206290618"
+    rig.deliver(first, [notice(first, ref)], county="snohomish")
+    assert rig.deliver(second, [notice(second, ref)], county="snohomish")[1] == 0
+    later = notice(second, ref, auction=date(2028, 3, 3), parcel="9999999999", address="1 FILING ST")
+    assert rig.deliver(second, [later], county="snohomish")[1] == 1, "the loan was foreclosed on again"
+
+
+async def test_a_deed_number_without_an_auction_day_is_not_matched(rig):  # noqa: F811
+    row = {"auction": None}
+    rig.deliver(PF, [notice(PF, "REF-202206290618", **row)], county="snohomish")
+    assert rig.deliver(TS_SALE, [notice(TS_SALE, "REF-202206290618", **row)], county="snohomish")[1] == 1
+
+
+@pytest.mark.parametrize("ts", ["APN-00408100001500", "", None])
 async def test_a_notice_without_a_real_sale_number_is_not_matched(rig, ts):  # noqa: F811
     rig.deliver(PF, [notice(PF, ts)], county="snohomish")
     assert rig.deliver(TS_SALE, [notice(TS_SALE, ts)], county="snohomish")[1] == 1

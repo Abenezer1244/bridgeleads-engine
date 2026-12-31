@@ -452,10 +452,20 @@ claims a property on its own, so one notice could be charged under both. Found o
 
 Plan: reuse the King filing rule (src/workers/tasks_helpers/king_filings.py), which already covers concurrent runs,
 held rows, late delivery, re-runs and purged rows. No migration.
-- [ ] Per-county rules in king_filings: Snohomish pairs pre_foreclosure with trustee_sale, keyed by the trustee's
-      sale number; a made-up number (REF-/APN-) is no key. King behaviour unchanged.
-- [ ] Switch SNOHOMISH_NOTICE_ONE_CHARGE (default off), in settings.py and .env.example.
-- [ ] A row waiting on another run goes to late delivery under the hold its policy releases.
-- [ ] Tests: both directions, held or failed first run not counted, other notice on the property still charged,
+- [x] Per-county rules in king_filings: Snohomish pairs pre_foreclosure with trustee_sale, keyed by the trustee's
+      sale number, or by REF-<deed recording number> plus the auction date (17 of 118 notices print no sale
+      number); APN- is no key. King behaviour unchanged.
+- [x] Switch SNOHOMISH_NOTICE_ONE_CHARGE (default off), in settings.py and .env.example.
+- [x] A row waiting on another run goes to late delivery under the hold its policy releases.
+- [x] Tests: both directions, held or failed first run not counted, other notice on the property still charged,
       concurrent runs, late delivery, switch off, King suite unchanged.
-- [ ] Codex review, security review, then owner approval to push, merge and switch on.
+- [x] Codex review, security review, then owner approval to push, merge and switch on.
+
+Result (2026-12-30): not pushed, switch off everywhere. Replayed read-only on the admin run af3b1d27: 6 of its 13
+billed leads would have been hidden, the same 6 already charged as pre_foreclosure; lookup 0.12 s. No customer
+account had a notice charged under both types. Codex r1 NO-GO (2 P1 on waiting rows, fixed; P2 scan cost, measured,
+no change), r2 GO. A same-type later notice on a delivered property stays under the property rule, as before.
+Codex r3 on the REF- key: NO-GO (High) for a notice printed first without and later with a sale number. Kept as a
+known limit: measured on production, 0 Snohomish cases on the same auction date (1 of 17 changed number and date
+together, which is another notice here). It fails towards today's behaviour, a second charge, never a hidden lead;
+matching on property and day instead could hide a second loan's sale.

@@ -12,7 +12,8 @@ The duplicate check claims a PROPERTY per record type (claim_scope). Two things 
                           or address was corrected.
   one notice, two types   Snohomish's pre_foreclosure and trustee_sale runs read the same Tribune
                           notices. SNOHOMISH_NOTICE_ONE_CHARGE hides the second, told by the
-                          trustee's sale number (owner, 2026-12-30). Nothing else changes there: a
+                          trustee's sale number, or the deed's recording number and the auction
+                          date where none is printed (owner, 2026-12-30). Nothing else changes there: a
                           later notice of the SAME type stays under the property rule.
 
 Billing counts a run's non-duplicate rows, so both rules only decide `is_duplicate`, right
@@ -106,12 +107,16 @@ def _doc(alias: str) -> str:
 
 def filing_key_sql(alias: str, rt: str, county: str = "king") -> str:
     """The source's own number for the filing, or NULL. Recorder types share one namespace:
-    it is one recorder. A trustee-sale number the parser made up (REF-/APN-) is not one."""
+    it is one recorder. A trustee-sale number the parser made up (REF-/APN-) is not one in King."""
     doc = _doc(alias)
     ts = f"upper(btrim({doc}->'nts_source'->>'ts_number'))"
     if county == "snohomish":       # both types carry the sale number, each in its own place
         ts = f"upper(btrim(COALESCE({doc}->'nts_source'->>'ts_number', {doc}->>'ts_number')))"
-        return f"(CASE WHEN {ts} !~ '^(REF|APN)-' THEN 'snohomish-ts:' || NULLIF({ts}, '') END)"
+        # About one notice in seven prints none and is stored as REF-<the deed's recording number>
+        # (parse_king_notice). That names the loan, which can be foreclosed on again, so there
+        # the auction date is part of the key. APN- names only a parcel: no key.
+        return (f"(CASE WHEN {ts} LIKE 'REF-%' THEN 'snohomish-ts:' || {ts} || '@' || {alias}.auction_date::text "
+                f"WHEN {ts} NOT LIKE 'APN-%' THEN 'snohomish-ts:' || NULLIF({ts}, '') END)")
     types = ", ".join(f"'{t}'" for t in _RECORDER_TYPES)
     return (
         f"(CASE WHEN {rt} IN ({types}) THEN 'recorder:' || NULLIF(regexp_replace(COALESCE("
@@ -261,7 +266,7 @@ def _already_charged(row, charged: _Charged, record_type, rules: _Rules) -> str 
     if job is None and twin:
         job = charged.same_filing(twin, filing, dedup_hash, row["parcel_id"])
     # A Snohomish row's date can be its future auction, so it never tells two notices apart:
-    # there only the sale number does.
+    # there only the filing key does.
     if job is not None or not twin or rules.county == "snohomish":
         return job
     # Charged under the other type, but its row is gone: only a filing recorded after that
