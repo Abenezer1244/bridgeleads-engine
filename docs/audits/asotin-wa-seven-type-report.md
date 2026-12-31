@@ -25,20 +25,22 @@ A type is called operational only with a real, complete, positive record behind 
 - It checks that a parcel is present, not its length: 13 of the county's 13,612 parcel numbers are not 17 digits.
 - Other counties are not stamped with this policy and keep their rules.
 
-## Tax delinquent: a billing defect found and fixed here
+## Tax delinquent: a billing defect found and fixed, then the cap lifted
 
 The product hides a tax lead whose oldest unpaid year is past the 18-month cap (`src/api/tax_filters.py`). King, Snohomish and Clallam apply that rule when they read their source. The Asotin reader did not, so a run billed such a lead and every list, file and dialer then hid it.
 
 Production, read-only, 2026-12-30, parcels owing prior-year tax by oldest unpaid year:
 
-| Oldest year | Parcels | Complete (owner, numbered address, mailing) | Under the cap today |
+| Oldest year | Parcels | Complete (owner, numbered address, mailing) | Under the cap (before the exemption) |
 |---|---|---|---|
 | 2022 | 3 | 3 | hidden |
 | 2023 | 12 | 11 | hidden |
 | 2024 | 67 | 39 | hidden |
 | 2025 | 29 | 28 | shown |
 
-82 of the 111 parcels are past the cap. 53 of those are complete, so a run would have billed them and then hidden them; the reader already held the other 29. No Asotin tax job has run in production, so no customer was charged. The reader now drops them before billing. On 2027-01-01 the cap moves to 2026, so the 2025 group drops out and parcels owing 2026 tax come in (189 owed 2026 tax on this date).
+82 of the 111 parcels are past the cap. 53 of those are complete, so a run would have billed them and then hidden them; the reader already held the other 29. No Asotin tax job has run in production, so no customer was charged. The first fix (live 2026-12-31) dropped them before billing.
+
+**Owner decision 2026-12-31: Asotin is exempt from the cap**, like King, Benton, Clallam and Cowlitz. Its rows are what each parcel owes now, re-read within 10 days, so the oldest unpaid year is not a sign of a stale record. On the numbers above, a run delivers about 81 complete leads instead of 28. The reader keeps the drop as a safeguard in case the exemption is removed. From 2027-01-01, parcels owing only 2026 tax also count as prior-year debt: 189 on this date, 134 of them complete.
 
 Columbia and Ferry use the same reader. They are outside this work and unchanged; they need the same check.
 
@@ -47,10 +49,10 @@ Columbia and Ferry use the same reader. They are outside this work and unchanged
 ### Tax delinquent
 - **Agency and source:** Asotin County Assessor/Treasurer, PACS property search, https://propertysearch.trueautomation.com/PropertyAccess/?cid=10. Parcel list from the Washington statewide parcel layer.
 - **Frequency:** crawled hourly at :25 UTC. A run needs answers for 95% of parcels from the last 10 days (13,602 of 13,612 fresh on 2026-12-31 UTC).
-- **Date coverage:** a snapshot of what is owed today, for debts from a year before this one and inside the 18-month cap.
+- **Date coverage:** a snapshot of what is owed today, for debts from any year before this one.
 - **Fields:** owner, parcel, property address, mailing address, amount owed, oldest unpaid year.
 - **Owner and address:** all from the same county page; an address without a house number is held.
-- **Gaps:** no customer run yet. Whether to exempt Asotin from the cap is an owner decision.
+- **Gaps:** no customer run yet.
 - **Files:** `src/scrapers/asotin_wa_tax_delinquent.py`, `src/workers/pacs_tax_crawler.py`, `src/scrapers/enrichment/pacs_tax.py`.
 
 ### Pre-foreclosure (lis pendens only)
@@ -122,7 +124,7 @@ No replacement adapter was built. "Search excerpt" means the page itself was not
 | Verified zero | `test_a_proven_empty_window_is_a_finished_run_with_nothing_billed` (4 types) |
 | Source failure | `test_a_source_that_is_down_never_reads_as_zero` (4 types) |
 | Batch run and combined file | `test_a_batch_delivers_the_complete_types_and_holds_the_incomplete_one` |
-| Tax cap | `test_a_tax_lead_past_the_recency_cap_is_never_billed` |
+| Tax cap | `test_an_old_tax_debt_is_billed_once_and_the_customer_can_see_it` |
 | Other counties unchanged | `test_the_policy_is_asotins_alone`, plus the King and Snohomish suites |
 | Parser change: recorder | `test_a_changed_recorder_page_fails_the_run_instead_of_reading_as_zero`; `test_asotin_recorder.py::test_an_unreadable_page_fails_instead_of_counting_as_empty` |
 
@@ -164,7 +166,7 @@ Not run: the tests marked `integration`, which need live outside services and ar
 ## Open decisions for the owner
 
 1. **Public count.** Asotin is already counted (23 counties) because two connectors are healthy. The brief said not to add it before release was approved. Keep it or remove it.
-2. **Tax cap.** Keep the 18-month rule (about 28 complete leads now), or exempt Asotin as King, Benton, Clallam and Cowlitz are (about 81).
+2. **Tax cap.** Decided 2026-12-31: Asotin is exempt.
 3. **Legal notices.** Ask the Tribune (208-743-9411) where notices have been posted since 2026-12-01, and whether BridgeLeads may read them.
 4. **The recorder's reCAPTCHA.** The connector relies on a paid solving service. Decide whether that stays acceptable for about 2 filings a year.
 5. **Push, merge and deploy** both branches.

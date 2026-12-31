@@ -366,13 +366,25 @@ def test_a_copy_of_a_held_lead_is_held_not_already_delivered(county, record_type
     assert json.loads(again.rows[0].ed)["delivery_excluded_reason"] in ("not_qualified", "no_address")
 
 
-def test_a_tax_lead_past_the_recency_cap_is_never_billed(county):
-    """Every list and file hides a tax lead whose oldest unpaid year is past the 18-month
-    cap, so billing one would charge for a lead the customer cannot see."""
-    county.years_back = 2
+def test_an_old_tax_debt_is_billed_once_and_the_customer_can_see_it(county):
+    """Asotin is exempt from the 18-month cap (owner decision 2026-12-31). What is billed
+    must also pass both forms of the cap that the lists, files and dialer apply."""
+    from src.api.tax_filters import TAX_CAP_BIND, tax_cap_condition, tax_cap_min_year, tax_cap_sql
+
+    county.years_back = 4
     county.seed("tax_delinquent")
-    run = _run(_user(), "tax_delinquent")
-    assert (run.status, run.billed, run.used, run.rows) == ("done", 0, 0, []), run
+    uid = _user()
+    run = _run(uid, "tax_delinquent")
+    assert (run.status, run.billed, run.used) == ("done", 1, 1), run
+    assert len(_csv(county.files[-1])) == 1
+    today = datetime.now(UTC).date()
+    with SyncSessionLocal() as s:
+        seen = s.query(Result).filter(Result.job_id == run.id, tax_cap_condition(today)).all()
+        assert [r.delinquent_bill_year < tax_cap_min_year(today) for r in seen] == [True]
+        assert s.execute(text(f"SELECT count(*) FROM results r WHERE r.job_id = :j AND {tax_cap_sql('r')}"),
+                         {"j": run.id, TAX_CAP_BIND: tax_cap_min_year(today)}).scalar_one() == 1
+    again = _run(uid, "tax_delinquent")
+    assert (again.billed, again.used) == (0, 1), again
 
 
 # ── the file ────────────────────────────────────────────────────────────────
