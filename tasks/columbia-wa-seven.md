@@ -149,3 +149,14 @@ across 2-3 parcels; the index gives only the first legal, without "ELY 20'"), 1 
 full-extent rule (record: lot 19; parcel: lots 19 & 20). About 0 placements a quarter. Preconditions to
 revisit: permitted access AND the full legal (document text). Design + Codex consult:
 bl-wt/codex_columbia_legal_consult_r1.txt (identity must be set before save, Chelan contract).
+
+## 2026-12-31: cap, strict hold, report (supersedes the status table above)
+Full report: `docs/audits/columbia-wa-seven-type-report.md`.
+- [x] Tax cap: Columbia exempt (owner decision), PR 759. Correction: of the 68 leads billed, 22 were hidden.
+- [x] Strict hold `columbia_strict_v1` for the four built types, on Asotin's checks; monitor covers it.
+- [x] End-to-end tests on an isolated database and Redis; all 19 hold tests fail with the policy off.
+- [x] Website check: 12 screens, 8 widths, light and dark.
+- [x] Source terms recorded. No source clearly allows our use. iDocMarket was not re-read (last read 2026-11-14).
+- [ ] After 2027-01-01 00:00 UTC: one read-only production check of the year change.
+- [ ] Owner: approve the strict-hold and website branches; keep or remove Columbia from the public count; send the permission email.
+- Before the recorder is ever switched on: written permission, a way to find the parcel, and drop "FORECLOSURE DEED".
