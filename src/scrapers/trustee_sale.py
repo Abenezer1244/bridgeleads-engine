@@ -431,17 +431,17 @@ class KingWATrusteeSaleScraper(_TrusteeSaleScraper):
 
 
 class ClarkWATrusteeSaleScraper(_TrusteeSaleScraper):
-    """Clark County (WA) auction leads — on hold (owner decision 2026-11-14).
+    """Clark County (WA) auction leads, on hold (owner decision 2026-11-14).
 
     The Columbian classifieds carry almost no Clark trustee sales (2 ever, last
     2026-07-28; 0 of 21 live ads on 2026-11-14) while the recorder records ~29 a
-    month, so its cache cannot prove "no sales". Clark notices come back through the
-    recorder images + OCR review pipeline (tasks/clark-wa-seven.md)."""
+    month, so its cache cannot prove "no sales". Reading the recorder's
+    images needs the county's written permission first."""
 
     COUNTY = "clark"
     SOURCE_UNAVAILABLE = (
-        "Auction leads for Clark County are temporarily unavailable: the current "
-        "notice source does not carry Clark trustee sales. No leads were charged."
+        "Auction leads for Clark County are not available yet: we have no permitted "
+        "source that lists every trustee sale there. No leads were charged."
     )
 
 

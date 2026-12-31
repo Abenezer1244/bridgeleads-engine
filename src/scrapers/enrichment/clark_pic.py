@@ -41,8 +41,9 @@ LICENSING
 The page footer cites RCW 42.56 (no commercial use of lists of individuals). The
 product owner gave explicit legal clearance for Clark on 2026-10-02, extending the
 2026-09-13 Snohomish/Cowlitz clearance, and this source answers to the same kill
-switch (COUNTY_GIS_RESTRICTED_MAILING_ENABLED). Only the mailing address is read:
-owner names are never stored or logged.
+switch (COUNTY_GIS_RESTRICTED_MAILING_ENABLED). Reading the page's owner was cleared by
+the product owner on 2026-12-31, to verify a lead (clark_strict_v1): it happens only while
+a CLARK_STRICT_* switch is on, and the name is never stored or logged.
 
 OUTCOMES
 --------
@@ -190,7 +191,13 @@ def compose_mailing(lines: list[str]) -> str | None:
     return ", ".join(parts)[:512]  # results.mailing_address is String(512)
 
 
-def parse_page(html: str, parcel_key: str) -> MailingAnswer:
+def _owner_reading_on() -> bool:
+    from src.config import settings
+
+    return settings.CLARK_STRICT_QUALIFICATION or settings.CLARK_STRICT_LATE_DELIVERY_ENABLED
+
+
+def parse_page(html: str, parcel_key: str, *, read_owner: bool = False) -> MailingAnswer:
     """One Fact Sheet page -> its answer about ``parcel_key`` (already normalised)."""
     soup = BeautifulSoup(html, "html.parser")
     echoes = _field_lines(soup, "Property Account")
@@ -212,7 +219,12 @@ def parse_page(html: str, parcel_key: str) -> MailingAnswer:
     address = compose_mailing(mailing[0])
     if not address:
         return MailingAnswer(UNPARSED)
-    return MailingAnswer(FOUND, mailing_address=address, role="owner")
+    owner = None
+    if read_owner:
+        owners = _field_lines(soup, "Owner")
+        # One owner row, or the layout is not the one we know and nothing is verified.
+        owner = " & ".join(owners[0]) if len(owners) == 1 else None
+    return MailingAnswer(FOUND, mailing_address=address, role="owner", owner_of_record=owner)
 
 
 def _fetch(parcel_key: str, still_held) -> tuple[MailingAnswer, str | None]:
@@ -244,7 +256,7 @@ def _fetch(parcel_key: str, still_held) -> tuple[MailingAnswer, str | None]:
         if resp.status_code in _BLOCK_STATUSES:
             return MailingAnswer(REQUEST_FAILED), f"HTTP {resp.status_code}"
         if resp.status_code == 200:
-            return parse_page(resp.text, parcel_key), None
+            return parse_page(resp.text, parcel_key, read_owner=_owner_reading_on()), None
         reason = f"HTTP {resp.status_code}"
         if resp.status_code < 500:
             break  # a 3xx/4xx will not change on a retry

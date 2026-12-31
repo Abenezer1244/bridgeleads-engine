@@ -1095,7 +1095,8 @@ _SQL_BULK_MAILING = f"""
 """
 
 
-def _apply_bulk_mailing(db, fills: list[tuple], job_id: str) -> tuple[int, list]:
+def _apply_bulk_mailing(db, fills: list[tuple], job_id: str,
+                        clark_record_type: str | None = None) -> tuple[int, list]:
     """Write bulk-export mailing addresses fill-only, guarded in the DATABASE.
 
     A bulk answer comes from a MONTHLY snapshot, so it must never replace a fresher
@@ -1110,7 +1111,14 @@ def _apply_bulk_mailing(db, fills: list[tuple], job_id: str) -> tuple[int, list]
     — the silent permanent gap this whole change exists to remove (Codex High). A
     row the guard merely REFUSED is not a failure: the database already holds a
     mailing address, which is the fill-only rule working.
+
+    ``clark_record_type``: set for a Clark run of a clark_strict_v1 type. When the county
+    page's owner was read (only while a CLARK_STRICT_* switch is on), the verdict is written
+    with the address it came with.
     """
+    from src.api.lead_qualification import POLICY_CLARK_STRICT, policy_of
+    from src.workers.clark_owner_evidence import judge as judge_clark_owner
+
     written = 0
     failed: list = []
     # Settle everything this sweep already dirtied ONCE, at batch scope, before any
@@ -1137,6 +1145,11 @@ def _apply_bulk_mailing(db, fills: list[tuple], job_id: str) -> tuple[int, list]
             "mailing_source_role": gis_data.get("mailing_role"),
             "mailing_source_revision": gis_data.get("mailing_revision"),
         }
+        if clark_record_type and (settings.CLARK_STRICT_QUALIFICATION
+                                  or policy_of(res.enrichment_data) == POLICY_CLARK_STRICT):
+            patch |= judge_clark_owner(
+                party_name=res.party_name, parcel_id=res.parcel_id, record_type=clark_record_type,
+                enrichment_data=res.enrichment_data, owner=gis_data.get("owner_of_record"))
         try:
             # SAVEPOINT per row: a failed statement poisons the enclosing
             # transaction until rolled back, so swallowing one without a savepoint
@@ -1278,6 +1291,8 @@ def _run_inline_enrichment(
     all_results = db.execute(
         sa_select(Result).where(Result.job_id == job_id, Result.user_id == job.user_id)
     ).scalars().all()
+
+    from src.workers.clark_owner_evidence import applies as clark_applies
 
     is_king = config.county.lower() == "king" and config.state.upper() == "WA"
     if is_king:
@@ -1479,7 +1494,10 @@ def _run_inline_enrichment(
                                     setattr(res, _col, str(_v).strip()[:_w])
                             batch_updated += 1
                 if _bulk_fills:
-                    _n, _failed = _apply_bulk_mailing(db, _bulk_fills, job_id)
+                    _n, _failed = _apply_bulk_mailing(
+                        db, _bulk_fills, job_id,
+                        config.record_type if clark_applies(
+                            config.county, config.record_type, config.state) else None)
                     batch_updated += _n
                     for _res in _failed:
                         # Its write did not land, so it must stay retryable.
