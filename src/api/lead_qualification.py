@@ -62,8 +62,18 @@ POLICY_KING_STRICT = "king_strict_v1"
 # address and a mailing address, judged after enrichment (tasks/asotin-completion.md).
 POLICY_ASOTIN_STRICT = "asotin_strict_v1"
 ASOTIN_STRICT_TYPES = ("probate", "pre_foreclosure", "trustee_sale", "tax_delinquent")
+# Columbia County, WA: the same four checks (owner decision 2026-12-31).
+POLICY_COLUMBIA_STRICT = "columbia_strict_v1"
+COLUMBIA_STRICT_TYPES = ("probate", "pre_foreclosure", "death_certificate", "tax_delinquent")
+# County (WA) -> the policy its new rows carry and the record types it covers. Every policy
+# here is judged by _four_field_reasons and released only by a later complete run.
+FOUR_FIELD_COUNTIES = {
+    "asotin": (POLICY_ASOTIN_STRICT, ASOTIN_STRICT_TYPES),
+    "columbia": (POLICY_COLUMBIA_STRICT, COLUMBIA_STRICT_TYPES),
+}
+FOUR_FIELD_POLICIES = tuple(policy for policy, _ in FOUR_FIELD_COUNTIES.values())
 POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER, POLICY_KING_STRICT,
-            POLICY_ASOTIN_STRICT)
+            *FOUR_FIELD_POLICIES)
 KING_FORECLOSURE_TYPES = ("pre_foreclosure", "trustee_sale")
 KING_STRICT_TYPES = ("probate", "death_certificate", *KING_FORECLOSURE_TYPES, "tax_delinquent")
 KING_EVIDENCE_SOURCE = "king_parcel_owners"
@@ -132,10 +142,10 @@ _SNOHOMISH_PIN_RE = re.compile(r"[0-9]{14}")
 _HAS_ALNUM = re.compile(r"[A-Za-z0-9]")
 
 
-def asotin_strict_applies(county: Any, record_type: Any, state: Any) -> bool:
-    """asotin_strict_v1 applies to new rows of this run."""
-    return ((county or "").strip().lower() == "asotin" and (state or "").strip().upper() == "WA"
-            and record_type in ASOTIN_STRICT_TYPES)
+def four_field_policy(county: Any, record_type: Any, state: Any) -> str | None:
+    """The four-field policy (FOUR_FIELD_COUNTIES) new rows of this run carry, or None."""
+    policy, types = FOUR_FIELD_COUNTIES.get((county or "").strip().lower(), (None, ()))
+    return policy if (state or "").strip().upper() == "WA" and record_type in types else None
 
 
 def policy_of(enrichment_data: Any) -> str | None:
@@ -335,7 +345,7 @@ def _king_reasons(row: Any, ed: dict) -> list[str]:
     return reasons
 
 
-def _asotin_reasons(row: Any) -> list[str]:
+def _four_field_reasons(row: Any) -> list[str]:
     reasons: list[str] = []
     if not _usable(_str(_field(row, "parcel_id"))):
         reasons.append(PARCEL_UNRESOLVED)
@@ -360,8 +370,8 @@ def qualification_reasons(row: Any) -> list[str]:
         return _snohomish_reasons(row, ed)
     if policy == POLICY_KING_STRICT:
         return _king_reasons(row, ed)
-    if policy == POLICY_ASOTIN_STRICT:
-        return _asotin_reasons(row)
+    if policy in FOUR_FIELD_POLICIES:
+        return _four_field_reasons(row)
     reasons: list[str] = []
     expected_owner_source = OWNER_SOURCE_BY_SOURCE.get(_str(ed.get("source")) or "")
     if expected_owner_source is None:
@@ -460,7 +470,7 @@ def qualification_state(row: Any) -> str | None:
         ) or (MISSING_PROPERTY_ADDRESS in reasons
               and _str(ed.get("property_lookup_outcome")) in _PROPERTY_SETTLED)
         return ENRICHMENT_PENDING if set(reasons) <= waiting and not settled else NOT_QUALIFIED_STATE
-    if policy == POLICY_ASOTIN_STRICT:
+    if policy in FOUR_FIELD_POLICIES:
         # Only a mailing address can still arrive (the mailing sweep; a later run delivers it).
         return (ENRICHMENT_PENDING if reasons == [MAILING_UNRESOLVED] and not _mailing_ended(ed)
                 else NOT_QUALIFIED_STATE)
@@ -535,8 +545,8 @@ def _king_checks_sql(alias: str) -> str:
     ))
 
 
-def _asotin_checks_sql(alias: str) -> str:
-    """The asotin_strict_v1 checks (the SQL twin of _asotin_reasons returning [])."""
+def _four_field_checks_sql(alias: str) -> str:
+    """The FOUR_FIELD_POLICIES checks (the SQL twin of _four_field_reasons returning [])."""
     return " AND ".join((
         _usable_sql(f"{alias}.parcel_id"),
         _usable_sql(f"{alias}.party_name"),
@@ -630,11 +640,12 @@ def qualified_sql(alias: str) -> str:
     # here would make NOT qualified NULL too, so the hold step would skip the row.
     policy = f"COALESCE({ed}->>'{POLICY_KEY}', '')"
     policies = ", ".join(f"'{p}'" for p in POLICIES)
+    four_field = ", ".join(f"'{p}'" for p in FOUR_FIELD_POLICIES)
     return (f"({policy} NOT IN ({policies}) "
             f"OR ({policy} = '{POLICY_CODE_VIOLATION}' AND COALESCE(({checks}), false)) "
             f"OR ({policy} = '{POLICY_SNOHOMISH}' AND COALESCE(({_snohomish_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_STRICT}' AND COALESCE(({_king_checks_sql(alias)}), false)) "
-            f"OR ({policy} = '{POLICY_ASOTIN_STRICT}' AND COALESCE(({_asotin_checks_sql(alias)}), false)) "
+            f"OR ({policy} IN ({four_field}) AND COALESCE(({_four_field_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_TAX_OWNER}' "
             f"AND COALESCE({_usable_sql(f'{alias}.party_name')}, false)))")
 
