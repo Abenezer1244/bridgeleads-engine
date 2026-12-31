@@ -1384,6 +1384,7 @@ def _run_inline_enrichment(
                 # Parcels, not rows: one lookup serves every lead on a parcel, and the
                 # King summary counts parcels too (Codex P2).
                 batch_deferred: set[str] = set()
+                batch_evidence: dict = {}
                 # (row, gis_data) pairs whose mailing came from a BULK county export.
                 # Written below through a guarded UPDATE instead of the ORM.
                 _bulk_fills: list[tuple] = []
@@ -1425,6 +1426,7 @@ def _run_inline_enrichment(
                             gis_county, res.parcel_id, "found" if mail and bulk_source else gis_data.get("mailing_lookup"),
                             party_name=res.party_name, record_type=config.record_type, owner=_owner)
                         if _evidence:
+                            batch_evidence[res.id] = _evidence
                             _ed = dict(res.enrichment_data) if isinstance(res.enrichment_data, dict) else {}
                             res.enrichment_data = _ed | _evidence
                         if mail and bulk_source:
@@ -1542,6 +1544,12 @@ def _run_inline_enrichment(
                             for pid in batch_pids:
                                 for res in parcel_map.get(pid, []):
                                     if res.mailing_address:
+                                        # Nothing to recover, but the assessor's answer
+                                        # (Benton) went with the rollback: write it again.
+                                        if res.id in batch_evidence:
+                                            res.enrichment_data = (
+                                                dict(res.enrichment_data or {})
+                                                | batch_evidence[res.id])
                                         continue
                                     ed = (dict(res.enrichment_data)
                                           if isinstance(res.enrichment_data, dict) else {})

@@ -139,6 +139,7 @@ class County:
         self.parcels: dict[str, str] = dict(_PARCEL)
         self.copies = 1                      # different properties in the run
         self.down = self.empty = False
+        self.days_ago = 5                    # when the filings were recorded
         self.files: list[bytes] = []
         page = (_FIX / "benton_pacs_detail_58808.html").read_text(encoding="utf-8")
         self._answer = pacs_parcel.parse_detail(page, _PAGE_PARCEL)
@@ -171,8 +172,9 @@ class County:
             rec.parcel_id = parcel if n == 0 else f"{int(parcel) + 100 * n:015d}"
             rec.party_name = self.party
             ref = f"02{n}485"
-            rec.date_recorded = (date.today() - timedelta(days=5)).strftime("%m/%d/%Y")
+            rec.date_recorded = (date.today() - timedelta(days=self.days_ago)).strftime("%m/%d/%Y")
             rec.enrichment_data = {"instrument_number": ref}
+            rec.raw_html_hash = f"benton-{ref}-{self.days_ago}"
             if record_type == "trustee_sale":
                 rec = _record_from_notice(self._notice(rec, f"2026-{ref}", 831 + n))
             if record_type == "tax_delinquent":
@@ -401,6 +403,35 @@ def test_an_assessor_outage_holds_the_lead_and_recovery_bills_it_once(county, mo
     assert _run(uid, record_type).used == 1               # nor does a later run
 
 
+def test_a_failed_lookup_save_keeps_the_assessors_answer(county, monkeypatch):
+    """A row that already has a mailing address is not queued for recovery, so the evidence
+    lost with a rolled-back batch has to be written again."""
+    from sqlalchemy.orm import Session
+
+    real, failed = Session.commit, []
+
+    def _flaky(self_):
+        if not failed and any(isinstance(o, Result) and
+                              "assessor_lookup" in (o.__dict__.get("enrichment_data") or {})
+                              for o in list(self_.identity_map.values())):
+            failed.append(1)
+            raise RuntimeError("simulated commit failure")
+        return real(self_)
+
+    build = county._records
+
+    def _with_mailing(record_type):
+        out = build(record_type)
+        out[0].mailing_address = "PO BOX 9, PROSSER, WA 99350"
+        return out
+
+    monkeypatch.setattr(county, "_records", _with_mailing)
+    monkeypatch.setattr(Session, "commit", _flaky)
+    [row] = _run(_user(), "probate").rows
+    assert failed
+    assert json.loads(row.ed)["assessor_lookup"]["outcome"] == "found"
+
+
 def test_a_later_complete_run_delivers_a_held_lead_once(county):
     county.outcome = "source_unavailable"
     uid = _user()
@@ -409,6 +440,45 @@ def test_a_later_complete_run_delivers_a_held_lead_once(county):
     later = _run(uid, "probate")
     assert (later.billed, later.used) == (1, 1), later
     assert _read(held.id).rows[0].withheld and _read(held.id).billed == 0
+
+
+def test_the_same_recording_never_bills_twice_under_another_parcel(county):
+    uid = _user()
+    assert _run(uid, "probate").used == 1
+    first = county.parcels["probate"]
+    county.missing = "parcel_id"                          # now read as naming several parcels
+    several = _run(uid, "probate")
+    assert (several.billed, several.used) == (0, 1), several
+    county.missing = None
+    county.parcels["probate"] = f"{int(first) + 7:015d}"  # an operator approved another one
+    other = _run(uid, "probate")
+    assert (other.billed, other.used) == (0, 1), other
+    assert other.rows[0].is_duplicate
+
+    county.days_ago = 40                 # recording numbers restart yearly: another date, a new lead
+    assert _run(uid, "probate").used == 2
+
+
+def test_a_retry_after_the_switch_came_on_judges_the_rows_already_saved(county, monkeypatch):
+    county.outcome = "parcel_not_found"
+    uid = _user()
+    [rec] = county._records("probate")
+    with SyncSessionLocal() as s:
+        job = Job(id=str(uuid.uuid4()), user_id=uid, scraper_config_id=_config(s, uid, "probate"),
+                  status="pending", trigger="manual")
+        s.add(job)
+        s.flush()
+        s.add(Result(          # what the first attempt left, with the switch off
+            id=str(uuid.uuid4()), job_id=job.id, user_id=uid, party_name=rec.party_name,
+            parcel_id=rec.parcel_id, date_recorded=rec.date_recorded,
+            enrichment_data=dict(rec.enrichment_data), is_duplicate=False,
+            source_fingerprint=rec.raw_html_hash, dedup_hash=uuid.uuid4().hex))
+        s.commit()
+        job_id = job.id
+    tasks.run_scrape_job.apply(args=[job_id])
+    run = _read(job_id)
+    assert (run.status, run.billed, len(run.rows)) == ("done", 0, 1), run
+    assert run.rows[0].withheld
 
 
 def test_a_window_with_no_filings_is_a_finished_run_with_nothing_billed(county):

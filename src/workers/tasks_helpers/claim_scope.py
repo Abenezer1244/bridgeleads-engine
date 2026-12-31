@@ -104,15 +104,40 @@ def parcelless_claims_by_filing(db, *, user_id: str, county: str, state: str, re
     it is the same filing: a name and a date do not (Codex). A claim that was released (a
     lead held back for having no address) is gone, so that lead is still new.
     """
+    if (county or "").lower() not in PARCEL_GAINED_COUNTIES:
+        return {}
+    rows = _claims_by_filing(db, user_id=user_id, county=county, state=state,
+                             record_type=record_type, instruments=instruments, parcelless=True)
+    return {r.instrument: r.dedup_hash for r in rows}
+
+
+def delivered_claims_by_recording(db, *, user_id: str, county: str, state: str,
+                                  record_type: str, instruments) -> dict[tuple[str, str], str]:
+    """{(recording number, date recorded): dedup_hash} of Benton recordings already DELIVERED
+    to this user, whatever parcel they were delivered with.
+
+    A recording once pinned to the first of several parcels now comes back with none, and an
+    operator may then approve another of them: the same recording must not bill twice. The
+    number restarts every year, so the recording date has to agree as well."""
+    if (county or "").lower() != "benton":
+        return {}
+    rows = _claims_by_filing(db, user_id=user_id, county=county, state=state,
+                             record_type=record_type, instruments=instruments, parcelless=False)
+    return {(r.instrument, r.date_recorded): r.dedup_hash for r in rows if r.date_recorded}
+
+
+def _claims_by_filing(db, *, user_id: str, county: str, state: str, record_type: str,
+                      instruments, parcelless: bool) -> list:
     from sqlalchemy import text
 
     wanted = sorted({i for i in instruments if i})
-    if (county or "").lower() not in PARCEL_GAINED_COUNTIES or not wanted:
-        return {}
+    if not wanted:
+        return []
     ins = ("CASE WHEN COALESCE(pg_input_is_valid(r.enrichment_data::text, 'jsonb'), true) "
            "THEN r.enrichment_data::jsonb ->> 'instrument_number' END")
-    rows = db.execute(
-        text(f"SELECT {ins} AS instrument, d.dedup_hash "  # noqa: S608 - this module's constants; values are bound
+    no_parcel = "AND COALESCE(d.parcel_id, '') = '' " if parcelless else ""
+    return db.execute(
+        text(f"SELECT {ins} AS instrument, r.date_recorded, d.dedup_hash "  # noqa: S608 - this module's constants; values are bound
              "FROM delivered_records d "
              "JOIN results r ON r.id = d.first_result_id AND r.user_id = d.user_id "
              "JOIN jobs j ON j.id = r.job_id AND j.user_id = d.user_id "
@@ -120,11 +145,10 @@ def parcelless_claims_by_filing(db, *, user_id: str, county: str, state: str, re
              "WHERE d.user_id = CAST(:uid AS uuid) "
              f"  AND {applies_sql('d')} AND c.record_type = :rt "
              "  AND lower(c.county) = lower(:county) AND upper(c.state) = upper(:state) "
-             "  AND COALESCE(d.parcel_id, '') = '' AND NOT r.is_duplicate "
+             f"  {no_parcel}AND NOT r.is_duplicate "
              f"  AND {ins} = ANY(CAST(:wanted AS text[]))"),
         {"uid": user_id, "rt": record_type, "county": county, "state": state, "wanted": wanted},
     ).fetchall()
-    return {r.instrument: r.dedup_hash for r in rows}
 
 
 def resolved_type_sql(alias: str) -> str:
