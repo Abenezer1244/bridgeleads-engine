@@ -162,13 +162,13 @@ The cap change had its own reviews: first NO-GO (Ferry, unchanged on purpose, an
 
 | Change | Branch | State on 2026-12-31 |
 |---|---|---|
-| Tax cap | `fix/columbia-tax-cap-exempt`, PR 759 | Merge and deploy approved by the owner |
+| Tax cap | `fix/columbia-tax-cap-exempt`, PR 759 | Merged and live 2026-12-31 (f209d23e) |
 | Strict hold, tests, this report | `feat/columbia-strict-hold` | Local; needs approval |
 | Held-lead wording | website `feat/columbia-held-text` | Local; needs approval |
 
 - No migration, setting or connector change in any of them.
 - Order: cap, then strict hold, then the website text. The website is safe before or after.
-- After the cap deploys, confirm the admin account's job shows 68 leads.
+- After the cap deployed, all 68 leads of the admin job pass the visibility rule (checked read-only 2026-12-31).
 - Rollback is one revert each. Reverting only the cap hides leads again; it never re-bills.
 
 ## Risks and open decisions
