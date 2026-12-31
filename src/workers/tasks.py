@@ -21,9 +21,8 @@ from src.api.lead_actionability import (
     is_actionable,
 )
 from src.api.lead_qualification import (
-    POLICY_ASOTIN_STRICT,
     POLICY_KING_TAX_OWNER,
-    asotin_strict_applies,
+    four_field_policy,
 )
 from src.api.lead_qualification import stamp as stamp_qualification_policy
 from src.api.lead_qualification import stamp_snohomish as stamp_snohomish_policy
@@ -1910,8 +1909,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     # only with a verified owner of record, parcel, addresses and event.
                     _enrichment = stamp_snohomish_policy(_enrichment, config.record_type)
                 # Its own statement: a probate row already took the subtype branch above.
-                if asotin_strict_applies(config.county, config.record_type, config.state):
-                    _enrichment = stamp_qualification_policy(_enrichment, POLICY_ASOTIN_STRICT)
+                if _strict := four_field_policy(config.county, config.record_type, config.state):
+                    _enrichment = stamp_qualification_policy(_enrichment, _strict)
                 rows.append({
                     "id": str(_uuid.uuid4()),
                     "job_id": job_id,
@@ -2619,7 +2618,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # A Snohomish run under snohomish_v1 is held by the same step: its no-address rows
         # are held as not qualified too (never as no_address, which late delivery could
         # release without an owner check).
-        _asotin_policy = asotin_strict_applies(config.county, config.record_type, config.state)
+        _four_field = four_field_policy(config.county, config.record_type, config.state)
         _is_policy = _is_cv or _snoho_policy
         _held = 0
         _owner_held = 0
@@ -2631,12 +2630,12 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     db, job_id=job_id, user_id=str(job.user_id))
                 # King tax: rows with an address but no owner yet are held as not
                 # qualified (only stamped rows are subject; owner, 2026-11-30).
-                # An Asotin row must also have its owner, parcel and both addresses.
-                if (_owner_policy or _asotin_policy
+                # An Asotin or Columbia row must also have its owner, parcel and both addresses.
+                if (_owner_policy or _four_field
                         or is_king_tax(config.county, config.record_type)):
                     _owner_held = mark_not_qualified_rows(
                         db, job_id=job_id, user_id=str(job.user_id))
-                if _asotin_policy or ((_is_clark or _is_cowlitz) and _owner_policy):   # its log line covers every row held, either way
+                if _four_field or ((_is_clark or _is_cowlitz) and _owner_policy):   # its log line covers every row held, either way
                     _owner_held += _no_address_held
             db.commit()
         except Exception as exc:
@@ -2683,7 +2682,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "owner's name. Each is delivered and billed once the owner is found.",
                 db=db,
             )
-        elif _asotin_policy and _owner_held:
+        elif _four_field and _owner_held:
             _publish_log(
                 r, job_id, "warning",
                 f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
