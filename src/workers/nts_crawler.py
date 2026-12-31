@@ -2778,9 +2778,8 @@ def relocate_recorder_entries(db, county: str, state: str, docs: list[dict]) -> 
             raise ValueError(f"{county} entry {entry} (id {item}) is not the staged recording "
                              f"{row.instrument_number} {row.doc_code}")
         if row.entry_name != entry or row.transaction_item_id != item:
-            moved = row.transaction_item_id != item
             row.entry_name, row.transaction_item_id, row.updated_at = entry, item, now
-            if moved and row.nts_notice_id is not None:
+            if row.nts_notice_id is not None:
                 # The notice THIS row was approved into: by its link, never by instrument,
                 # which a second entry under the same recording shares (Codex).
                 db.execute(update(NtsNotice).where(NtsNotice.id == row.nts_notice_id)
