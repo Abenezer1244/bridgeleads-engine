@@ -37,6 +37,9 @@ from tests.test_privacy_authorize import _keyring  # noqa: F401 -- autouse keyri
 
 _SALE = date.today() + timedelta(days=60)
 _BASE = "https://www.cowlitzinfo.net/WLAudPublic/welcome.aspx?dbid=0&repo=CCIMAGES"
+# By recording name: ids change when the recorder re-indexes (opened live 2026-12-31).
+_LINK = ("https://www.cowlitzinfo.net/WLAudPublic/Search.aspx?dbid=0&repo=CCIMAGES&searchcommand="
+         "%7BLF%3AName%3D%223799745-0%22%7D")
 
 
 @pytest.fixture
@@ -115,8 +118,7 @@ def test_approval_writes_a_cowlitz_notice_linked_to_the_recorders_viewer(db, tmp
     n = _notice(db, "3799745")
     assert (n.county, n.state, n.parcel, n.auction_date) == ("cowlitz", "WA", "61896", _SALE)
     assert n.is_active and n.cancelled_at is None
-    assert n.source_url == ("https://www.cowlitzinfo.net/WLAudPublic/DocView.aspx"
-                            "?id=38772571&dbid=0&repo=CCIMAGES")
+    assert n.source_url == _LINK
 
 
 _TRUSTEE, _WHERE = "CLEAR RECON CORP", "312 SW FIRST AVE, KELSO, WA 98626, OUTSIDE THE FRONT ENTRANCE"
@@ -141,7 +143,10 @@ def test_details_missing_from_an_approved_notice_are_filled_once_and_never_chang
     before = _notice(db, "3799745")
     same = (before.parcel, before.property_address, before.auction_date, before.is_active)
 
+    before.source_url = "https://www.cowlitzinfo.net/WLAudPublic/DocView.aspx?id=1"      # approved before the lasting link
+    db.flush()
     assert set_notice_details(db, doc_id, reviewer="op-2", values=details) == ["trustee", "auction_location"]
+    assert _notice(db, "3799745").source_url == _LINK
     assert set_notice_details(db, doc_id, reviewer="op-2", values=details) == []
     n = _notice(db, "3799745")
     assert (n.trustee, n.auction_location, n.principal_owing) == (_TRUSTEE, _WHERE, None)
@@ -282,15 +287,16 @@ def test_a_reindexed_notice_moves_to_its_new_id_and_is_not_staged_twice(db, tmp_
     assert relocate_recorder_entries(db, "cowlitz", "WA", [moved]) == 0     # nothing left to move
 
 
-def test_an_approved_notice_published_link_moves_with_it(db, tmp_path):
+def test_an_approved_notice_with_an_id_link_gets_its_lasting_one_when_it_moves(db, tmp_path):
     approve_recorder_document(db, _stage(db, tmp_path), reviewer="op-1", values=_values())
+    db.flush()
+    _notice(db, "3799745").source_url = "https://www.cowlitzinfo.net/WLAudPublic/DocView.aspx?id=38772571"
     db.flush()
     assert relocate_recorder_entries(db, "cowlitz", "WA", [_nts(item="38782534")]) == 1
     db.flush()
     n = _notice(db, "3799745")
     db.refresh(n)
-    assert n.source_url == ("https://www.cowlitzinfo.net/WLAudPublic/DocView.aspx"
-                            "?id=38782534&dbid=0&repo=CCIMAGES")
+    assert n.source_url == _LINK
 
 
 def test_a_sibling_entry_moving_leaves_the_approved_notices_link_alone(db, tmp_path):
@@ -301,7 +307,7 @@ def test_a_sibling_entry_moving_leaves_the_approved_notices_link_alone(db, tmp_p
     db.flush()
     n = _notice(db, "3799745")
     db.refresh(n)
-    assert n.source_url.endswith("?id=38772571&dbid=0&repo=CCIMAGES")
+    assert n.source_url == _LINK
 
 
 def test_a_row_staged_before_entry_names_is_claimed_by_its_id_then_followed(db, tmp_path):

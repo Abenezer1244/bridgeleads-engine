@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 
 from sqlalchemy import and_, case, false, null
 from sqlalchemy import text as _sa_text
@@ -1765,8 +1766,19 @@ _RECORDER_PROFILES = {
     ("cowlitz", "WA"): {
         "source": COWLITZ_RECORDER_SOURCE, "nts_codes": frozenset({"NTTRUS"}),
         "url": lambda item: f"{_COWLITZ_RECORDER}/DocView.aspx?id={item}&dbid=0&repo=CCIMAGES",
+        # The published link names the recording: its id changes when the recorder re-indexes
+        # ("Entry not found", live 2026-12-31), its name does not.
+        "name_url": lambda entry: (f"{_COWLITZ_RECORDER}/Search.aspx?dbid=0&repo=CCIMAGES&searchcommand="
+                                   + quote(f'{{LF:Name="{entry}"}}')),
     },
 }
+
+
+def _published_url(prof: dict, doc) -> str:
+    """The link a customer opens for this recording."""
+    if doc.entry_name and "name_url" in prof:
+        return prof["name_url"](doc.entry_name)
+    return prof["url"](doc.transaction_item_id)
 
 
 def _profile(county: str, state: str) -> dict:
@@ -2186,7 +2198,7 @@ def approve_recorder_document(db, doc_id: str, *, reviewer: str, values: dict,
         "beneficiary": (approved["beneficiary"] or "")[:255] or None,
         "principal_owing": amount, "principal_owing_basis": basis,
         "note_amount": None, "nod_date": None,
-        "source_url": prof["url"](doc.transaction_item_id),
+        "source_url": _published_url(prof, doc),
         "raw_hash": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
         "is_active": auction >= today and already_cancelled is None,
         "fetched_at": now,
@@ -2302,6 +2314,8 @@ def set_notice_details(db, doc_id: str, *, reviewer: str, values: dict) -> list[
     doc = _recorder_doc_for_review(db, doc_id, ("approved",))
     notice = db.execute(select(NtsNotice).where(NtsNotice.id == doc.nts_notice_id)
                         .with_for_update()).scalar_one()
+    # Also points the notice at its recording by name, if it still carries an id link.
+    notice.source_url = _published_url(_profile(doc.county, doc.state), doc)
     kept = [k for k, v in given.items() if getattr(notice, k) not in (None, v)]
     if kept:
         raise ReviewError(f"this notice already has another {' and '.join(kept)}; nothing changed")
@@ -2764,12 +2778,13 @@ def relocate_recorder_entries(db, county: str, state: str, docs: list[dict]) -> 
             raise ValueError(f"{county} entry {entry} (id {item}) is not the staged recording "
                              f"{row.instrument_number} {row.doc_code}")
         if row.entry_name != entry or row.transaction_item_id != item:
-            if row.transaction_item_id != item and row.nts_notice_id is not None:
+            moved = row.transaction_item_id != item
+            row.entry_name, row.transaction_item_id, row.updated_at = entry, item, now
+            if moved and row.nts_notice_id is not None:
                 # The notice THIS row was approved into: by its link, never by instrument,
                 # which a second entry under the same recording shares (Codex).
                 db.execute(update(NtsNotice).where(NtsNotice.id == row.nts_notice_id)
-                           .values(source_url=prof["url"](item)))
-            row.entry_name, row.transaction_item_id, row.updated_at = entry, item, now
+                           .values(source_url=_published_url(prof, row)))
             changed += 1
     return changed
 
