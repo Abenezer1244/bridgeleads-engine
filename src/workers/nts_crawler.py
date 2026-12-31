@@ -2725,11 +2725,11 @@ def crawl_nts_chelan_recorder() -> dict:
 _COWLITZ_LOCK_KEY = "bl:nts_cowlitz_recorder:lock"
 _COWLITZ_MAX_DOCS = 20          # per run
 _COWLITZ_DEADLINE_S = 40 * 60   # under the task's soft limit
-# One recording, worst case: viewer navigation + entry check (60), the download event
-# (120), the streamed refetch (120 + one 60 s read overrun), pacing, then OCR's wall limit
+# One recording, worst case: viewer navigation + entry check (60), the PDF queue (_PDF_WAIT_S,
+# 300), the streamed refetch (120 + one 60 s read overrun), pacing, then OCR's wall limit
 # and the database write. The last two are checked again before staging starts.
 _COWLITZ_STAGE_RESERVE_S = 300 + 60
-_COWLITZ_DOC_RESERVE_S = 60 + 120 + 180 + 5 + _COWLITZ_STAGE_RESERVE_S
+_COWLITZ_DOC_RESERVE_S = 60 + 300 + 180 + 5 + _COWLITZ_STAGE_RESERVE_S
 _COWLITZ_PACE_S = 3.0
 
 
