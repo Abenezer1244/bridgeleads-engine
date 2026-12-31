@@ -65,12 +65,12 @@ from src.api.lead_actionability import (
     not_privacy_suppressed_sql,
 )
 from src.api.lead_qualification import (
-    POLICY_ASOTIN_STRICT,
     POLICY_CODE_VIOLATION,
     POLICY_KEY,
     POLICY_KING_STRICT,
     POLICY_KING_TAX_OWNER,
     POLICY_SNOHOMISH,
+    STRICT_POLICIES,
     qualified_sql,
 )
 from src.api.tax_filters import TAX_CAP_BIND, tax_cap_min_year, tax_cap_sql
@@ -134,10 +134,10 @@ _STATEMENT_TIMEOUT_MS = 10000
 _HELD_CV = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_CODE_VIOLATION}' "
             f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")
 # Never a snohomish_v1 or king_strict_v1 row: its policy's own late release decides those
-# (phase 2d); never an asotin_strict_v1 row, which only a later complete run delivers; and a no-address mark on one must not deliver it under this rule (Codex 2b-ii).
+# (phase 2d); never an asotin_strict_v1 or cowlitz_strict_v1 row, which only a later complete run delivers; and a no-address mark on one must not deliver it under this rule (Codex 2b-ii).
 _HELD_NO_ADDRESS = (f"r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NO_ADDRESS}' "
                     f"AND COALESCE(r.enrichment_data->>'{POLICY_KEY}', '') "
-                    f"NOT IN ('{POLICY_SNOHOMISH}', '{POLICY_KING_STRICT}', '{POLICY_ASOTIN_STRICT}')")
+                    f"NOT IN ({', '.join(repr(p) for p in STRICT_POLICIES)})")
 # A Snohomish row snohomish_v1 held (any of its record types): qualified_sql decides it.
 _HELD_SNOHOMISH = (f"r.enrichment_data->>'{POLICY_KEY}' = '{POLICY_SNOHOMISH}' "
                    f"AND r.enrichment_data->>'{DELIVERY_EXCLUDED_KEY}' = '{NOT_QUALIFIED}'")

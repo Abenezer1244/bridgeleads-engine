@@ -797,6 +797,15 @@ def _king_strict(config) -> bool:
         config.county, config.record_type, config.state)
 
 
+def _cowlitz_strict(config) -> bool:
+    """Cowlitz strict qualification applies to this run (switch on, a cowlitz_strict_v1 type)."""
+    from src.config import settings as _settings
+    from src.workers.cowlitz_owner_evidence import applies
+
+    return bool(_settings.COWLITZ_STRICT_QUALIFICATION) and applies(
+        config.county, config.record_type, config.state)
+
+
 def _snohomish_strict(config) -> bool:
     """Snohomish strict qualification applies to new rows of this run (switch on, and a
     Snohomish pre_foreclosure / trustee_sale / tax_delinquent config)."""
@@ -2318,17 +2327,24 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # policy (switch on, or any row already stamped) fails the attempt unbilled, like
         # the hold step; if that cannot be told, it fails closed.
         #
-        # A King run under king_strict_v1 is prepared at the same point, for the same reasons.
-        _snoho_policy = _king_policy = False
+        # A King run under king_strict_v1, or a Cowlitz run under cowlitz_strict_v1, is prepared
+        # at the same point, for the same reasons.
+        _snoho_policy = _king_policy = _cowlitz_policy = False
+        from src.workers import cowlitz_owner_evidence as _cowlitz_ev
         from src.workers import king_owner_evidence as _king_ev
         from src.workers import snohomish_owner_evidence as _owner_ev
 
         _is_snoho = _owner_ev.applies(config.county, config.record_type)
+        _is_cowlitz = _cowlitz_ev.applies(config.county, config.record_type, config.state)
         if not _is_snoho:
-            _owner_ev = _king_ev
-        _strict = _snohomish_strict if _is_snoho else _king_strict
-        if _is_snoho or _king_ev.applies(config.county, config.record_type, config.state):
+            _owner_ev = _cowlitz_ev if _is_cowlitz else _king_ev
+        _strict = (_snohomish_strict if _is_snoho else
+                   _cowlitz_strict if _is_cowlitz else _king_strict)
+        if _is_snoho or _is_cowlitz or _king_ev.applies(config.county, config.record_type, config.state):
             try:
+                # Cowlitz asks its Assessor here, before the job row is locked.
+                _answers = {"holders": _cowlitz_ev.read_holders(
+                    db, job_id, str(job.user_id), enabled=_strict(config))} if _is_cowlitz else {}
                 # Fenced: the job row is locked and this attempt's ownership checked, and
                 # the lock is held through the commit, so a superseded worker can never
                 # rewrite the stamps or evidence a replacement qualified and billed on.
@@ -2346,10 +2362,12 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 _under = _owner_ev.prepare_run(
                     db, job_id, str(job.user_id), county=config.county,
                     record_type=config.record_type,
-                    enabled=_strict(config),
+                    enabled=_strict(config), **_answers,
                 )
                 db.commit()
-                _snoho_policy, _king_policy = _under and _is_snoho, _under and not _is_snoho
+                _snoho_policy = _under and _is_snoho
+                _cowlitz_policy = _under and _is_cowlitz
+                _king_policy = _under and not (_is_snoho or _is_cowlitz)
             except Exception as exc:
                 reraise_time_limit(exc)
                 db.rollback()
@@ -2372,6 +2390,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                         db.rollback()
                         _alert_dedup_release_failed(job_id, _boot_user_id,
                                                     "snohomish_qualification_prep" if _is_snoho
+                                                    else "cowlitz_qualification_prep" if _is_cowlitz
                                                     else "king_qualification_prep", cleanup_exc)
                     _fail_attempt(
                         "Lead checks could not be completed, so no file was delivered and "
@@ -2601,11 +2620,11 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 # King tax: rows with an address but no owner yet are held as not
                 # qualified (only stamped rows are subject; owner, 2026-11-30).
                 # An Asotin row must also have its owner, parcel and both addresses.
-                if (_king_policy or _asotin_policy
+                if (_king_policy or _cowlitz_policy or _asotin_policy
                         or is_king_tax(config.county, config.record_type)):
                     _owner_held = mark_not_qualified_rows(
                         db, job_id=job_id, user_id=str(job.user_id))
-                if _asotin_policy:       # its log line covers every row held, either way
+                if _asotin_policy or _cowlitz_policy:       # its log line covers every row held, either way
                     _owner_held += _no_address_held
             db.commit()
         except Exception as exc:
@@ -2641,6 +2660,15 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 f"{_owner_held:,} tax record{'s' if _owner_held != 1 else ''} held back: "
                 "not delivered and not billed yet, because the county has not given the "
                 "owner's name. Each is delivered and billed once the owner is found.",
+                db=db,
+            )
+        elif _cowlitz_policy and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
+                "delivered and not billed, because the parcel, the property address or the "
+                "mailing address is missing, or the county's current owner is not the person on "
+                "the record.",
                 db=db,
             )
         elif _asotin_policy and _owner_held:

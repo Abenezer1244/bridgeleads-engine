@@ -430,19 +430,13 @@ def sort_key_for(record_type):
             if (record_type or "").strip().lower() == "trustee_sale" else survivor_sort_key)
 
     def key(member: dict):
-        # Under a strict policy (snohomish_v1, king_strict_v1, asotin_strict_v1) a qualified row outranks every unqualified one, so a group
+        # Under a strict policy a qualified row outranks every unqualified one, so a group
         # with any deliverable member elects it (Codex 2b-ii); the type's own order
         # decides within each tier. Rows of any other policy rank as before.
-        from src.api.lead_qualification import (
-            POLICY_ASOTIN_STRICT,
-            POLICY_KING_STRICT,
-            POLICY_SNOHOMISH,
-            is_qualified,
-            policy_of,
-        )
+        from src.api.lead_qualification import STRICT_POLICIES, is_qualified, policy_of
 
         ed = _as_dict(member.get("enrichment_data"))
-        if policy_of(ed) not in (POLICY_SNOHOMISH, POLICY_KING_STRICT, POLICY_ASOTIN_STRICT):
+        if policy_of(ed) not in STRICT_POLICIES:
             return (False, base(member))
         return (not is_qualified({**member, "enrichment_data": ed}), base(member))
 

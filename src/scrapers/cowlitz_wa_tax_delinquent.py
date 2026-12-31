@@ -356,21 +356,41 @@ def _holder_confirmed(holder: str, deed_holder: str | None) -> bool:
 _GIS_LAYER = "https://gis.cowlitzwa.gov/ccserver/rest/services/Assessor/Parcels/MapServer/0/query"
 
 
-def fetch_deed_holders(parcels: list[str]) -> dict[str, str]:
-    """parcel -> DEED_HOLDER_NAME from the Cowlitz Assessor's parcel layer, or raise."""
+_GIS_BATCH = 100
+
+
+def read_deed_holders(parcels: list[str]) -> dict[str, set[str] | None]:
+    """Every asked parcel -> the DEED_HOLDER_NAMEs the Cowlitz Assessor's parcel layer shows for
+    exactly that PARCNO ("" when blank), or None when it lists no such parcel. Raises when the
+    layer does not answer in full: a cut-off answer is never read as a missing parcel."""
     from src.scrapers.enrichment.county_gis import _arcgis_literal
 
-    if not parcels:
-        return {}
-    params = {"where": f"PARCNO IN ({','.join(_arcgis_literal(p) for p in parcels)})",
-              "outFields": "PARCNO,DEED_HOLDER_NAME", "returnGeometry": "false", "f": "json"}
-    resp = safe_get(_GIS_LAYER, params=params, require_allowlisted=False, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    if not isinstance(data, dict) or data.get("error") or "features" not in data:
-        raise RuntimeError("Cowlitz Assessor parcel layer did not answer")
-    return {f["attributes"]["PARCNO"]: f["attributes"].get("DEED_HOLDER_NAME") or ""
-            for f in data["features"]}
+    out: dict[str, set[str] | None] = dict.fromkeys(parcels)
+    for start in range(0, len(parcels), _GIS_BATCH):
+        batch = parcels[start:start + _GIS_BATCH]
+        params = {"where": f"PARCNO IN ({','.join(_arcgis_literal(p) for p in batch)})",
+                  "outFields": "PARCNO,DEED_HOLDER_NAME", "returnGeometry": "false", "f": "json"}
+        resp = safe_get(_GIS_LAYER, params=params, require_allowlisted=False, timeout=settings.DEFAULT_TIMEOUT)
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("features"), list):
+            raise RuntimeError("Cowlitz Assessor parcel layer did not answer")
+        if data.get("exceededTransferLimit"):
+            raise RuntimeError("Cowlitz Assessor parcel layer cut its answer short")
+        for feature in data["features"]:
+            parcel = feature["attributes"]["PARCNO"]
+            if parcel not in batch:
+                raise RuntimeError("Cowlitz Assessor parcel layer answered for another parcel")
+            name = (feature["attributes"].get("DEED_HOLDER_NAME") or "").strip()
+            out[parcel] = (out[parcel] or set()) | {name}
+    return out
+
+
+def fetch_deed_holders(parcels: list[str]) -> dict[str, str]:
+    """parcel -> its one DEED_HOLDER_NAME; a parcel with none, or several, is left out (so its
+    holder is not confirmed)."""
+    return {p: next(iter(names)) for p, names in read_deed_holders(parcels).items()
+            if names and len(names) == 1}
 
 
 def county_today(now: datetime) -> date:
