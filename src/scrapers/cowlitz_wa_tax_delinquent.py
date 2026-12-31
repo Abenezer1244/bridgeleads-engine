@@ -154,9 +154,10 @@ def parse_cycle(page_html: str, year: int, page_url: str) -> Cycle:
     link = _LISTING_LINK_RE.search(page_html)
     if link is None:
         raise RuntimeError(f"Cowlitz {year} foreclosure page links no property listing")
-    sale = _SALE_RE.search(text)
+    sales = list(_SALE_RE.finditer(text))
+    sale = sales[0] if sales else None
     scheduled = set(_SCHEDULED_RE.findall(text))
-    if len(scheduled) + (sale is not None) > 1:
+    if len(scheduled) + len({(m.group(1), m.group(2)) for m in sales}) > 1:
         raise RuntimeError(f"Cowlitz {year} foreclosure page states more than one auction date")
     if scheduled:
         return Cycle(year=year, sale_date=datetime.strptime(scheduled.pop(), "%B %d, %Y").date(),
