@@ -458,6 +458,11 @@ class Settings(BaseSettings):
     # LATE_DELIVERY delivers and bills a held row once it completes. Switched off later, rows
     # already stamped stay under the policy.
     KING_STRICT_QUALIFICATION: bool = False
+    # Cowlitz strict qualification (src/workers/cowlitz_owner_evidence.py cowlitz_strict_v1): a
+    # lead is delivered and billed only when the Assessor's deed holder is its party and both
+    # addresses are known; the rest are held. A billing change that waits for the owner. Read by
+    # the worker. Switched off later, rows already stamped stay under the policy.
+    COWLITZ_STRICT_QUALIFICATION: bool = False
     KING_STRICT_LATE_DELIVERY_ENABLED: bool = False
     # Benton strict qualification (src/api/lead_qualification.py benton_strict_v1): a Benton
     # lead is delivered and billed only with an official reference, a parcel on the assessor's

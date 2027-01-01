@@ -154,9 +154,9 @@ async def test_rows_that_must_not_be_delivered_are_left_alone(db, business_user)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy", [None, "asotin_strict_v1", "columbia_strict_v1"])
-async def test_a_four_field_strict_row_is_never_delivered_late(db, business_user, policy):
-    """A held Asotin or Columbia lead waits for a later complete run: an address found by a sweep
+@pytest.mark.parametrize("policy", [None, "asotin_strict_v1", "columbia_strict_v1", "cowlitz_strict_v1"])
+async def test_a_strict_row_is_never_delivered_late(db, business_user, policy):
+    """A held Asotin, Columbia or Cowlitz lead waits for a later complete run: an address found by a sweep
     releases a row without the policy, and never one that carries it."""
     cfg = await _config(db, business_user)
     job = await _job(db, business_user, cfg)

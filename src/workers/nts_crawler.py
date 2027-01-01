@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 
 from sqlalchemy import and_, case, false, null
 from sqlalchemy import text as _sa_text
@@ -1765,8 +1766,19 @@ _RECORDER_PROFILES = {
     ("cowlitz", "WA"): {
         "source": COWLITZ_RECORDER_SOURCE, "nts_codes": frozenset({"NTTRUS"}),
         "url": lambda item: f"{_COWLITZ_RECORDER}/DocView.aspx?id={item}&dbid=0&repo=CCIMAGES",
+        # The published link names the recording: its id changes when the recorder re-indexes
+        # ("Entry not found", live 2026-12-31), its name does not.
+        "name_url": lambda entry: (f"{_COWLITZ_RECORDER}/Search.aspx?dbid=0&repo=CCIMAGES&searchcommand="
+                                   + quote(f'{{LF:Name="{entry}"}}')),
     },
 }
+
+
+def _published_url(prof: dict, doc) -> str:
+    """The link a customer opens for this recording."""
+    if doc.entry_name and "name_url" in prof:
+        return prof["name_url"](doc.entry_name)
+    return prof["url"](doc.transaction_item_id)
 
 
 def _profile(county: str, state: str) -> dict:
@@ -1991,6 +2003,21 @@ def chelan_live_recording_apns(transaction_item_id: str) -> list[str] | None:
     return apns if list(dict.fromkeys(found)) == apns else None
 
 
+def _reviewed_amount(values: dict) -> tuple:
+    """(amount, basis) as the reviewer read them off the image, both or neither, or raise."""
+    from decimal import Decimal
+
+    amount, basis = values.get("principal_owing"), values.get("principal_owing_basis")
+    if (amount is None) != (basis is None):
+        raise ReviewError("an amount needs its basis and a basis needs its amount")
+    if amount is not None and not (
+            basis in _AMOUNT_BASES and isinstance(amount, Decimal) and amount.is_finite()
+            and 0 < amount < _AMOUNT_MAX and amount == amount.quantize(Decimal("0.01"))):
+        raise ReviewError(f"the amount must be a positive dollar amount (cents at most) "
+                          f"and its basis one of {_AMOUNT_BASES}")
+    return amount, basis
+
+
 def approve_recorder_document(db, doc_id: str, *, reviewer: str, values: dict,
                               supersedes: str | None = None, independent: bool = False,
                               discontinued_by: str | None = None, not_discontinued: bool = False,
@@ -2002,7 +2029,7 @@ def approve_recorder_document(db, doc_id: str, *, reviewer: str, values: dict,
 
     ``values`` are what the reviewer read off the image: auction_date (date), parcel
     and grantor are required; auction_time, property_address, principal_owing (Decimal)
-    with principal_owing_basis, trustee and beneficiary are optional. The parcel must be
+    with principal_owing_basis, auction_location, trustee and beneficiary are optional. The parcel must be
     one of the recording's own APNs, except for a recording whose index lists none: then
     ``image_parcel`` (:func:`confirm_image_parcel`'s evidence, for this county and this
     parcel) stands in, its site address becomes the property address, and the approval
@@ -2031,7 +2058,6 @@ def approve_recorder_document(db, doc_id: str, *, reviewer: str, values: dict,
     had not indexed it yet. The parcel must then be one of those, and they are stored.
     """
     import hashlib
-    from decimal import Decimal
 
     from sqlalchemy import select
 
@@ -2090,14 +2116,7 @@ def approve_recorder_document(db, doc_id: str, *, reviewer: str, values: dict,
     grantor = " ".join((values.get("grantor") or "").split())
     if not grantor:
         raise ReviewError("the grantor (borrower) read off the image is required")
-    amount, basis = values.get("principal_owing"), values.get("principal_owing_basis")
-    if (amount is None) != (basis is None):
-        raise ReviewError("an amount needs its basis and a basis needs its amount")
-    if amount is not None and not (
-            basis in _AMOUNT_BASES and isinstance(amount, Decimal) and amount.is_finite()
-            and 0 < amount < _AMOUNT_MAX and amount == amount.quantize(Decimal("0.01"))):
-        raise ReviewError(f"the amount must be a positive dollar amount (cents at most) "
-                          f"and its basis one of {_AMOUNT_BASES}")
+    amount, basis = _reviewed_amount(values)
 
     def _key(instrument: str) -> str:
         return f"REC-{instrument}"
@@ -2161,6 +2180,7 @@ def approve_recorder_document(db, doc_id: str, *, reviewer: str, values: dict,
         "principal_owing": None if amount is None else str(amount),
         "principal_owing_basis": basis,
         "trustee": (values.get("trustee") or None), "beneficiary": (values.get("beneficiary") or None),
+        "auction_location": " ".join((values.get("auction_location") or "").split())[:512] or None,
     }
     if parcel_source != "recording":
         approved["parcel_source"] = parcel_source
@@ -2173,12 +2193,12 @@ def approve_recorder_document(db, doc_id: str, *, reviewer: str, values: dict,
         "address_source": "assessor_situs" if situs else ("notice" if printed else None),
         "address_on_notice": printed,
         "auction_date": auction, "auction_time": (approved["auction_time"] or "")[:16] or None,
-        "auction_location": None, "grantor": grantor[:512],
+        "auction_location": approved["auction_location"], "grantor": grantor[:512],
         "trustee": (approved["trustee"] or "")[:255] or None,
         "beneficiary": (approved["beneficiary"] or "")[:255] or None,
         "principal_owing": amount, "principal_owing_basis": basis,
         "note_amount": None, "nod_date": None,
-        "source_url": prof["url"](doc.transaction_item_id),
+        "source_url": _published_url(prof, doc),
         "raw_hash": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
         "is_active": auction >= today and already_cancelled is None,
         "fetched_at": now,
@@ -2268,6 +2288,50 @@ def refresh_notice_address(db, doc_id: str, *, reviewer: str, situs: str | None)
                                               f"address by {reviewer}") if x)[:512]
     doc.updated_at = now
     return old, situs
+
+
+def set_notice_details(db, doc_id: str, *, reviewer: str, values: dict) -> list[str]:
+    """Give an already-approved notice the trustee, the sale location, or the amount with its
+    basis, as the operator read them off the recorded image. Returns the fields filled.
+    Caller commits.
+
+    Only a blank is filled: a value on file is never changed (refused, nothing written), so
+    running it again with the same values does nothing. None of these is part of a lead's
+    identity (dedup_hash is parcel|address), so no sale is delivered or billed again."""
+    from sqlalchemy import select
+
+    from src.db.models import NtsNotice
+    from src.workers.nts_matcher_task import NTS_CANCEL_LOCK_KEY
+
+    amount, basis = _reviewed_amount(values)
+    given = {"trustee": " ".join((values.get("trustee") or "").split())[:255] or None,
+             "auction_location": " ".join((values.get("auction_location") or "").split())[:512] or None,
+             "principal_owing": amount, "principal_owing_basis": basis}
+    given = {k: v for k, v in given.items() if v is not None}
+    if not given:
+        raise ReviewError("give --trustee, --location, or --amount with --amount-basis")
+    db.execute(_sa_text("SELECT pg_advisory_xact_lock(:k)"), {"k": NTS_CANCEL_LOCK_KEY})
+    doc = _recorder_doc_for_review(db, doc_id, ("approved",))
+    notice = db.execute(select(NtsNotice).where(NtsNotice.id == doc.nts_notice_id)
+                        .with_for_update()).scalar_one()
+    # Also points the notice at its recording by name, if it still carries an id link.
+    notice.source_url = _published_url(_profile(doc.county, doc.state), doc)
+    kept = [k for k, v in given.items() if getattr(notice, k) not in (None, v)]
+    if kept:
+        raise ReviewError(f"this notice already has another {' and '.join(kept)}; nothing changed")
+    filled = [k for k in given if getattr(notice, k) is None]
+    if not filled:
+        return []
+    now = datetime.now(UTC)
+    for k in filled:
+        setattr(notice, k, given[k])
+    approved = dict((doc.fields or {}).get("approved") or {})
+    approved.update({k: str(given[k]) for k in filled})
+    approved["details_added"] = [*(approved.get("details_added") or []),
+                                 {"fields": filled, "by": reviewer, "at": now.isoformat()}]
+    doc.fields = {**(doc.fields or {}), "approved": approved}
+    doc.updated_at = now
+    return filled
 
 
 def reject_recorder_document(db, doc_id: str, *, reviewer: str, reason: str) -> None:
@@ -2661,11 +2725,11 @@ def crawl_nts_chelan_recorder() -> dict:
 _COWLITZ_LOCK_KEY = "bl:nts_cowlitz_recorder:lock"
 _COWLITZ_MAX_DOCS = 20          # per run
 _COWLITZ_DEADLINE_S = 40 * 60   # under the task's soft limit
-# One recording, worst case: viewer navigation + entry check (60), the download event
-# (120), the streamed refetch (120 + one 60 s read overrun), pacing, then OCR's wall limit
+# One recording, worst case: viewer navigation + entry check (60), the PDF queue (_PDF_WAIT_S,
+# 300), the streamed refetch (120 + one 60 s read overrun), pacing, then OCR's wall limit
 # and the database write. The last two are checked again before staging starts.
 _COWLITZ_STAGE_RESERVE_S = 300 + 60
-_COWLITZ_DOC_RESERVE_S = 60 + 120 + 180 + 5 + _COWLITZ_STAGE_RESERVE_S
+_COWLITZ_DOC_RESERVE_S = 60 + 300 + 180 + 5 + _COWLITZ_STAGE_RESERVE_S
 _COWLITZ_PACE_S = 3.0
 
 
@@ -2714,12 +2778,12 @@ def relocate_recorder_entries(db, county: str, state: str, docs: list[dict]) -> 
             raise ValueError(f"{county} entry {entry} (id {item}) is not the staged recording "
                              f"{row.instrument_number} {row.doc_code}")
         if row.entry_name != entry or row.transaction_item_id != item:
-            if row.transaction_item_id != item and row.nts_notice_id is not None:
+            row.entry_name, row.transaction_item_id, row.updated_at = entry, item, now
+            if row.nts_notice_id is not None:
                 # The notice THIS row was approved into: by its link, never by instrument,
                 # which a second entry under the same recording shares (Codex).
                 db.execute(update(NtsNotice).where(NtsNotice.id == row.nts_notice_id)
-                           .values(source_url=prof["url"](item)))
-            row.entry_name, row.transaction_item_id, row.updated_at = entry, item, now
+                           .values(source_url=_published_url(prof, row)))
             changed += 1
     return changed
 

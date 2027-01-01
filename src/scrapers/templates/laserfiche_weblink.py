@@ -21,10 +21,12 @@ import asyncio
 import html
 import re
 import time
+from collections import Counter
 from datetime import datetime, timedelta
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
+from playwright.async_api import Error as PlaywrightError
 
 from src.api.middleware.security import add_scrape_domain
 from src.config import settings
@@ -49,6 +51,12 @@ _logger = setup_logger("scraper.template.laserfiche")
 # Cowlitz renamed it from "Search" about 2026-12-10.
 _SEARCH_NAME = "SearchAuditorsPublicRecords"
 _LISTING_TIMEOUT_S = 30
+# Pause before asking again, times the attempt: the portal's bad spells last longer than a
+# polite delay, so tries a second apart all land in the same one.
+_RETRY_PAUSE_S = 10
+# The portal queues each PDF it makes: NTS 3799007 waited 123 s at 0% and was served at
+# 129 s (live 2026-12-31). The crawl's own deadline still bounds the run.
+_PDF_WAIT_S = 300
 
 _DOC_TYPE_MAP = {
     # Bare "ESTATE" is excluded — it whole-word-matches "REAL ESTATE
@@ -64,7 +72,8 @@ _DOC_TYPE_MAP = {
     "death_certificate": ["DEATH CERTIFICATE"],
     "pre_foreclosure": [
         "LIS PENDENS", "NOTICE OF TRUSTEE", "TRUSTEE SALE",
-        "TRUSTEE'S SALE", "NOTICE OF DEFAULT", "FORECLOSURE",
+        # Never bare "FORECLOSURE": a foreclosure deed records a sale that is over.
+        "TRUSTEE'S SALE", "NOTICE OF DEFAULT", "NOTICE OF FORECLOSURE",
     ],
     "tax_delinquent": [
         "TAX LIEN", "CERTIFICATE OF DELINQUENCY", "TAX DELINQUENT",
@@ -77,6 +86,9 @@ _DOC_TYPE_MAP = {
 
 
 _APN_LOOKUP_KEY = "recording_apn_lookup"
+# A recording kept without its one parcel, held for lack of an address and counted: several
+# parcels, or none indexed. Death certificates with no parcel concern no property: dropped.
+_HELD_WITHOUT_PARCEL = {"probate": ("ambiguous", "unindexed"), "pre_foreclosure": ("ambiguous", "unindexed")}
 _COUNT_RE = re.compile(r"(\d[\d,]*)\s+Results?\b")
 _FIELD_LABEL_RE = re.compile(r"^Rec Doc [A-Za-z ]+$")
 
@@ -319,12 +331,14 @@ class LaserficheWebLinkScraper(BridgeScraper):
                 records.append(record)
 
         if self.require_parcel_id:
-            # An ambiguous (multi-parcel) recording is retained with no parcel: it is
-            # never delivered or billed (no address), but it is not silently lost.
-            records = [
-                r for r in records
-                if r.parcel_id or r.enrichment_data.get(_APN_LOOKUP_KEY) == "ambiguous"
-            ]
+            # A recording without its one parcel is retained with none: it is never
+            # delivered or billed (no address), but it is not silently lost.
+            held = _HELD_WITHOUT_PARCEL.get(self.active_record_type, ("ambiguous",))
+            outcomes = Counter(r.enrichment_data.get(_APN_LOOKUP_KEY) for r in records)
+            _logger.info("Laserfiche %s %s: parcels on %d recordings %s", self.county,
+                         self.active_record_type, len(records), dict(outcomes))
+            records = [r for r in records
+                       if r.parcel_id or r.enrichment_data.get(_APN_LOOKUP_KEY) in held]
         _logger.info(
             "Laserfiche %s %s: %d raw rows, %d of type, %d records",
             self.county, self.active_record_type, len(rows), len(kept), len(records),
@@ -360,15 +374,18 @@ class LaserficheWebLinkScraper(BridgeScraper):
 
     async def _persist(self, read, arg):
         """``await read(arg)``, asked again when it fails. The portal at times never draws a
-        day's results or a document's properties (live 2026-12-26). Each read starts from its
-        own page load, so a repeat is a clean one; the last failure fails the run."""
+        day's results or a document's properties (live 2026-12-26): its listing request is
+        left unanswered (1 in 6 loads, live 2026-12-31). A repeat waits, then runs in a new
+        browser session, since the server queues a session's requests behind the stuck one.
+        The last failure fails the run."""
         for attempt in range(1, settings.MAX_RETRIES):
             try:
                 return await read(arg)
-            except ScraperExecutionError as exc:
+            except (ScraperExecutionError, PlaywrightError) as exc:
                 _logger.warning("Laserfiche %s: %s; asking again (%d/%d)", self.county,
-                                exc.reason, attempt + 1, settings.MAX_RETRIES)
-                await self.polite_delay()
+                                getattr(exc, "reason", type(exc).__name__), attempt + 1, settings.MAX_RETRIES)
+                await asyncio.sleep(_RETRY_PAUSE_S * attempt)
+                await self.reset_context()
         return await read(arg)
 
     async def _read_day(self, day: str) -> list[dict]:
@@ -450,7 +467,8 @@ class LaserficheWebLinkScraper(BridgeScraper):
             body = await self.page.inner_text("body")
             raise self._fail(
                 f"results count never appeared (block marker: {detect_block(body) or 'none'}; "
-                f"body {len(body)} chars)", date_from, date_to,
+                f"body {len(body)} chars; listing request "
+                f"{'unanswered' if pending else 'not open'})", date_from, date_to,
             )
         _logger.info("Search %s-%s returned %d total results", date_from, date_to, total)
         if total == 0:
@@ -592,6 +610,12 @@ class LaserficheWebLinkScraper(BridgeScraper):
         href = row.get("href") or ""
         if "DocView.aspx" not in href:
             raise self._fail(f"result row {row.get('afn') or '?'} has no document link")
+        if not (row.get("afn") or "").strip():   # nothing to check the opened entry against
+            raise self._fail(f"a {row.get('doc_type') or 'result'} row has no recording number")
+        # Each document in its own session: the viewer keeps requests open after its page is
+        # read, and the next page waits behind them (live 2026-12-31: 1 of 8 hung in one
+        # session, 0 of 8 in new ones).
+        await self.reset_context()
         await self.navigate(urljoin(self.app_root + "/", href))
         await self.page.wait_for_timeout(1_000)
         fields = await self._entry_fields(row["afn"])
@@ -659,7 +683,14 @@ class LaserficheWebLinkScraper(BridgeScraper):
             record.enrichment_data[_APN_LOOKUP_KEY] = "ambiguous"
             record.enrichment_data["apn_candidates"] = parcels
         else:
-            record.enrichment_data[_APN_LOOKUP_KEY] = "none"
+            # The index gives such a recording no legal description but its section, and a
+            # Cowlitz section holds 36 to 1,250 parcels (19 of 19 recordings, 2026-12-31):
+            # never a single match, so no parcel is looked up. "unindexed", not "none": a
+            # "none" row may be searched by owner name (enrich.name_lookup_eligible).
+            record.enrichment_data[_APN_LOOKUP_KEY] = "unindexed"
+            section = [(fields.get(f"Rec Doc {k}") or [""])[0].strip() for k in ("Section", "Township", "Range")]
+            if all(section):
+                record.enrichment_data["recording_section"] = "-".join(section)
         related = [a.strip() for a in fields.get("Rec Doc Related AFN", []) if a.strip()]
         if related:
             record.enrichment_data["related_afns"] = related
@@ -772,6 +803,7 @@ class LaserficheWebLinkScraper(BridgeScraper):
         from src.utils.safe_http import safe_download_to_file, same_origin
 
         afn = doc["instrument"]
+        await self.reset_context()   # its own session, as _read_entry
         await self.navigate(urljoin(self.app_root + "/", doc["href"]))
         await self._entry_fields(afn)
         context = self.page.context
@@ -796,7 +828,7 @@ class LaserficheWebLinkScraper(BridgeScraper):
             try:
                 await self.page.locator("#STR_DOWNLOAD_PDF").click()
                 await self.page.get_by_role("button", name="Download & Print").click()
-                url = await asyncio.wait_for(found, timeout=120)
+                url = await asyncio.wait_for(found, timeout=_PDF_WAIT_S)
             except Exception as exc:
                 raise self._fail(f"AFN {afn}: PDF not served ({type(exc).__name__})") from exc
             finally:

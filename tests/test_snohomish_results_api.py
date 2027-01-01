@@ -6,6 +6,7 @@ Held back tab must list an unqualified prior-run copy that the run breakdown cou
 not qualified, so the tab and the count agree. Real DB, real endpoints, no mocks.
 """
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -26,7 +27,7 @@ def _strict(pin: str, match: str | None, **kw) -> dict:
     row = {"party_name": PARTY, "parcel_id": pin,
            "property_address": "1 STRICT AVE, EVERETT, WA 98201",
            "mailing_address": "PO BOX 1, EVERETT, WA 98201",
-           "delinquent_amount": Decimal("1059.02"), "delinquent_bill_year": 2025,
+           "delinquent_amount": Decimal("1059.02"), "delinquent_bill_year": datetime.now(UTC).year - 1,  # the 18-month cap hides older
            "date_recorded": "2025-01-01", "source_fingerprint": uuid.uuid4().hex,
            "enrichment_data": ed}
     row.update(kw)

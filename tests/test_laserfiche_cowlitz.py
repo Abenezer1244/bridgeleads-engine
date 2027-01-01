@@ -209,8 +209,9 @@ class TestCompleteCapture:
         assert progress[-1] == (3, 3, "day")
 
     @pytest.mark.asyncio
-    async def test_a_day_read_short_fails_the_job(self):
+    async def test_a_day_read_short_fails_the_job(self, monkeypatch):
         portal = _FixturePortal({"11/02/2026": 2, "11/03/2026": 4}, short_days=frozenset({"11/03/2026"}))
+        _new_sessions(monkeypatch, portal)
         with pytest.raises(ScraperExecutionError, match="captured 3 of 4 rows for 11/03/2026"):
             await portal._collect("11/02/2026", "11/03/2026")
 
@@ -407,12 +408,35 @@ async def test_a_slow_portal_is_read_whole_day_after_day(page):
 @pytest.mark.asyncio
 async def test_rows_the_portal_never_serves_fail_the_day(page, monkeypatch):
     monkeypatch.setattr("src.scrapers.templates.laserfiche_weblink._LISTING_TIMEOUT_S", 1)
+    monkeypatch.setattr("src.scrapers.templates.laserfiche_weblink._RETRY_PAUSE_S", 0)
     s = await _serve_portal(page, {"11/12/2026": 97}, delay_s=6)
+
+    async def same_page():  # this test's page is served above; a new session would lose it
+        pass
+
+    s.reset_context = same_page
     before = _listener_counts(page)
     with pytest.raises(ScraperExecutionError, match="not served within 1s for 11/12/2026"):
         await s._collect("11/12/2026", "11/12/2026")
     assert _listener_counts(page) == before
     await page.unroute_all(behavior="ignoreErrors")
+
+
+def _new_sessions(monkeypatch, s) -> list:
+    """Record each retry's pause and new browser session instead of waiting."""
+    from src.scrapers.templates import laserfiche_weblink as lw
+
+    steps: list = []
+
+    async def pause(seconds):
+        steps.append(seconds)
+
+    async def reset():
+        steps.append("new session")
+
+    monkeypatch.setattr(lw.asyncio, "sleep", pause)
+    monkeypatch.setattr(s, "reset_context", reset)
+    return steps
 
 
 async def test_a_day_the_portal_never_drew_is_asked_for_again_then_fails(monkeypatch):
@@ -422,8 +446,7 @@ async def test_a_day_the_portal_never_drew_is_asked_for_again_then_fails(monkeyp
     asked: list[str] = []
     s = _FixturePortal({})
 
-    async def no_wait():
-        pass
+    steps = _new_sessions(monkeypatch, s)
 
     async def search(day, _to, answers_on=2):
         asked.append(day)
@@ -431,24 +454,27 @@ async def test_a_day_the_portal_never_drew_is_asked_for_again_then_fails(monkeyp
             raise s._fail("results count never appeared", day, day)
         return 1, [{"date": day}]
 
-    monkeypatch.setattr(s, "polite_delay", no_wait)
     monkeypatch.setattr(s, "_search", search)
     assert [r["date"] for r in await s._collect("12/20/2026", "12/21/2026")] == ["12/20/2026", "12/21/2026"]
     assert len(asked) == 4
+    assert steps == [10, "new session", 10, "new session"]
 
     asked.clear()
+    steps.clear()
     monkeypatch.setattr(s, "_search", lambda d, t: search(d, t, answers_on=99))
     with pytest.raises(ScraperExecutionError, match="results count never appeared"):
         await s._collect("12/20/2026", "12/21/2026")
     assert asked == ["12/20/2026"] * settings.MAX_RETRIES
+    # A bad spell outlasts tries a second apart, and the server queues a session's requests
+    # behind its stuck one (live 2026-12-31): each retry waits longer, in a new session.
+    assert steps == [10, "new session", 20, "new session"]
 
 
 async def test_a_document_that_never_settled_is_opened_again(monkeypatch):
     opened: list[str] = []
     s = _FixturePortal({})
 
-    async def no_wait():
-        pass
+    steps = _new_sessions(monkeypatch, s)
 
     async def read(row):
         opened.append(row["afn"])
@@ -456,6 +482,99 @@ async def test_a_document_that_never_settled_is_opened_again(monkeypatch):
             raise s._fail("entry properties never settled")
         return {"Rec Doc AFN": [row["afn"]]}
 
-    monkeypatch.setattr(s, "polite_delay", no_wait)
     assert await s._persist(read, {"afn": "1-0"}) == {"Rec Doc AFN": ["1-0"]}
     assert opened == ["1-0", "1-0"]
+    assert steps == [10, "new session"]
+
+
+async def test_a_page_the_browser_never_loads_is_asked_again_then_fails(monkeypatch):
+    """The browser's own timeout, not only the reader's error (live 2026-12-31: a hung
+    document page ended the run on its first failure)."""
+    from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+    from src.config import settings
+
+    s, tries = _FixturePortal({}), []
+    steps = _new_sessions(monkeypatch, s)
+
+    async def read(row, answers_on=2):
+        tries.append(row)
+        if len(tries) < answers_on:
+            raise PlaywrightTimeout("Page.goto: Timeout 30000ms exceeded.")
+        return {"ok": row}
+
+    assert await s._persist(read, "1-0") == {"ok": "1-0"}
+    assert steps == [10, "new session"]
+    tries.clear()
+    with pytest.raises(PlaywrightTimeout):
+        await s._persist(lambda row: read(row, answers_on=99), "1-0")
+    assert len(tries) == settings.MAX_RETRIES
+
+
+async def test_each_document_is_opened_in_its_own_session(monkeypatch):
+    s = _FixturePortal({})
+    steps = _new_sessions(monkeypatch, s)
+
+    class Page:
+        async def wait_for_timeout(self, _ms):
+            pass
+
+    async def navigate(url):
+        steps.append(url.rsplit("/", 1)[-1])
+
+    async def fields(afn):
+        return {"Rec Doc AFN": [afn], "Rec Doc Type Desc": ["Lis Pendens"]}
+
+    from src.scrapers.templates import laserfiche_weblink as lw
+
+    monkeypatch.setattr(lw, "entry_contradicts_row", lambda row, fields: None)
+    s.page, s.navigate, s._entry_fields = Page(), navigate, fields
+    for n in (1, 2):
+        await type(s).__mro__[1]._read_entry(s, {"afn": f"{n}", "href": f"DocView.aspx?id={n}"})
+    assert steps == ["new session", "DocView.aspx?id=1", "new session", "DocView.aspx?id=2"]
+
+
+_SIGN_IN = '<h1>Sign In</h1><input name="user"><input type="password">'
+
+
+@pytest.mark.parametrize("shown, seen", [
+    (_SIGN_IN, "search form unusable"),                         # instead of the search form
+    ("<input id='SearchAuditorsPublicRecords_Input0'><input id='SearchAuditorsPublicRecords_Input0_end'>"
+     "<input type='submit' value='Submit' onclick='document.body.innerHTML = document.querySelector(\"template\")"
+     f".innerHTML'><template>{_SIGN_IN}</template>", "results count never appeared"),   # instead of results
+])
+async def test_a_login_page_in_place_of_the_portal_fails_the_run(page, monkeypatch, shown, seen):
+    """A sign-in page is neither zero results nor something to get past."""
+    async def handle(route):
+        await route.fulfill(body=shown, content_type="text/html")
+
+    await page.route("**/*", handle)
+    page.set_default_timeout(1_500)
+    s = _on(page)
+    s.navigate = page.goto
+    _new_sessions(monkeypatch, s)
+    monkeypatch.setattr(page, "wait_for_timeout", _no_wait)
+    with pytest.raises(ScraperExecutionError, match=seen):
+        await s._collect("11/12/2026", "11/12/2026")
+    assert "Sign In" in await page.inner_text("body")
+
+
+async def _no_wait(_ms) -> None:
+    pass
+
+
+async def test_a_row_without_a_recording_number_fails_the_run(monkeypatch):
+    s = _scraper("pre_foreclosure")
+    _new_sessions(monkeypatch, s)
+    with pytest.raises(ScraperExecutionError, match="has no recording number"):
+        await s._read_entry(_row("Notice Of Trustees Sale", afn=" "))
+
+
+@pytest.mark.parametrize("label, kept", [
+    # Every distress label among 2,167 live recordings, 10/22-12/30/2026.
+    ("Notice Of Trustees Sale", True), ("Amended Notice Of Trustee Sale", True), ("Lis Pendens", True),
+    ("Substitution Of Trustee", False), ("Trustees Deed", False), ("Foreclosure Deed", False),
+    ("Transfer on Death Deed", False), ("Death Certificate", False),
+])
+def test_only_active_distress_is_pre_foreclosure(label, kept):
+    assert _scraper("pre_foreclosure")._type_matches(label) is kept

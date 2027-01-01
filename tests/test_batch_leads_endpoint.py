@@ -580,11 +580,11 @@ async def parity_batch(db, starter_user, business_user):
     # Newer, but no auction date: it must not win, and none of its fields may leak.
     row("prefc_b", prefc_b, default_amount=Decimal("5000.00"),
         enrichment_data={"nts": {"trustee": "TRUSTEE B", "ts_number": "TS-B"}})
-    # The old independent max() paired 200.00 (new row) with 2026 (old row).
-    row("tax_old", tax_old, delinquent_amount=Decimal("100.00"), delinquent_bill_year=2026,
+    # The old independent max() paired 200.00 (new row) with the old row's later year.
+    row("tax_old", tax_old, delinquent_amount=Decimal("100.00"), delinquent_bill_year=_LAST_YEAR + 1,
         date_recorded="01/01/2026",
         enrichment_data={"billed_amount": 150, "paid_amount": 50, "account_status": "OLD"})
-    row("tax_new", tax_new, delinquent_amount=Decimal("200.00"), delinquent_bill_year=2025,
+    row("tax_new", tax_new, delinquent_amount=Decimal("200.00"), delinquent_bill_year=_LAST_YEAR,
         date_recorded="01/01/2025",
         enrichment_data={"billed_amount": 250, "account_status": "NEW"})
     row("violation", violation,
@@ -597,6 +597,10 @@ async def parity_batch(db, starter_user, business_user):
                     status="done", child_job_ids=[j.id for j in children]))
     await db.commit()
     return batch, ids
+
+
+# The oldest tax year the 18-month cap always shows.
+_LAST_YEAR = datetime.now(UTC).year - 1
 
 
 class TestBatchLeadParity:
@@ -643,7 +647,7 @@ class TestBatchLeadParity:
         assert isinstance(lead["days_to_auction"], int)
         # Tax: amount, year and enrichment all from the newest tax row; the old row's
         # paid_amount must not ride along, and the other tenant's row never counts.
-        assert (lead["delinquent_amount"], lead["delinquent_bill_year"]) == (200.0, 2025)
+        assert (lead["delinquent_amount"], lead["delinquent_bill_year"]) == (200.0, _LAST_YEAR)
         assert lead["tax_source_id"] == ids["tax_new"]
         assert (enr["billed_amount"], enr["account_status"]) == (250, "NEW")
         assert "paid_amount" not in enr
@@ -663,7 +667,7 @@ class TestBatchLeadParity:
             "2535550144", "2535550145", "stack@example.com", "second@example.com")
         assert (row["auction_date"], row["default_amount"]) == ("2026-11-06", "1000.00")
         assert row["days_to_auction"] == str(lead["days_to_auction"])
-        assert (row["delinquent_amount"], row["delinquent_bill_year"]) == ("200.00", "2025")
+        assert (row["delinquent_amount"], row["delinquent_bill_year"]) == ("200.00", str(_LAST_YEAR))
         assert row["lists_count"] == "4"
         # The per-job columns the combined CSV lacked, each from its group's source row.
         assert (row["trustee"], row["ts_number"]) == ("TRUSTEE A", "TS-A")

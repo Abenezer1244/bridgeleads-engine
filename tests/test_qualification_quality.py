@@ -526,6 +526,28 @@ async def test_a_four_field_strict_row_left_unheld_is_a_breach(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("record_type", ["probate", "death_certificate", "pre_foreclosure", "trustee_sale",
+                                         "tax_delinquent"])
+async def test_a_cowlitz_strict_row_left_unheld_is_a_breach(db, business_user, record_type):
+    from src.api.lead_qualification import POLICY_COWLITZ_STRICT, party_fingerprint, stamp
+
+    cfg = await _config(db, business_user, record_type=record_type)
+    await db.execute(text("UPDATE scraper_configs SET county = 'cowlitz' WHERE id = :i"), {"i": cfg.id})
+    await db.commit()
+    job = await _job(db, business_user, cfg)
+    proof = {"source": "cowlitz_assessor", "pin": "03110", "match": "verified", "party_fp": party_fingerprint("JANE DOE")}
+    row = {"party_name": "JANE DOE", "parcel_id": "03110", "property_address": "1 STRICT AVE",
+           "mailing_address": "PO BOX 1, KELSO, WA 98626",
+           "enrichment_data": stamp({"owner_evidence": proof}, POLICY_COWLITZ_STRICT)}
+    sold = {**row, "enrichment_data": stamp({"owner_evidence": {**proof, "match": "different"}}, POLICY_COWLITZ_STRICT)}
+    await _row(db, job, business_user.id, row)                                    # qualified: fine
+    await _row(db, job, business_user.id, sold, mark=NOT_QUALIFIED)               # held: fine
+    await _row(db, job, business_user.id, sold)                                   # breach
+    await _row(db, job, business_user.id, {**sold, "enrichment_data": {}})        # made with the switch off
+    assert _mine(_measure(qq.gate_invariants), job)["unheld_unqualified"] == {job: 1}
+
+
+@pytest.mark.asyncio
 async def test_outbound_work_on_an_unqualified_snohomish_copy_is_a_breach(monkeypatch, db, business_user, starter_user):
     monkeypatch.setattr(qq, "SNOHOMISH_ADDRESS_RULE_AT", qq.GATE_DEPLOYED_AT)
     cfg = await _config(db, business_user, record_type="tax_delinquent")

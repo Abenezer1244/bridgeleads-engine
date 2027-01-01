@@ -23,6 +23,7 @@ Pure functions, no network — unit-tested against a REAL saved PDF fixture (no 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from io import BytesIO
 
 _PDF_MAGIC = b"%PDF-"
@@ -82,6 +83,36 @@ def extract_pdf_text(data: bytes, *, max_pages: int = _MAX_PAGES) -> str:
     Raises ValueError on a non-PDF (no ``%PDF-`` magic), an encrypted PDF, or an
     empty/garbage input — the crawler treats that as a fetch failure, not a notice.
     """
+    return "\n".join(p.extract_text() or "" for p in _pages(data, max_pages))
+
+
+@dataclass(frozen=True)
+class PdfTextItem:
+    """One shown string and where its baseline starts on its page (PDF points, origin
+    at the bottom-left, so a larger ``y`` is higher on the page)."""
+    page: int
+    x: float
+    y: float
+    text: str
+
+
+def extract_pdf_items(data: bytes, *, max_pages: int = _MAX_PAGES) -> list[PdfTextItem]:
+    """Every non-blank shown string with its page position: for a table whose text
+    order does not follow its rows. Same checks and page cap as extract_pdf_text."""
+    items: list[PdfTextItem] = []
+    for n, page in enumerate(_pages(data, max_pages)):
+        def visit(text, cm, tm, _font, _size, n=n):
+            if text.strip():
+                # The text matrix's origin, mapped through the current transformation.
+                x = tm[4] * cm[0] + tm[5] * cm[2] + cm[4]
+                y = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
+                items.append(PdfTextItem(n, round(x, 1), round(y, 1), " ".join(text.split())))
+        page.extract_text(visitor_text=visit)
+    return items
+
+
+def _pages(data: bytes, max_pages: int):
+    """The first ``max_pages`` pages of a real, unencrypted PDF, or ValueError."""
     if not data or not data.startswith(_PDF_MAGIC):
         raise ValueError("not a PDF (missing %PDF- magic)")
     import itertools
@@ -95,8 +126,7 @@ def extract_pdf_text(data: bytes, *, max_pages: int = _MAX_PAGES) -> str:
     # max_pages text-extracted — `list(reader.pages)[:max_pages]` would materialize +
     # extract every page first, defeating the cap (Codex). The 25 MB download cap is the
     # primary guard; this bounds the per-page extraction CPU.
-    pages = itertools.islice(reader.pages, max_pages)
-    return "\n".join(p.extract_text() or "" for p in pages)
+    return itertools.islice(reader.pages, max_pages)
 
 
 def normalize_pdf_text(raw: str) -> str:

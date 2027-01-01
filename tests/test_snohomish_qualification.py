@@ -7,7 +7,7 @@ counts only when it is current: written by the owner roll for THIS 14-digit parc
 THIS exact party name. Rows without the stamp are untouched, as are code violations.
 """
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
@@ -65,7 +65,8 @@ def snoho(record_type="pre_foreclosure", *, ed=None, evidence="verified", **over
         "mailing_address": "PO BOX 4, EVERETT, WA 98201", "date_recorded": "11/2/2026",
         "auction_date": date(2026, 12, 18) if record_type != "tax_delinquent" else None,
         "delinquent_amount": Decimal("1059.02") if record_type == "tax_delinquent" else None,
-        "delinquent_bill_year": 2025 if record_type == "tax_delinquent" else None,
+        # Last year: the 18-month cap hides older.
+        "delinquent_bill_year": datetime.now(UTC).year - 1 if record_type == "tax_delinquent" else None,
         "enrichment_data": enrichment,
     }
     row.update(over)
