@@ -64,3 +64,24 @@ def test_the_recovery_sweep_writes_the_same_owner_keys_for_the_probate_family():
     assert _owner_keys(SimpleNamespace(record_type="pre_foreclosure", party_name="X"), "Y") == {}
     assert _owner_keys(SimpleNamespace(party_name="X"), "Y") == {}
     assert _owner_keys(death, None) == {}
+
+
+def test_every_benton_type_records_the_assessors_answer_and_owner():
+    """The owner is kept beside the recording's party; only the probate family compares them."""
+    from src.utils.lead_formatting import assessor_evidence
+
+    def ev(record_type="pre_foreclosure", owner="ROE BEN T", outcome="found", county="benton"):
+        return assessor_evidence(county, _BENTON_PARCEL, outcome, party_name="DOE, JANE",
+                                 record_type=record_type, owner=owner)
+
+    for record_type in ("pre_foreclosure", "trustee_sale", "tax_delinquent"):
+        got = ev(record_type)
+        assert got["assessor_current_owner"] == "ROE BEN T" and "title_status" not in got
+    assert ev("probate")["title_status"] == "current_owner_name_differs"
+    lookup = ev(owner=None, outcome="parcel_not_found")
+    assert set(lookup) == {"assessor_lookup"}
+    assert {k: lookup["assessor_lookup"][k] for k in ("source", "parcel", "outcome")} == {
+        "source": "pacs_benton", "parcel": _BENTON_PARCEL, "outcome": "parcel_not_found"}
+    # A care-of or representative is not the owner; another county, or no question asked: nothing.
+    assert "assessor_current_owner" not in ev(owner="ESTATE C/O ROE BEN T PR")
+    assert ev(county="franklin") == {} and ev(outcome=None) == {}

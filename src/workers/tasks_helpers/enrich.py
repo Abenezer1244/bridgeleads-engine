@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import redis as sync_redis
 
 from src.config import settings
+from src.utils.lead_formatting import assessor_evidence
 from src.utils.logger import setup_logger
 from src.workers.property_identity import legacy_strong_signature as _legacy_strong_signature
 from src.workers.tasks_helpers.status import _now, _publish_log, _set_progress
@@ -1398,6 +1399,7 @@ def _run_inline_enrichment(
                 # Parcels, not rows: one lookup serves every lead on a parcel, and the
                 # King summary counts parcels too (Codex P2).
                 batch_deferred: set[str] = set()
+                batch_evidence: dict = {}
                 # (row, gis_data) pairs whose mailing came from a BULK county export.
                 # Written below through a guarded UPDATE instead of the ORM.
                 _bulk_fills: list[tuple] = []
@@ -1435,6 +1437,13 @@ def _run_inline_enrichment(
                             _ed.pop("assessor_current_owner", None)
                             _ed.pop("title_status", None)
                             res.enrichment_data = _ed | current_owner_fields(res.party_name, _owner)
+                        _evidence = assessor_evidence(
+                            gis_county, res.parcel_id, "found" if mail and bulk_source else gis_data.get("mailing_lookup"),
+                            party_name=res.party_name, record_type=config.record_type, owner=_owner)
+                        if _evidence:
+                            batch_evidence[res.id] = _evidence
+                            _ed = dict(res.enrichment_data) if isinstance(res.enrichment_data, dict) else {}
+                            res.enrichment_data = _ed | _evidence
                         if mail and bulk_source:
                             _bulk_fills.append((res, gis_data))
                         # Migration 085 (#188) — capture the REAL situs parts BEFORE the
@@ -1553,6 +1562,12 @@ def _run_inline_enrichment(
                             for pid in batch_pids:
                                 for res in parcel_map.get(pid, []):
                                     if res.mailing_address:
+                                        # Nothing to recover, but the assessor's answer
+                                        # (Benton) went with the rollback: write it again.
+                                        if res.id in batch_evidence:
+                                            res.enrichment_data = (
+                                                dict(res.enrichment_data or {})
+                                                | batch_evidence[res.id])
                                         continue
                                     ed = (dict(res.enrichment_data)
                                           if isinstance(res.enrichment_data, dict) else {})

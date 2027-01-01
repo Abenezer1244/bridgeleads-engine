@@ -134,6 +134,15 @@ _ISLAND_PARCEL_RE = re.compile(rf"(?<![A-Z\d-]){_ISLAND_PARCEL}")
 # Island's index never prints the parcel: only the detail page does, or, for a trustee
 # sale notice, the recorded document (free on the portal, text PDF; live 2026-12-29).
 # Grant's index leaves it out of some filings whose detail page prints it.
+def _index_parcels(text: str) -> list[str]:
+    """The different parcels an index row names: complete numbers, and the shown digits of a
+    truncated one ("1028...") that is not the start of a complete one."""
+    named = re.findall(r"Parcel:\s*(\d{4,})(\.\.\.)?", text, re.I)
+    full = list(dict.fromkeys(n for n, cut in named if not cut))
+    return full + list(dict.fromkeys(
+        n for n, cut in named if cut and not any(f.startswith(n) for f in full)))
+
+
 _DETAIL_PAGE_PARCEL_RE = {
     "island": re.compile(rf"[Pp]arcel[:\s]*({_ISLAND_PARCEL})"),
     "grant": _GRANT_PARCEL_RE,
@@ -314,6 +323,7 @@ class EagleWebScraper(BridgeScraper):
         if require_parcel_id is None:
             require_parcel_id = self.active_record_type not in ("probate", "divorce", "death_certificate")
         self.require_parcel_id = require_parcel_id
+        self.scrape_warnings = []            # reset by every scrape()
 
         from urllib.parse import urlparse
         domain = urlparse(base_url).hostname
@@ -541,6 +551,10 @@ class EagleWebScraper(BridgeScraper):
                                 self.county, i + 1, len(todo), type(exc).__name__)
                 counts["failed"] += 1
                 continue
+            named = getattr(record, "_index_parcels", [])
+            if len(named) > 1 and not (len(parsed["parcels"]) == 1
+                                       and any(parsed["parcels"][0].startswith(p) for p in named)):
+                parsed = {**parsed, "multi_property": True}   # the index names several others
             if parsed["multi_property"]:
                 record.enrichment_data["recorded_document_multi_property"] = True
                 counts["multi_property"] += 1
@@ -553,9 +567,9 @@ class EagleWebScraper(BridgeScraper):
             else:
                 counts["no_parcel"] += 1
         _logger.info("%s: parcels from recorded documents %s", self.county, counts)
-        if island and len(todo) > counts["filled"]:
+        if len(todo) > counts["filled"]:
             self.scrape_warnings.append(
-                f"{len(todo) - counts['filled']} Island County foreclosure filing(s) were left out: "
+                f"{len(todo) - counts['filled']} {self.county.title()} County foreclosure filing(s) were left out: "
                 "the recorded document does not name exactly one parcel, or could not be read."
             )
         if todo and counts["failed"] == len(todo):
@@ -594,7 +608,11 @@ class EagleWebScraper(BridgeScraper):
         deadline = time.monotonic() + _COVER_SHEET_BUDGET_S
         for i, record in enumerate(todo):
             url = _recorded_document_url(portal_host, getattr(record, "_document_href", None))
-            if url is None:
+            named = getattr(record, "_index_parcels", [])
+            if len(named) > 1:
+                got = CoverSheetParcel("ambiguous", candidates=[p for p in named if len(p) == 15],
+                                       evidence=f"the index names {len(named)} parcels")
+            elif url is None:
                 got = CoverSheetParcel("unreadable", evidence="no document link in the index row")
             else:
                 if time.monotonic() > deadline:
@@ -628,20 +646,76 @@ class EagleWebScraper(BridgeScraper):
         and its evidence. Any lookup failure leaves the row as it was."""
         from src.scrapers.enrichment import pacs_parcel
 
-        rows = [r for r in records if r.enrichment_data.get("recording_apn_lookup") == "unreadable"
-                and len(getattr(r, "_index_parcel_prefix", None) or "") >= 10]
-        if not rows:
+        unread = [r for r in records if r.enrichment_data.get("recording_apn_lookup") == "unreadable"]
+        reviewed: list[tuple[ScrapedRecord, str]] = []
+
+        def candidate(record: ScrapedRecord, geo: str, how: str) -> None:
+            record.enrichment_data["recording_apn_lookup"] = "ambiguous"
+            record.enrichment_data["apn_candidates"] = [geo]
+            record.enrichment_data["recording_apn_evidence"] = (
+                f"{how} -> only parcel {geo} on the assessor roll (needs review)")
+            reviewed.append((record, geo))
+
+        rows = [r for r in unread if len(getattr(r, "_index_parcel_prefix", None) or "") >= 10]
+        if rows:
+            found = await asyncio.to_thread(pacs_parcel.resolve_prefixes, self.county,
+                                            [r._index_parcel_prefix for r in rows])
+            for r in rows:
+                if geo := found.get(r._index_parcel_prefix):
+                    candidate(r, geo, f"handwritten parcel; index prefix {r._index_parcel_prefix}")
+
+        # Benton: a shorter prefix, but a platted lot the assessor lists as exactly one parcel.
+        lots = {}
+        if self.county.lower() == "benton":
+            for r in unread:
+                lot = (pacs_parcel.platted_lot(getattr(r, "_index_text", "") or "")
+                       if "apn_candidates" not in r.enrichment_data else None)
+                if lot:
+                    lots[id(r)] = (r, lot)
+        if lots:
+            on_plat = await asyncio.to_thread(pacs_parcel.resolve_platted_lots, self.county,
+                                              [lot for _, lot in lots.values()])
+            for r, lot in lots.values():
+                geo = on_plat.get(lot)
+                shown = re.search(r"Parcel:\s*(\d{1,14})\.\.\.", r._index_text, re.I)
+                prefix = shown.group(1) if shown else ""
+                if geo and geo.startswith(prefix):
+                    candidate(r, geo, f"index legal lot {lot.lot} block {lot.block}; "
+                                      f"index prefix {prefix or 'none'}")
+        if reviewed:
+            await self._apply_review_decisions(reviewed)
+
+    async def _apply_review_decisions(self, reviewed: list[tuple[ScrapedRecord, str]]) -> None:
+        """An operator's decision on a recording (src/workers/parcel_review.py), applied before
+        the run saves the row, so claim, enrichment and billing stay the normal pipeline.
+
+        An approval counts only when THIS run found the same single candidate; the row then is
+        what a readable cover sheet gives. A rejection drops the candidate. Unreadable
+        decisions leave the candidate for review: nothing is ever attached on a doubt."""
+        from src.db.session import system_sync_session
+        from src.workers.parcel_review import decisions, instrument_of
+
+        def load() -> dict:
+            with system_sync_session() as db:
+                return decisions(db, self.state, self.county,
+                                 [instrument_of(r.doc_type) for r, _ in reviewed])
+
+        try:
+            decided = await asyncio.to_thread(load)
+        except Exception as exc:  # noqa: BLE001 -- still a review candidate, never attached
+            _logger.warning("%s: parcel review decisions not read: %s", self.county, type(exc).__name__)
             return
-        found = await asyncio.to_thread(pacs_parcel.resolve_prefixes, self.county,
-                                        [r._index_parcel_prefix for r in rows])
-        for r in rows:
-            geo = found.get(r._index_parcel_prefix)
-            if geo:
-                r.enrichment_data["recording_apn_lookup"] = "ambiguous"
-                r.enrichment_data["apn_candidates"] = [geo]
-                r.enrichment_data["recording_apn_evidence"] = (
-                    f"handwritten parcel; index prefix {r._index_parcel_prefix} -> only parcel {geo} "
-                    f"on the assessor roll (needs review)")
+        for record, geo in reviewed:
+            decision, parcel = decided.get(instrument_of(record.doc_type), (None, None))
+            ed = record.enrichment_data
+            if decision == "approved" and parcel == geo:
+                record.parcel_id = geo
+                ed["recording_apn_lookup"], ed["parcel_source"] = "found", "operator_review"
+                ed.pop("apn_candidates", None)
+            elif decision == "rejected":
+                ed["recording_apn_lookup"] = "unreadable"
+                ed["recording_apn_evidence"] = "operator review: the index's parcel was rejected"
+                ed.pop("apn_candidates", None)
 
     async def _read_cover_sheet(self, url: str, name: str, prefix: str | None, *, delay_first: bool,
                                 instrument: str | None = None):
@@ -1415,6 +1489,10 @@ class EagleWebScraper(BridgeScraper):
                 # 200 characters, so the cover-sheet check cannot rely on it (Codex P1).
                 _prefix = re.search(r"Parcel:\s*(\d{4,})\.\.\.", f"{summary} {desc}", re.I)
                 record._index_parcel_prefix = _prefix.group(1) if _prefix else None
+                record._index_text = f"{summary} {desc}"
+
+                record._index_parcels = (_index_parcels(f"{summary} {desc}")
+                                         if self.county.lower() == "benton" else [])
 
                 # Parse date
                 date_match = re.search(r"(\d{1,2}/\d{1,2}/\d{4})", summary)
@@ -1471,6 +1549,10 @@ class EagleWebScraper(BridgeScraper):
                 if grant:
                     _set_grant_parcel(record, grant.group(1))
                     parcel_source_counts["summary_labeled"] += 1
+                elif len(record._index_parcels) > 1:
+                    # The recording covers several parcels: the first complete number is not
+                    # "the" property (a lis pendens on six parcels was pinned to one, 2026-10).
+                    parcel_source_counts["none_yet"] += 1
                 elif not record.parcel_id:
                     # Try "Parcel: XXXXX" or "Parcel:XXXXX" pattern first
                     parcel_labeled = re.search(r"[Pp]arcel[:\s]+(\d{4,}\.\d{3,}|\d{5,})", combined)

@@ -150,8 +150,8 @@ Shared tests relied on, and why each covers the Asotin path:
 | `test_nts_nwmarket.py` | Parses two real Asotin sale PDFs and the nwmarket listing; rejects other counties |
 | `test_probate_nwmarket.py`, `test_probate_ingest.py` | Reads and stores the Asotin notices |
 | `test_asotin_parcels.py` | Owner matching and family ties against the Asotin parcel layer |
-| `test_no_address_late_delivery.py::test_an_asotin_strict_row_is_never_delivered_late` | The background sweep never releases a held Asotin row |
-| `test_qualification_quality.py::test_an_asotin_strict_row_left_unheld_is_a_breach` | Monitoring reports an Asotin row that escapes the hold |
+| `test_no_address_late_delivery.py::test_a_four_field_strict_row_is_never_delivered_late` | The background sweep never releases a held Asotin row |
+| `test_qualification_quality.py::test_a_four_field_strict_row_left_unheld_is_a_breach` | Monitoring reports an Asotin row that escapes the hold |
 
 `nts_nwmarket_asotin_155936.pdf` and `_155674.pdf` are published legal notices that were already in the repository and still carry the names printed in them.
 

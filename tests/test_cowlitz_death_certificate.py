@@ -11,6 +11,7 @@ import pytest
 
 from src.scrapers.reliability import ScraperExecutionError
 from src.scrapers.templates.laserfiche_weblink import _DOC_TYPE_MAP, LaserficheWebLinkScraper
+from tests.test_laserfiche_cowlitz import _new_sessions
 
 _BASE = "https://www.cowlitzinfo.net/WLAudPublic/welcome.aspx?dbid=0&repo=CCIMAGES"
 _MIG = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "166_cowlitz_death_certificate.py"
@@ -113,11 +114,41 @@ async def test_scrape_keeps_one_parcel_holds_several_and_drops_none():
 
 
 @pytest.mark.asyncio
-async def test_scrape_fails_when_a_certificate_cannot_be_read():
+async def test_scrape_fails_when_a_certificate_cannot_be_read(monkeypatch):
     portal = _OneDayPortal([
         _entry("1-0", "Death Certificate", ["63174069"]),
         {"row": {**_row("Death Certificate"), "afn": "2-0"},
          "fields": ScraperExecutionError("cowlitz", "Laserfiche WebLink", "never settled")},
     ])
+    steps = _new_sessions(monkeypatch, portal)
     with pytest.raises(ScraperExecutionError, match="never settled"):
         await portal.scrape("11/10/2026", "11/10/2026")
+    assert steps == [10, "new session", 20, "new session"]      # asked three times, then the run fails
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record_type, doc_type, grantor, grantee", [
+    ("probate", "Affidavit Lack of Probate", ["SAMPLE DECEDENT W"], ["SAMPLE HEIR A"]),
+    ("pre_foreclosure", "Lis Pendens", ["SAMPLE OWNER B"], ["SAMPLE BANK NA"]),
+])
+async def test_a_filing_with_no_indexed_parcel_is_held_and_counted_never_looked_up(
+        record_type, doc_type, grantor, grantee):
+    """Live 2026-12: 5 of 13 lack-of-probate affidavits and 2 of 3 lis pendens carry only a
+    section, which holds dozens of parcels; they used to vanish without a trace."""
+    from types import SimpleNamespace
+
+    from src.workers.tasks_helpers.enrich import name_lookup_eligible
+
+    entries = [_entry("1-0", doc_type, ["63174069"]), _entry("2-0", doc_type, [])]
+    for e in entries:
+        e["fields"].update({"Rec Doc Grantor": grantor, "Rec Doc Grantee": grantee,
+                            "Rec Doc Section": ["23"], "Rec Doc Township": ["9"], "Rec Doc Range": ["4W"]})
+    portal = _OneDayPortal(entries)
+    portal.active_record_type = record_type
+    found, held = await portal.scrape("11/10/2026", "11/10/2026")
+    assert found.parcel_id == "63174069" and "recording_section" not in found.enrichment_data
+    assert held.parcel_id is None and held.property_address is None
+    assert held.enrichment_data["recording_apn_lookup"] == "unindexed"
+    assert held.enrichment_data["recording_section"] == "23-9-4W"
+    assert not name_lookup_eligible(SimpleNamespace(
+        enrichment_data=held.enrichment_data, party_name=held.party_name, property_address=None))

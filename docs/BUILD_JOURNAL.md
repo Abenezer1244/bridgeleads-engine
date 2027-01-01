@@ -19,27 +19,48 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
-## 2026-12-31 — Cowlitz: completion pass, local only
+## 2026-12-31 — Cowlitz: completion pass, live
 
-**Built / Shipped:** nothing shipped. Branch `feat/cowlitz-completion`: each recorder document opens in its
-own session with paced retries; `cowlitz_strict_v1` behind a switch that is off; filings with no indexed
-parcel held and counted; trustee and sale location kept at approval; notice links by recording name; the
-second tax auction read. Report in `tasks/cowlitz-wa-seven.md`.
+**Built / Shipped:** PR #764 (834c3bfb), no migration. Each recorder document opens in its own session with paced
+retries; filings with no indexed parcel are held and counted; trustee and sale location are kept at approval;
+notice links go by recording name; the second tax auction is read. `cowlitz_strict_v1` ships behind a switch that
+is off. After the deploy: trustee and location entered on the 34 approved notices, which also repaired their
+links, and the tax connector turned on (2 parcels listed, sale January 11, 2027). Report: `tasks/cowlitz-wa-seven.md`.
 
-**Tried / Decided:** recovering a parcel from the legal description was measured and dropped. The index gives
-only section, township and range, and 0 of 19 sections hold one parcel. The tax connector stays off.
+**Tried / Decided:** recovering a parcel from the legal description was measured and dropped: the index gives
+only section, township and range, and 0 of 19 sections hold one parcel. The strict switch stays off: on live data
+it held two borrowers who look like the real owner (a misspelling, and name parts in another order).
 
-**Failed / Blocked:** divorce (clerk registration, GR 31) and code violation (complaint forms only) are still
-blocked. One unrelated log-capture test fails inside a full run and passes alone.
+**Failed / Blocked:** divorce (clerk registration, GR 31) and code violation (complaint forms only) stay blocked.
+Main moved three times under the PR (#760, #763, #761), each touching the same strict-rule files.
 
 **Caught & fixed:** Playwright timeouts were not retried; PDFs were abandoned at 120 s while the portal's queue
-served one at 129 s; a row with no recording number was accepted; a foreclosure deed counted as distress.
+served one at 129 s; a row with no recording number was accepted; a foreclosure deed counted as distress. A merge
+dropped Cowlitz from the step that holds a copy of a held lead; a test now covers it. Seven tests typed bill year
+2025, which the tax age cap hides from 2027-01-01 UTC, so CI failed for every branch; they now use last year.
 
-**Pending / Handoff:** owner approval to push, merge and deploy; operator entry of trustee and location on 34
-notices (15 have dead links); tax connector before the January 11, 2027 auction.
+**Pending / Handoff:** the operator confirms the amount on notice 3799007 (blank on purpose). From
+January 12, 2027, the day after the sale, the tax connector fails visibly until the county posts a new listing.
 
 **Facts learned:** the portal runs one session's requests one at a time. Recorder ids change on a re-index and
-names do not. Auction runs look ahead by the window's length, not its dates.
+names do not. Auction runs look ahead by the window's length, not its dates. A CI run that crosses midnight UTC
+on New Year fails tests that read the year twice.
+
+---
+
+## 2026-12-31 — Columbia: billed leads were hidden, and incomplete ones are now held
+
+**Built:** PR 759 exempts Columbia tax leads from the 18-month cap (owner decision, as Asotin). Branch `feat/columbia-strict-hold` adds `columbia_strict_v1`: a probate, pre-foreclosure, death certificate or tax lead missing its owner, parcel, property or mailing address is held before billing. Incomplete tax parcels are normally left out earlier, by the tax reader, so they never appear as held; the hold is their second line of defence. One county map now drives Asotin and Columbia. No migration. Report: `docs/audits/columbia-wa-seven-type-report.md`.
+
+**Correction:** earlier entries say 68 Columbia leads were delivered. All 68 were billed to an internal admin account, but the cap hid 22, and would have hidden all 68 from 2027-01-01 UTC.
+
+**Tried / Decided:** a separate policy name, not Asotin's, so a held row says which county's rule held it. Ferry shares the tax reader and was left as it is.
+
+**Failed / Blocked:** six of seven types stay unavailable. iDocMarket, the Dayton Chronicle and wapublicnotices.com bar automated collection; GR 31 and the health department bar using bulk records to contact people; no code-violation list exists. The first cap test stopped at the reader and never proved billing; Codex caught it.
+
+**Pending / Handoff:** a read-only production check after 2027-01-01 UTC, and the strict-hold and website pull requests.
+
+**Facts learned:** a parcel owing only this year's tax becomes a lead when its page is first read in the new year, so Columbia's count should climb from 65 to about 144 over the first days of January. The recorder index prints no parcel, so even with permission its leads would be held until a parcel can be found. A local UI rig needs the `scrape-priority` queue and the batch completion sweep.
 
 ---
 

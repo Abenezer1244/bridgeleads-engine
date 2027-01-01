@@ -214,6 +214,21 @@ BEGIN
 END
 $sys_only$;
 
+-- ── parcel_review_decisions (211): write-once, system SELECT + INSERT only ──
+--    Operator decisions on a recording's review-candidate parcel; one may already
+--    have been applied to a run, so it is never changed or removed. Migration 211
+--    installs these when the roles already exist; this covers a cutover run after
+--    migrations (Codex). No app policy and no app grant.
+GRANT SELECT, INSERT ON public.parcel_review_decisions TO bridgeleads_system;
+REVOKE UPDATE, DELETE ON public.parcel_review_decisions FROM bridgeleads_system;
+REVOKE ALL ON public.parcel_review_decisions FROM bridgeleads_app;
+DROP POLICY IF EXISTS parcel_review_decisions_system_read ON public.parcel_review_decisions;
+CREATE POLICY parcel_review_decisions_system_read ON public.parcel_review_decisions
+    FOR SELECT TO bridgeleads_system USING (true);
+DROP POLICY IF EXISTS parcel_review_decisions_system_add ON public.parcel_review_decisions;
+CREATE POLICY parcel_review_decisions_system_add ON public.parcel_review_decisions
+    FOR INSERT TO bridgeleads_system WITH CHECK (true);
+
 -- ════════════════════════════════════════════════════════════════════════════
 -- H1 drift tables (2026-06-12, Codex consult 019ebbc2). Each replaces the
 -- untargeted user_isolation policy from its creating migration (043/045/041/056)

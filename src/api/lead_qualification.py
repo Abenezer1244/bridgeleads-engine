@@ -62,14 +62,46 @@ POLICY_KING_STRICT = "king_strict_v1"
 # address and a mailing address, judged after enrichment (tasks/asotin-completion.md).
 POLICY_ASOTIN_STRICT = "asotin_strict_v1"
 ASOTIN_STRICT_TYPES = ("probate", "pre_foreclosure", "trustee_sale", "tax_delinquent")
+# Benton County, WA: an official reference, a parcel the assessor's current roll carries, an
+# owner, a property address and a mailing address. Stamped only while
+# settings.BENTON_STRICT_QUALIFICATION is on.
+POLICY_BENTON_STRICT = "benton_strict_v1"
+BENTON_STRICT_TYPES = ("probate", "death_certificate", "pre_foreclosure", "trustee_sale",
+                       "tax_delinquent")
+# What the assessor answered about a row's own parcel: {source, parcel, outcome, checked_at}.
+# "found" and "none" (no mailing printed) are pages that named the parcel.
+ASSESSOR_LOOKUP_KEY = "assessor_lookup"
+BENTON_LOOKUP_SOURCE = "pacs_benton"
+_ON_ROLL = ("found", "none")
+_OFF_ROLL = ("parcel_not_found", "parcel_mismatch")
+# Columbia County, WA: the same four checks (owner decision 2026-12-31).
+POLICY_COLUMBIA_STRICT = "columbia_strict_v1"
+COLUMBIA_STRICT_TYPES = ("probate", "pre_foreclosure", "death_certificate", "tax_delinquent")
+# County (WA) -> the policy its new rows carry and the record types it covers. Every policy
+# here is judged by _four_field_reasons and released only by a later complete run.
+FOUR_FIELD_COUNTIES = {
+    "asotin": (POLICY_ASOTIN_STRICT, ASOTIN_STRICT_TYPES),
+    "columbia": (POLICY_COLUMBIA_STRICT, COLUMBIA_STRICT_TYPES),
+}
+FOUR_FIELD_POLICIES = tuple(policy for policy, _ in FOUR_FIELD_COUNTIES.values())
 # Clark County, WA: an owner the county's own Fact Sheet names for the lead's parcel, a property
 # address and a mailing address. Stamped only while settings.CLARK_STRICT_QUALIFICATION is on
 # (src/workers/clark_owner_evidence.py).
 POLICY_CLARK_STRICT = "clark_strict_v1"
 CLARK_STRICT_TYPES = ("probate", "death_certificate", "pre_foreclosure", "trustee_sale")
 CLARK_EVIDENCE_SOURCE = "clark_pic"
+# Cowlitz County, WA: every live type and the tax list. A parcel the Assessor lists, its deed
+# holder verified as the lead's party, a property address and a mailing address. Stamped only
+# while settings.COWLITZ_STRICT_QUALIFICATION is on (src/workers/cowlitz_owner_evidence.py).
+POLICY_COWLITZ_STRICT = "cowlitz_strict_v1"
+COWLITZ_STRICT_TYPES = ("probate", "death_certificate", "pre_foreclosure", "trustee_sale", "tax_delinquent")
+COWLITZ_EVIDENCE_SOURCE = "cowlitz_assessor"
 POLICIES = (POLICY_CODE_VIOLATION, POLICY_SNOHOMISH, POLICY_KING_TAX_OWNER, POLICY_KING_STRICT,
-            POLICY_ASOTIN_STRICT, POLICY_CLARK_STRICT)
+            *FOUR_FIELD_POLICIES, POLICY_CLARK_STRICT, POLICY_BENTON_STRICT,
+            POLICY_COWLITZ_STRICT)
+# The policies that hold a whole run's incomplete rows and rank a qualified row first.
+STRICT_POLICIES = (POLICY_SNOHOMISH, POLICY_KING_STRICT, *FOUR_FIELD_POLICIES, POLICY_CLARK_STRICT,
+                   POLICY_BENTON_STRICT, POLICY_COWLITZ_STRICT)
 KING_FORECLOSURE_TYPES = ("pre_foreclosure", "trustee_sale")
 KING_STRICT_TYPES = ("probate", "death_certificate", *KING_FORECLOSURE_TYPES, "tax_delinquent")
 KING_EVIDENCE_SOURCE = "king_parcel_owners"
@@ -135,13 +167,23 @@ _ALIAS_RE = re.compile(r"[a-z_][a-z0-9_]*")
 _PARCEL_RE = re.compile(r"[0-9]{10}")
 # A Snohomish parcel is 14 digits (leading zeros kept).
 _SNOHOMISH_PIN_RE = re.compile(r"[0-9]{14}")
+# Cowlitz ids are 5 to 9 capital letters and digits ("03110", "WJ2811002").
+_COWLITZ_PIN_RE = re.compile(r"[0-9A-Z]{5,9}")
+# A Benton parcel is 15 digits (leading zeros kept).
+_BENTON_PARCEL_RE = re.compile(r"[0-9]{15}")
 _HAS_ALNUM = re.compile(r"[A-Za-z0-9]")
 
 
-def asotin_strict_applies(county: Any, record_type: Any, state: Any) -> bool:
-    """asotin_strict_v1 applies to new rows of this run."""
-    return ((county or "").strip().lower() == "asotin" and (state or "").strip().upper() == "WA"
-            and record_type in ASOTIN_STRICT_TYPES)
+def four_field_policy(county: Any, record_type: Any, state: Any) -> str | None:
+    """The four-field policy (FOUR_FIELD_COUNTIES) new rows of this run carry, or None."""
+    policy, types = FOUR_FIELD_COUNTIES.get((county or "").strip().lower(), (None, ()))
+    return policy if (state or "").strip().upper() == "WA" and record_type in types else None
+
+
+def benton_strict_applies(county: Any, record_type: Any, state: Any) -> bool:
+    """benton_strict_v1 covers this run's county and type (the switch is the caller's)."""
+    return ((county or "").strip().lower() == "benton" and (state or "").strip().upper() == "WA"
+            and record_type in BENTON_STRICT_TYPES)
 
 
 def policy_of(enrichment_data: Any) -> str | None:
@@ -266,6 +308,12 @@ def king_pin(parcel_id: Any, enrichment_data: Any) -> str | None:
     return None
 
 
+def cowlitz_pin(parcel_id: Any) -> str | None:
+    """A Cowlitz parcel exactly as the Assessor keys it (leading zeros kept), else None."""
+    pin = parcel_id.strip(_TRIM) if isinstance(parcel_id, str) else ""
+    return pin if _COWLITZ_PIN_RE.fullmatch(pin) else None
+
+
 def clark_pin(parcel_id: Any) -> str | None:
     """A Clark parcel as its digits (dashes, spaces and leading zeros dropped), else None.
 
@@ -356,7 +404,25 @@ def _verified_owner_reasons(row: Any, ed: dict, source: str, pin: str | None) ->
     return reasons
 
 
-def _asotin_reasons(row: Any) -> list[str]:
+def _cowlitz_reasons(row: Any, ed: dict) -> list[str]:
+    reasons: list[str] = []
+    pin = cowlitz_pin(_field(row, "parcel_id"))
+    match = _owner_match(row, ed, COWLITZ_EVIDENCE_SOURCE, pin) if pin else None
+    if pin is None or match == "no_parcel":
+        reasons.append(PARCEL_UNRESOLVED)
+    if not _usable(_str(_field(row, "party_name"))):
+        reasons.append(MISSING_OWNER)
+    elif pin is not None and match not in ("verified", "no_parcel"):
+        reasons.append({"different": OWNER_CONFLICT, "several": OWNER_CONFLICT,
+                        "absent": OWNER_NOT_ON_RECORD}.get(_str(match), OWNER_PENDING))
+    if not _known_address(_str(_field(row, "property_address"))):
+        reasons.append(MISSING_PROPERTY_ADDRESS)
+    if not _known_address(_str(_field(row, "mailing_address"))):
+        reasons.append(MAILING_UNRESOLVED)
+    return reasons
+
+
+def _four_field_reasons(row: Any) -> list[str]:
     reasons: list[str] = []
     if not _usable(_str(_field(row, "parcel_id"))):
         reasons.append(PARCEL_UNRESOLVED)
@@ -366,6 +432,34 @@ def _asotin_reasons(row: Any) -> list[str]:
         reasons.append(MISSING_PROPERTY_ADDRESS)
     if not _known_address(_str(_field(row, "mailing_address"))):
         reasons.append(MAILING_UNRESOLVED)
+    return reasons
+
+
+def _benton_reference(ed: dict) -> bool:
+    """The recording, trustee-sale or tax-account number the lead came from."""
+    notice = ed.get("nts_source")
+    return (_case_ref(ed.get("instrument_number")) or _case_ref(ed.get("account_number"))
+            or (isinstance(notice, dict) and _case_ref(notice.get("ts_number"))))
+
+
+def _benton_reasons(row: Any, ed: dict) -> list[str]:
+    parcel = (_str(_field(row, "parcel_id")) or "").strip(_TRIM)
+    lookup = ed.get(ASSESSOR_LOOKUP_KEY)
+    lookup = lookup if isinstance(lookup, dict) else {}
+    on_roll = (_str(lookup.get("source")) == BENTON_LOOKUP_SOURCE
+               and _str(lookup.get("parcel")) == parcel
+               and _str(lookup.get("outcome")) in _ON_ROLL)
+    reasons: list[str] = []
+    if not (parcel.isascii() and _BENTON_PARCEL_RE.fullmatch(parcel) and on_roll):
+        reasons.append(PARCEL_UNRESOLVED)
+    if not _usable(_str(_field(row, "party_name"))):
+        reasons.append(MISSING_OWNER)
+    if not _known_address(_str(_field(row, "property_address"))):
+        reasons.append(MISSING_PROPERTY_ADDRESS)
+    if not _known_address(_str(_field(row, "mailing_address"))):
+        reasons.append(MAILING_UNRESOLVED)
+    if not _benton_reference(ed):
+        reasons.append(INVALID_CASE_DATA)
     return reasons
 
 
@@ -383,8 +477,12 @@ def qualification_reasons(row: Any) -> list[str]:
         return _king_reasons(row, ed)
     if policy == POLICY_CLARK_STRICT:
         return _verified_owner_reasons(row, ed, CLARK_EVIDENCE_SOURCE, clark_pin(_field(row, "parcel_id")))
-    if policy == POLICY_ASOTIN_STRICT:
-        return _asotin_reasons(row)
+    if policy in FOUR_FIELD_POLICIES:
+        return _four_field_reasons(row)
+    if policy == POLICY_COWLITZ_STRICT:
+        return _cowlitz_reasons(row, ed)
+    if policy == POLICY_BENTON_STRICT:
+        return _benton_reasons(row, ed)
     reasons: list[str] = []
     expected_owner_source = OWNER_SOURCE_BY_SOURCE.get(_str(ed.get("source")) or "")
     if expected_owner_source is None:
@@ -488,10 +586,20 @@ def qualification_state(row: Any) -> str | None:
         return (ENRICHMENT_PENDING if set(reasons) <= {OWNER_PENDING, MAILING_UNRESOLVED}
                 and not (MAILING_UNRESOLVED in reasons and _mailing_ended(ed))
                 else NOT_QUALIFIED_STATE)
-    if policy == POLICY_ASOTIN_STRICT:
+    if policy in (*FOUR_FIELD_POLICIES, POLICY_COWLITZ_STRICT):
         # Only a mailing address can still arrive (the mailing sweep; a later run delivers it).
         return (ENRICHMENT_PENDING if reasons == [MAILING_UNRESOLVED] and not _mailing_ended(ed)
                 else NOT_QUALIFIED_STATE)
+    if policy == POLICY_BENTON_STRICT:
+        # The mailing sweep asks the assessor again: it can bring the mailing address and the
+        # proof that the parcel is on the roll, nothing else.
+        parcel = (_str(_field(row, "parcel_id")) or "").strip(_TRIM)
+        lookup = ed.get(ASSESSOR_LOOKUP_KEY)
+        off_roll = isinstance(lookup, dict) and _str(lookup.get("outcome")) in _OFF_ROLL
+        waiting = (set(reasons) <= {PARCEL_UNRESOLVED, MAILING_UNRESOLVED}
+                   and MAILING_UNRESOLVED in reasons and not off_roll and not _mailing_ended(ed)
+                   and _BENTON_PARCEL_RE.fullmatch(parcel) is not None)
+        return ENRICHMENT_PENDING if waiting else NOT_QUALIFIED_STATE
     if policy == POLICY_SNOHOMISH:
         # Evidence still to come (or a mailing the recovery sweep can find): retryable.
         return (ENRICHMENT_PENDING if set(reasons) <= {OWNER_PENDING, MAILING_UNRESOLVED}
@@ -569,13 +677,56 @@ def _verified_owner_checks_sql(alias: str, source: str, pin_sql: str) -> str:
     ))
 
 
-def _asotin_checks_sql(alias: str) -> str:
-    """The asotin_strict_v1 checks (the SQL twin of _asotin_reasons returning [])."""
+def _four_field_checks_sql(alias: str) -> str:
+    """The FOUR_FIELD_POLICIES checks (the SQL twin of _four_field_reasons returning [])."""
     return " AND ".join((
         _usable_sql(f"{alias}.parcel_id"),
         _usable_sql(f"{alias}.party_name"),
         _known_address_sql(f"{alias}.property_address"),
         _known_address_sql(f"{alias}.mailing_address"),
+    ))
+
+
+def _cowlitz_checks_sql(alias: str) -> str:
+    """The cowlitz_strict_v1 checks (the SQL twin of _cowlitz_reasons returning []). No regex
+    braces: callers run this through str.format."""
+    pin = _btrim(f"{alias}.parcel_id")
+    return " AND ".join((
+        f"(length({pin}) BETWEEN 5 AND 9 AND {pin} COLLATE \"C\" ~ '^[0-9A-Z]+$')",
+        _usable_sql(f"{alias}.party_name"),
+        *_owner_verified_sql(alias, COWLITZ_EVIDENCE_SOURCE, pin),
+        _known_address_sql(f"{alias}.property_address"),
+        _known_address_sql(f"{alias}.mailing_address"),
+    ))
+
+
+def _benton_checks_sql(alias: str) -> str:
+    """The benton_strict_v1 checks (the SQL twin of _benton_reasons returning []). No regex
+    braces: callers run this through str.format."""
+    ed = f"{alias}.enrichment_data"
+    lookup = f"({ed} -> '{ASSESSOR_LOOKUP_KEY}')"
+    parcel = _btrim(f"{alias}.parcel_id")
+
+    def lookup_str(field: str) -> str:
+        return f"json_typeof({lookup}->'{field}') = 'string' AND {lookup}->>'{field}' COLLATE \"C\""
+
+    def reference(doc: str, key: str) -> str:
+        return (f"COALESCE(json_typeof({doc}->'{key}') IN ('string', 'number') "
+                f"AND {_usable_sql(f'({doc}->>{key!r})')}, false)")
+
+    notice = f"({ed} -> 'nts_source')"
+    outcomes = ", ".join(f"'{o}'" for o in _ON_ROLL)
+    return " AND ".join((
+        f"(length({parcel}) = 15 AND {parcel} COLLATE \"C\" ~ '^[0-9]+$')",
+        f"json_typeof({lookup}) = 'object'",
+        f"({lookup_str('source')} = '{BENTON_LOOKUP_SOURCE}')",
+        f"({lookup_str('parcel')} = {parcel})",
+        f"({lookup_str('outcome')} IN ({outcomes}))",
+        _usable_sql(f"{alias}.party_name"),
+        _known_address_sql(f"{alias}.property_address"),
+        _known_address_sql(f"{alias}.mailing_address"),
+        f"({reference(ed, 'instrument_number')} OR {reference(ed, 'account_number')} "
+        f"OR (json_typeof({notice}) = 'object' AND {reference(notice, 'ts_number')}))",
     ))
 
 
@@ -664,12 +815,15 @@ def qualified_sql(alias: str) -> str:
     # here would make NOT qualified NULL too, so the hold step would skip the row.
     policy = f"COALESCE({ed}->>'{POLICY_KEY}', '')"
     policies = ", ".join(f"'{p}'" for p in POLICIES)
+    four_field = ", ".join(f"'{p}'" for p in FOUR_FIELD_POLICIES)
     return (f"({policy} NOT IN ({policies}) "
             f"OR ({policy} = '{POLICY_CODE_VIOLATION}' AND COALESCE(({checks}), false)) "
             f"OR ({policy} = '{POLICY_SNOHOMISH}' AND COALESCE(({_snohomish_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_STRICT}' AND COALESCE(({_verified_owner_checks_sql(alias, KING_EVIDENCE_SOURCE, king_pin_sql(alias))}), false)) "
             f"OR ({policy} = '{POLICY_CLARK_STRICT}' AND COALESCE(({_verified_owner_checks_sql(alias, CLARK_EVIDENCE_SOURCE, clark_pin_sql(alias))}), false)) "
-            f"OR ({policy} = '{POLICY_ASOTIN_STRICT}' AND COALESCE(({_asotin_checks_sql(alias)}), false)) "
+            f"OR ({policy} IN ({four_field}) AND COALESCE(({_four_field_checks_sql(alias)}), false)) "
+            f"OR ({policy} = '{POLICY_COWLITZ_STRICT}' AND COALESCE(({_cowlitz_checks_sql(alias)}), false)) "
+            f"OR ({policy} = '{POLICY_BENTON_STRICT}' AND COALESCE(({_benton_checks_sql(alias)}), false)) "
             f"OR ({policy} = '{POLICY_KING_TAX_OWNER}' "
             f"AND COALESCE({_usable_sql(f'{alias}.party_name')}, false)))")
 

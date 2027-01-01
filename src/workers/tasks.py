@@ -21,9 +21,10 @@ from src.api.lead_actionability import (
     is_actionable,
 )
 from src.api.lead_qualification import (
-    POLICY_ASOTIN_STRICT,
+    POLICY_BENTON_STRICT,
     POLICY_KING_TAX_OWNER,
-    asotin_strict_applies,
+    benton_strict_applies,
+    four_field_policy,
 )
 from src.api.lead_qualification import stamp as stamp_qualification_policy
 from src.api.lead_qualification import stamp_snohomish as stamp_snohomish_policy
@@ -797,6 +798,15 @@ def _king_strict(config) -> bool:
         config.county, config.record_type, config.state)
 
 
+def _cowlitz_strict(config) -> bool:
+    """Cowlitz strict qualification applies to this run (switch on, a cowlitz_strict_v1 type)."""
+    from src.config import settings as _settings
+    from src.workers.cowlitz_owner_evidence import applies
+
+    return bool(_settings.COWLITZ_STRICT_QUALIFICATION) and applies(
+        config.county, config.record_type, config.state)
+
+
 def _clark_strict(config) -> bool:
     """Clark strict qualification applies to this run (switch on, a clark_strict_v1 type)."""
     from src.config import settings as _settings
@@ -814,6 +824,14 @@ def _snohomish_strict(config) -> bool:
 
     return bool(_settings.SNOHOMISH_STRICT_QUALIFICATION) and applies(
         config.county, config.record_type)
+
+
+def _benton_strict(config) -> bool:
+    """New rows of this run are stamped benton_strict_v1 (switch on, a Benton type)."""
+    from src.config import settings as _settings
+
+    return bool(_settings.BENTON_STRICT_QUALIFICATION) and benton_strict_applies(
+        config.county, config.record_type, config.state)
 
 
 # A job whose account already runs its share of the slots is offered again this
@@ -1838,13 +1856,31 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         validate_tax_delinquent_records(records, config.record_type)
 
         # A filing already delivered without a parcel keeps that claim's key (billed once).
-        from src.workers.tasks_helpers.claim_scope import parcelless_claims_by_filing
+        from src.workers.tasks_helpers.claim_scope import (
+            delivered_claims_by_recording,
+            parcelless_claims_by_filing,
+        )
         _parcelless = parcelless_claims_by_filing(
             db, user_id=str(job.user_id), county=config.county, state=config.state,
             record_type=config.record_type,
             instruments=[(rec.enrichment_data or {}).get("instrument_number") for rec in records if rec.parcel_id],
         )
 
+        _by_recording = delivered_claims_by_recording(
+            db, user_id=str(job.user_id), county=config.county, state=config.state,
+            record_type=config.record_type,
+            instruments=[(rec.enrichment_data or {}).get("instrument_number") for rec in records],
+        )
+
+        _benton_policy = _benton_strict(config)   # read once: one run, one rule
+        if _benton_policy:
+            # Rows an earlier attempt saved before the switch came on are skipped by the
+            # insert below, so they get the run's rule here.
+            for _row in db.query(Result).filter(Result.job_id == job_id, Result.user_id == job.user_id):
+                if not (_row.enrichment_data or {}).get("qualification_policy"):
+                    _row.enrichment_data = stamp_qualification_policy(
+                        _row.enrichment_data or {}, POLICY_BENTON_STRICT)
+            db.commit()
         batch_size = 1000
         _saved_keys: set[str] = set()
         for i in range(0, len(records), batch_size):
@@ -1901,8 +1937,10 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     # only with a verified owner of record, parcel, addresses and event.
                     _enrichment = stamp_snohomish_policy(_enrichment, config.record_type)
                 # Its own statement: a probate row already took the subtype branch above.
-                if asotin_strict_applies(config.county, config.record_type, config.state):
-                    _enrichment = stamp_qualification_policy(_enrichment, POLICY_ASOTIN_STRICT)
+                if _strict := four_field_policy(config.county, config.record_type, config.state):
+                    _enrichment = stamp_qualification_policy(_enrichment, _strict)
+                elif _benton_policy:
+                    _enrichment = stamp_qualification_policy(_enrichment, POLICY_BENTON_STRICT)
                 rows.append({
                     "id": str(_uuid.uuid4()),
                     "job_id": job_id,
@@ -1922,6 +1960,8 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     # Sprint 6.4: dedup hash computed now, duplicate flag
                     # resolved in the post-insert dedup scan below
                     "dedup_hash": _parcelless.get(str(_enrichment.get("instrument_number") or ""))
+                    or _by_recording.get((str(_enrichment.get("instrument_number") or ""),
+                                          _trunc(rec.date_recorded, 32)))
                     or _compute_dedup_hash(rec.parcel_id, rec.property_address, rec.party_name, rec.date_recorded),
                     "is_duplicate": False,
                     # Phase 4: NULL for everything except King structured tax rows.
@@ -2327,21 +2367,28 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # policy (switch on, or any row already stamped) fails the attempt unbilled, like
         # the hold step; if that cannot be told, it fails closed.
         #
-        # A King run under king_strict_v1 and a Clark run under clark_strict_v1 are prepared at
-        # the same point, for the same reasons. ``_owner_policy``: either of those two.
+        # A King run under king_strict_v1, a Clark run under clark_strict_v1 and a Cowlitz run under
+        # cowlitz_strict_v1 are prepared at the same point, for the same reasons.
+        # ``_owner_policy``: any of those three.
         _snoho_policy = _owner_policy = False
         from src.workers import clark_owner_evidence as _clark_ev
+        from src.workers import cowlitz_owner_evidence as _cowlitz_ev
         from src.workers import king_owner_evidence as _king_ev
         from src.workers import snohomish_owner_evidence as _owner_ev
 
         _is_snoho = _owner_ev.applies(config.county, config.record_type)
         _is_clark = _clark_ev.applies(config.county, config.record_type, config.state)
+        _is_cowlitz = _cowlitz_ev.applies(config.county, config.record_type, config.state)
         if not _is_snoho:
-            _owner_ev = _clark_ev if _is_clark else _king_ev
-        _strict = _snohomish_strict if _is_snoho else _clark_strict if _is_clark else _king_strict
-        if _is_snoho or _is_clark or _king_ev.applies(
+            _owner_ev = _clark_ev if _is_clark else _cowlitz_ev if _is_cowlitz else _king_ev
+        _strict = (_snohomish_strict if _is_snoho else _clark_strict if _is_clark else
+                   _cowlitz_strict if _is_cowlitz else _king_strict)
+        if _is_snoho or _is_clark or _is_cowlitz or _king_ev.applies(
                 config.county, config.record_type, config.state):
             try:
+                # Cowlitz asks its Assessor here, before the job row is locked.
+                _answers = {"holders": _cowlitz_ev.read_holders(
+                    db, job_id, str(job.user_id), enabled=_strict(config))} if _is_cowlitz else {}
                 # Fenced: the job row is locked and this attempt's ownership checked, and
                 # the lock is held through the commit, so a superseded worker can never
                 # rewrite the stamps or evidence a replacement qualified and billed on.
@@ -2359,7 +2406,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 _under = _owner_ev.prepare_run(
                     db, job_id, str(job.user_id), county=config.county,
                     record_type=config.record_type,
-                    enabled=_strict(config),
+                    enabled=_strict(config), **_answers,
                 )
                 db.commit()
                 _snoho_policy, _owner_policy = _under and _is_snoho, _under and not _is_snoho
@@ -2386,6 +2433,7 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                         _alert_dedup_release_failed(job_id, _boot_user_id,
                                                     "snohomish_qualification_prep" if _is_snoho
                                                     else "clark_qualification_prep" if _is_clark
+                                                    else "cowlitz_qualification_prep" if _is_cowlitz
                                                     else "king_qualification_prep", cleanup_exc)
                     _fail_attempt(
                         "Lead checks could not be completed, so no file was delivered and "
@@ -2602,7 +2650,9 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
         # A Snohomish run under snohomish_v1 is held by the same step: its no-address rows
         # are held as not qualified too (never as no_address, which late delivery could
         # release without an owner check).
-        _asotin_policy = asotin_strict_applies(config.county, config.record_type, config.state)
+        _four_field = four_field_policy(config.county, config.record_type, config.state)
+        # Held by the stamp, not the switch: a retry after a switch flip keeps its rows' rule.
+        _benton_run = benton_strict_applies(config.county, config.record_type, config.state)
         _is_policy = _is_cv or _snoho_policy
         _held = 0
         _owner_held = 0
@@ -2614,12 +2664,13 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                     db, job_id=job_id, user_id=str(job.user_id))
                 # King tax: rows with an address but no owner yet are held as not
                 # qualified (only stamped rows are subject; owner, 2026-11-30).
-                # An Asotin row must also have its owner, parcel and both addresses.
-                if (_owner_policy or _asotin_policy
+                # An Asotin or Columbia row must also have its owner, parcel and both addresses.
+                if (_owner_policy or _four_field or _benton_run
                         or is_king_tax(config.county, config.record_type)):
                     _owner_held = mark_not_qualified_rows(
                         db, job_id=job_id, user_id=str(job.user_id))
-                if _asotin_policy or (_is_clark and _owner_policy):   # its log line covers every row held, either way
+                # its log line covers every row held, either way
+                if _four_field or ((_is_clark or _is_cowlitz) and _owner_policy) or (_benton_run and _benton_policy):
                     _owner_held += _no_address_held
             db.commit()
         except Exception as exc:
@@ -2641,7 +2692,16 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "were not charged. Please run the scraper again."
             )
             return
-        if _owner_policy and _owner_held:
+        if _is_cowlitz and _owner_policy and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
+                "delivered and not billed, because the parcel, the property address or the "
+                "mailing address is missing, or the county's current owner is not the person on "
+                "the record.",
+                db=db,
+            )
+        elif _owner_policy and _owner_held:
             _publish_log(
                 r, job_id, "warning",
                 f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
@@ -2657,12 +2717,20 @@ def run_scrape_job(self, job_id: str, share_wait: str | None = None) -> None:
                 "owner's name. Each is delivered and billed once the owner is found.",
                 db=db,
             )
-        elif _asotin_policy and _owner_held:
+        elif _four_field and _owner_held:
             _publish_log(
                 r, job_id, "warning",
                 f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
                 "delivered and not billed, because the owner, the parcel, the property address "
                 "or the mailing address is missing.",
+                db=db,
+            )
+        elif _benton_run and _owner_held:
+            _publish_log(
+                r, job_id, "warning",
+                f"{_owner_held:,} record{'s' if _owner_held != 1 else ''} held back: not "
+                "delivered and not billed, because the owner, the county parcel, the property "
+                "address, the mailing address or the county reference could not be confirmed.",
                 db=db,
             )
         if _held and _snoho_policy:
