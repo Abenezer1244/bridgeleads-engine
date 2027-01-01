@@ -151,7 +151,9 @@ Nothing is pushed, merged, deployed, or enabled without owner approval. Connecto
 seeded INACTIVE.
 ---
 
-# Completion pass, 2026-12-31 (branch `feat/cowlitz-completion`, local, not pushed)
+# Completion pass, 2026-12-31 (live: PR #764, 834c3bfb)
+
+Sections 1 to 19 describe the state before the merge. Section 21 is the current state.
 
 This section replaces the 2026-11-15 matrix and statuses above.
 
@@ -165,7 +167,7 @@ This section replaces the 2026-11-15 matrix and statuses above.
 | Access | public, no login | public | public | public | public | clerk registration, fees, GR 31 | complaint forms only |
 | Freshness | daily | daily | daily | daily crawl + operator review | listing updated 12/08/2026 | n/a | n/a |
 | Date coverage | one search per day, count checked | same | same | sales inside the run's window length | current cycle only | n/a | n/a |
-| Existing or new | existing, fixed | existing, fixed | live since 11/16 | live since 11/16 | built, off | none | none |
+| Existing or new | existing, fixed | existing, fixed | live since 11/16 | live since 11/16 | live since 12/31 | none | none |
 | Fields | decedent or grantor, parcel, date, doc type | borrower, parcel, date | decedent, parcel, date | sale date, time, amount and basis, trustee, location | holder, minimum bid, sale date | n/a | n/a |
 | Parcel | recorder index; several or none = held | same | several = held, none = dropped | index or image, county-confirmed | on the listing | n/a | n/a |
 | Owner | Assessor deed holder (strict rule, off) | same | same | same, plus operator | Assessor, always on | n/a | n/a |
@@ -372,3 +374,12 @@ Enter the 34 notice details, which also repairs each link. No other backfill is 
 - **Tests:** full suite on the Clark merge: 11 failures, 9 of which pass alone. The 2 row-level-security ones needed
   a grant the extra local databases lacked and pass on the usual one. After the Columbia merge, 2,435 related
   tests pass.
+
+## 21. Shipped (2026-12-31)
+
+- **Merged and deployed:** PR #764, 834c3bfb. All four production services run it, with no older copy left running.
+- **Notices:** trustee and sale location are on all 34 approved notices, and all 34 links go by recording name.
+  The amount on 3799007 stays blank until the operator confirms it.
+- **Tax connector:** on. The dry run on the merged code read both listed parcels and matched both holders to the
+  Assessor. From January 12, 2027, the day after the sale, it refuses the old listing and fails visibly.
+- **Still off:** the strict switch. No backfill was run and no records were bought.

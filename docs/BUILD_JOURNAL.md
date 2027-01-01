@@ -19,6 +19,35 @@ to understand *why* the code is the way it is and *what's been attempted before*
 
 ---
 
+## 2026-12-31 — Cowlitz: completion pass, live
+
+**Built / Shipped:** PR #764 (834c3bfb), no migration. Each recorder document opens in its own session with paced
+retries; filings with no indexed parcel are held and counted; trustee and sale location are kept at approval;
+notice links go by recording name; the second tax auction is read. `cowlitz_strict_v1` ships behind a switch that
+is off. After the deploy: trustee and location entered on the 34 approved notices, which also repaired their
+links, and the tax connector turned on (2 parcels listed, sale January 11, 2027). Report: `tasks/cowlitz-wa-seven.md`.
+
+**Tried / Decided:** recovering a parcel from the legal description was measured and dropped: the index gives
+only section, township and range, and 0 of 19 sections hold one parcel. The strict switch stays off: on live data
+it held two borrowers who look like the real owner (a misspelling, and name parts in another order).
+
+**Failed / Blocked:** divorce (clerk registration, GR 31) and code violation (complaint forms only) stay blocked.
+Main moved three times under the PR (#760, #763, #761), each touching the same strict-rule files.
+
+**Caught & fixed:** Playwright timeouts were not retried; PDFs were abandoned at 120 s while the portal's queue
+served one at 129 s; a row with no recording number was accepted; a foreclosure deed counted as distress. A merge
+dropped Cowlitz from the step that holds a copy of a held lead; a test now covers it. Seven tests typed bill year
+2025, which the tax age cap hides from 2027-01-01 UTC, so CI failed for every branch; they now use last year.
+
+**Pending / Handoff:** the operator confirms the amount on notice 3799007 (blank on purpose). From
+January 12, 2027, the day after the sale, the tax connector fails visibly until the county posts a new listing.
+
+**Facts learned:** the portal runs one session's requests one at a time. Recorder ids change on a re-index and
+names do not. Auction runs look ahead by the window's length, not its dates. A CI run that crosses midnight UTC
+on New Year fails tests that read the year twice.
+
+---
+
 ## 2026-12-31 — Columbia: billed leads were hidden, and incomplete ones are now held
 
 **Built:** PR 759 exempts Columbia tax leads from the 18-month cap (owner decision, as Asotin). Branch `feat/columbia-strict-hold` adds `columbia_strict_v1`: a probate, pre-foreclosure, death certificate or tax lead missing its owner, parcel, property or mailing address is held before billing. Incomplete tax parcels are normally left out earlier, by the tax reader, so they never appear as held; the hold is their second line of defence. One county map now drives Asotin and Columbia. No migration. Report: `docs/audits/columbia-wa-seven-type-report.md`.
